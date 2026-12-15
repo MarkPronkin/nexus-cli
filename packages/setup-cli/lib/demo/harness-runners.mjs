@@ -13,7 +13,7 @@ import { prepareRouteSettings } from "./route-settings.mjs";
 import { runClaude } from "./claude-runner.mjs";
 
 /** @type {Record<string, { id: string, label: string, buildRaceSettings: Function, runSide: Function }>} */
-export const HEADLESS_RUNNERS = {
+const HEADLESS_RUNNERS = {
   [HARNESS.CLAUDE]: {
     id: HARNESS.CLAUDE,
     label: "Claude Code",

@@ -8,7 +8,7 @@ import { writeFileAtomic } from "../io/atomic-write.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
 import { compareVersions } from "./release-notes.mjs";
 
-export function updateCachePath(home) {
+function updateCachePath(home) {
   return path.join(home, ".nexus", "update-check.json");
 }
 

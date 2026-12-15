@@ -97,7 +97,7 @@ export function mergeClaudeModelMappings(...sources) {
   return merged;
 }
 
-const CLAUDE_SLOT_FLAGS = Object.freeze({
+export const CLAUDE_SLOT_FLAGS = Object.freeze({
   main: "--model",
   opus: "--opus",
   sonnet: "--sonnet",

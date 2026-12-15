@@ -7,6 +7,7 @@ import { HARNESSES } from "./id.mjs";
  * @property {string} home
  * @property {string} [settingsPath]
  * @property {string} [configPath]
+ * @property {string} [codexHome] // Active CLI profile from CODEX_HOME
  * @property {string} [dataDir]
  * @property {string} apiKey
  * @property {boolean} apiKeyFromFlag

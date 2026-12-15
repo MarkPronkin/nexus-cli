@@ -28,12 +28,12 @@ export function newSession() {
  * badge (written whatever the entrypoint), and the status to play now with
  * its activation `key`, or null. Changes nothing: {@link startPlay} does,
  * once the play begins.
- * @param {{ playedKey: string, pendingKey: string }} session
  * `fetchedAt` is when `status` was fetched (default `now`; earlier for the
  * last status reused by {@link nextCheck}). `model` is the session's main
  * loop model: only a Nexus Auto session plays ({@link boostsModel}), and a
  * session that switches to Auto during a boost plays at its next check.
  * `demoRunning`: a `/ultrafast-demo` is playing.
+ * @param {{ playedKey: string, pendingKey: string }} session
  * @param {{ status: { active: boolean, activatedAt?: number | null, expiresAt?: number | null }, entrypoint: unknown, model: unknown, now: number, fetchedAt?: number, demoRunning?: boolean }} check
  */
 export function afterBoostCheck(session, { status, entrypoint, model, now, fetchedAt = now, demoRunning = false }) {
@@ -148,10 +148,9 @@ export function startPlay(session, key, demo) {
 
 /**
  * The banner stopped because the session left Nexus Auto: drop the pending
- * play without counting it. An activation counts only once a frame has
- * drawn ({@link frameDrawn}), so one stopped before anyone saw it plays
- * when the session is back on Auto during the same boost, like one a survey
- * hid; one that drew a frame never plays again in this conversation.
+ * play without counting it. Only a drawn frame counts ({@link frameDrawn}),
+ * so a play stopped before anyone saw it plays again once the session is
+ * back on Auto during the same boost.
  * @param {{ pendingKey: string }} session
  */
 export function abandonPlay(session) {

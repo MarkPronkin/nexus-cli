@@ -3,7 +3,7 @@ import path from "node:path";
 import { userSettingsPath } from "../harnesses/claude/core.mjs";
 import { refreshFirerouterClaudeKey, removeClaudeSavedProviderKeys } from "../harnesses/claude/firerouter.mjs";
 import { claudeSettingsUseNexusKeyHelper } from "../harnesses/claude/key-helper.mjs";
-import { codexConfigPath, codexConfigUsesKeyExport, codexDataDir, refreshCodexGatewayKey, removeCodexSavedProviderKeys } from "../harnesses/codex/core.mjs";
+import { codexBackupPath, codexCatalogPath, codexPrivateCatalogPath, codexConfigPath, codexConfigUsesKeyExport, codexDataDir, readCodexBackup, refreshCodexGatewayKey, removeCodexSavedProviderKeys } from "../harnesses/codex/core.mjs";
 import { refreshCodexUltrafastPet } from "../harnesses/codex/ultrafast.mjs";
 import {
   assertUnlinkedDeepseekWindowsDirectories,
@@ -100,6 +100,7 @@ import {
 } from "../harness/context.mjs";
 import { readJsonIfExists } from "../io/json.mjs";
 import { reconcileShellEnvHook } from "../io/shell-env-hook.mjs";
+import { printable } from "../ui.mjs";
 import { resolveFireworksApiKeyValue, tryReadKeychainSecret } from "./api-key.mjs";
 import { isEnvConfigRef, migrateLegacyGlobalApiKey } from "./config-ref.mjs";
 
@@ -235,8 +236,10 @@ export async function syncBakedKeys(home, fireworksKey, { previousKey, readDeskt
       } else {
         if (id === HARNESS.PI && error?.code === "PI_PROJECT_TRUST_FAILED") {
           state.piTrustFailed = true;
+          notes.push(`Pi trust check failed: ${error.message}`);
+        } else {
+          notes.push(`Couldn't update ${label}'s Fireworks settings — re-run ${hint} to use this key there.`);
         }
-        notes.push(`Couldn't update ${label}'s Fireworks settings — re-run ${hint} to use this key there.`);
         unconfirmed.push({ label, hint });
       }
     }
@@ -296,8 +299,8 @@ async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepsee
       hint: "nexus codex on",
       file: codexPathsFor(ctx).configPath,
       refresh: async () => {
-        const { configPath } = codexPathsFor(ctx);
-        const changed = await refreshCodexGatewayKey({ configPath, fireworksKey });
+        const { configPath, dataDir } = codexPathsFor(ctx);
+        const changed = await refreshCodexGatewayKey({ configPath, fireworksKey, dataDir, home: ctx.home });
         // The pet and footer cache follow the account the key belongs to. With
         // the key export there is nothing to rewrite, but Codex now uses this key.
         if (changed || await codexConfigUsesKeyExport(configPath)) {
@@ -330,6 +333,7 @@ async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepsee
           dataDir: piPaths.dataDir,
           home: ctx.home,
           fireworksKey,
+          retiringKey,
         }),
         // Same-directory alternate Pi settings share auth.json: when the canonical
         // pass already rotated auth.json, a safe second settings check returns false
@@ -486,11 +490,6 @@ async function anyNonRegularFile(files, inspect = stat) {
     if (info && !info.isFile()) return true;
   }
   return false;
-}
-
-/** A path as printed in a note: control characters (terminal escapes) shown as "?". */
-export function printable(text) {
-  return String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 }
 
 /**
@@ -731,13 +730,100 @@ async function syncCustomPathCopies(
             state.piTrustFailed = true;
             const freshConfig = await readGlobalConfig(home).catch(() => null);
             recordedCustomPaths = freshConfig?.harnesses?.[HARNESS.PI]?.customPaths ?? [];
+            notes.push(`Pi trust check failed in ${file}: ${error.message}`);
+          } else {
+            notes.push(`Couldn't update ${label}'s Fireworks settings in ${file} — re-run ${hint} to use this key there.`);
           }
-          notes.push(`Couldn't update ${label}'s Fireworks settings in ${file} — re-run ${hint} to use this key there.`);
           unconfirmed.push({ label, hint });
         }
       }
     }
   }
+}
+
+/**
+ * Match each Codex config to its own backup, even after a provider switch.
+ * The default directory belongs to Codex. Other data dirs may also hold
+ * snapshots from other harnesses, which use the same filename convention.
+ * Keep failures separate so unset can still scrub other verified copies.
+ */
+export async function codexRecoveryInventory(home, customPaths = []) {
+  const defaultDir = path.resolve(codexDataDir(home));
+  const customBackups = new Map();
+  const configs = new Map();
+  const failed = [];
+  const recorded = Array.isArray(customPaths) ? customPaths : [];
+  for (const entry of [{ configPath: codexConfigPath(home) }, ...recorded]) {
+    if (!entry?.configPath) continue;
+    const configPath = path.resolve(entry.configPath);
+    const dataDir = path.resolve(codexDataDir(home, entry.dataDir));
+    if (dataDir !== defaultDir) {
+      // A custom data dir can be shared. Only inspect the exact backup
+      // associated with this recorded config, never other profiles in it.
+      customBackups.set(codexBackupPath(dataDir, configPath), configPath);
+    }
+    configs.set(configPath, { configPath, dataDir, hasBackup: false });
+  }
+  const shared = path.resolve(codexCatalogPath(home));
+  const names = await readdir(defaultDir).catch((error) => {
+    if (error.code !== "ENOENT") failed.push(defaultDir);
+    return [];
+  });
+  const files = names.filter((name) => /^config-backup\.[0-9a-f]{16}\.json$/.test(name))
+    .map((name) => path.join(defaultDir, name));
+  for (const file of [...files, ...customBackups.keys()]) {
+    const dataDir = path.dirname(file);
+    try {
+      const backup = readCodexBackup(file, home);
+      if (backup === null) {
+        if (!customBackups.has(file)) failed.push(file);
+        continue;
+      }
+      const { configPath, snapshot, catalogPath } = backup;
+      if (typeof configPath !== "string" || !path.isAbsolute(configPath)
+        || codexBackupPath(dataDir, configPath) !== file
+        || (customBackups.has(file) && customBackups.get(file) !== configPath)
+        || configs.get(configPath)?.hasBackup
+        || (catalogPath && catalogPath !== shared && catalogPath !== codexPrivateCatalogPath(configPath))
+        || typeof snapshot?.existed !== "boolean" || typeof snapshot.raw !== "string") {
+        failed.push(file);
+        continue;
+      }
+      configs.set(configPath, { configPath, dataDir, hasBackup: true });
+    } catch (error) {
+      if (error.code !== "ENOENT") failed.push(file);
+    }
+  }
+  return { configs: [...configs.values()], failed };
+}
+
+class CodexProviderCleanupError extends Error {}
+
+/** Keep going after a failed write so one stale path cannot strand other copies. */
+async function removeCodexProviderKeysEverywhere(home, harnesses, headerNames) {
+  const entry = harnesses?.[HARNESS.CODEX];
+  const { configs, failed } = await codexRecoveryInventory(home, entry?.customPaths);
+  let removed = false;
+  for (const { configPath, hasBackup } of configs) {
+    // The default config can outlive both the backup and global entry.
+    // The remover independently verifies ownership before writing.
+    try {
+      // A recorded config may since have become a pipe or a symlink.
+      if (await anyNonRegularFile([configPath], lstat)) {
+        failed.push(configPath);
+        continue;
+      }
+      removed = await removeCodexSavedProviderKeys({ configPath, headerNames, hasBackup }) || removed;
+    } catch {
+      failed.push(configPath);
+    }
+  }
+  if (failed.length) {
+    throw new CodexProviderCleanupError(
+      `Check ${failed.map(printable).join(", ")} for remaining headers. Remove any leftover saved keys there and restart Codex.`,
+    );
+  }
+  return removed;
 }
 
 /**
@@ -781,15 +867,20 @@ async function removeDroidProviderKeysEverywhere(home, harnesses, headerNames) {
  * it still holds one of `headerNames`.
  * @param {string} home
  * @param {string[]} headerNames
- * @param {{ skipRunningIdes?: boolean, vscodeRunning?: () => boolean }} [options]
- * @returns {Promise<{ updated: string[], failed: { label: string, id: string }[], skipped: { label: string, id: string }[] }>}
+ * @param {{ skipRunningIdes?: boolean, vscodeRunning?: () => boolean, includeDisabled?: boolean }} [options]
+ * @returns {Promise<{ updated: string[], failed: { label: string, id: string, recovery?: string }[], skipped: { label: string, id: string }[] }>}
  */
 export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
   skipRunningIdes = false,
   vscodeRunning = isVscodeRunning,
   includeDisabled = false,
 } = {}) {
-  const { harnesses } = await readGlobalConfig(home);
+  // Explicit unset can still find verified Codex backups when the global
+  // config is damaged. Other sync operations must surface the read error.
+  const { harnesses } = await readGlobalConfig(home).catch((error) => {
+    if (!includeDisabled) throw error;
+    return { harnesses: {} };
+  });
   const targets = [
     {
       id: HARNESS.CLAUDE,
@@ -799,7 +890,7 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
     {
       id: HARNESS.CODEX,
       label: "Codex",
-      remove: () => removeCodexSavedProviderKeys({ configPath: codexConfigPath(home), headerNames }),
+      remove: () => removeCodexProviderKeysEverywhere(home, harnesses, headerNames),
     },
     {
       id: HARNESS.OPENCODE,
@@ -878,9 +969,10 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
   for (const { id, label, remove, pending, running } of targets) {
     // Unset scrubs any harness Nexus knows about, enabled or not: a baked
     // key copy in a disabled harness's file is still a live credential on
-    // disk. DeepSeek migration can establish ownership without a config entry.
-    const known = includeDisabled && harnesses && Object.hasOwn(harnesses, id);
-    if (!shouldSyncFireworksHarness(harnesses, id) && !known && !(includeDisabled && id === HARNESS.DEEPSEEK)) {
+    // disk. Codex backups and DeepSeek migration can establish ownership
+    // even without a global config entry.
+    const known = includeDisabled && (Object.hasOwn(harnesses, id) || id === HARNESS.CODEX || id === HARNESS.DEEPSEEK);
+    if (!shouldSyncFireworksHarness(harnesses, id) && !known) {
       continue;
     }
     try {
@@ -894,7 +986,8 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
         updated.push(label);
       }
     } catch (error) {
-      failed.push({ id, label, ...(error instanceof UnverifiedDeepseekProviderKeysError ? { recovery: error.message } : {}) });
+      const hasRecovery = error instanceof UnverifiedDeepseekProviderKeysError || error instanceof CodexProviderCleanupError;
+      failed.push({ id, label, ...(hasRecovery ? { recovery: error.message } : {}) });
     }
   }
   return { updated, failed, skipped };

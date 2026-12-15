@@ -1,18 +1,14 @@
-/**
- * Shared cost / cache formatting for the live meter and session/agent pickers.
- * Matches the meter’s cost columns and cache-hit share.
- */
+/** Shared cost / cache formatting for the live meter and session/agent pickers. */
 
 import { UNPRICED_TEXT } from "./cost.mjs";
 
 /**
- * Digits for a cost, without a currency sign. Four decimals, because at
- * Fireworks rates a whole session is routinely under a cent: $0.006891 quoted
- * as `$0.01` is 45% high. The fixed width also keeps a column of costs aligned.
+ * Digits for a cost, without a currency sign. Four fixed decimals: a whole
+ * session is routinely under a cent ($0.006891 quoted as `$0.01` is 45% high),
+ * and the fixed width keeps a column of costs aligned.
  *
- * Exactly `0` reads `0` (free, no decimals to imply a measurement); a positive
- * amount too small for four decimals reads as an exponent (`4.0e-5`), never
- * `0`, because that call did cost something.
+ * Zero or less reads `0`; a positive amount too small for four decimals reads
+ * as an exponent (`4.0e-5`), never `0`, because that call did cost something.
  *
  * @param {number} cost
  * @returns {string}
@@ -23,14 +19,12 @@ export function usageCostDigits(cost) {
 }
 
 /**
- * A cost with its currency sign: one call, one model, or a whole session.
- * One function for all three, so a single-call session's total reads exactly
- * like the call it sums and the live meter, the status line, the pickers and
- * the `claude usage` report quote the same figures.
+ * A cost with its currency sign. One function for a call, a model and a whole
+ * session, so the live meter, the status line, the pickers and the
+ * `claude usage` report quote the same figures.
  *
- * `null` means no rate could be looked up and reads `n/a`, never `$0`: a call
- * we cannot price is not a free call. A free call is `$0`, matching the demo's
- * `formatUsd`.
+ * `null` (no rate found) reads `n/a`, never `$0`: an unpriced call is not a
+ * free call. A free call is `$0`, matching the demo's `formatUsd`.
  *
  * @param {number | null} cost
  * @returns {string}
@@ -66,12 +60,10 @@ export function usageCacheHitRatio(totals = {}) {
 }
 
 /**
- * Round a cache-hit ratio to whole percent without inventing 0% or 100%.
- *
- * `Math.round` alone turns 99.85% into "100%", claiming nothing was billed at
- * the full prompt rate, and prints "0%" for a cache that did return tokens.
- * So 100% is reserved for `cacheRead === prompt` and 0% for `cacheRead === 0`;
- * everything strictly between clamps to 1..99.
+ * Round a cache-hit ratio to whole percent without inventing 0% or 100%:
+ * `Math.round` alone turns 99.85% into "100%" and prints "0%" for a cache
+ * that did return tokens. 100% is reserved for `cacheRead === prompt` and 0%
+ * for `cacheRead === 0`; everything between clamps to 1..99.
  *
  * @param {number} ratio 0..1
  * @returns {number} whole percent, 0..100

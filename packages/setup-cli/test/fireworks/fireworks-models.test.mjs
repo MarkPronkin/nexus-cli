@@ -16,6 +16,7 @@ import {
   loadServerlessCatalog,
   moneyToUsd,
   parseSkuPricing,
+  selectCodingPickerModels,
   SERVERLESS_CODING_USE_CASE,
   warmServerlessPricingCache,
 } from "../../lib/fireworks/models.mjs";
@@ -2084,5 +2085,140 @@ describe("fireworks-models serverless catalog", () => {
       setServerlessCatalogSnapshot(null);
       rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  test("selectCodingPickerModels includes untagged ultrafast rows whose base model is tagged coding", () => {
+    const rows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        serverless_mode: "standard",
+        use_cases: ["coding"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        serverless_mode: "ultrafast",
+        usage_identifier: "accounts/fireworks/routers/example-coding-model-ultrafast",
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        serverless_mode: "spot",
+        usage_identifier: "accounts/fireworks/routers/example-coding-model-spot",
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-chat-model",
+        serverless_mode: "standard",
+        use_cases: ["chat"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-chat-model",
+        serverless_mode: "ultrafast",
+        usage_identifier: "accounts/fireworks/routers/example-chat-model-ultrafast",
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-explicit-noncoding",
+        serverless_mode: "standard",
+        use_cases: ["coding"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-explicit-noncoding",
+        serverless_mode: "ultrafast",
+        usage_identifier: "accounts/fireworks/routers/example-explicit-noncoding-ultrafast",
+        use_cases: ["chat"],
+      }),
+    ];
+
+    const selected = selectCodingPickerModels(rows);
+    assert.deepEqual(
+      selected.map((row) => `${row.id}:${row.serverless_mode}`),
+      [
+        "accounts/fireworks/models/example-coding-model:standard",
+        "accounts/fireworks/models/example-coding-model:ultrafast",
+        "accounts/fireworks/models/example-explicit-noncoding:standard",
+      ],
+    );
+  });
+
+  test("loadServerlessCatalog includes an untagged ultrafast router when its base model has use_cases coding", async () => {
+    const previousFetch = globalThis.fetch;
+    const rows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        serverless_mode: "standard",
+        use_cases: ["coding"],
+        pricing: [
+          { sku: "LLM input tokens (uncached)", amount: "2.00", unit: "1M tokens" },
+          { sku: "LLM output tokens", amount: "10.00", unit: "1M tokens" },
+        ],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        serverless_mode: "ultrafast",
+        usage_identifier: "accounts/fireworks/routers/example-coding-model-ultrafast",
+        pricing: [
+          { sku: "LLM input tokens (uncached)", amount: "5.00", unit: "1M tokens" },
+          { sku: "LLM output tokens", amount: "25.00", unit: "1M tokens" },
+        ],
+      }),
+    ];
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ object: "list", data: rows }) });
+
+    const home = mkdtempSync(path.join(os.tmpdir(), "fc-catalog-untagged-ultrafast-"));
+    const prevHome = process.env.HOME;
+    const prevCacheDir = process.env.NEXUS_CACHE_DIR;
+    process.env.HOME = home;
+    process.env.NEXUS_CACHE_DIR = path.join(home, ".nexus-cache");
+    setServerlessCatalogSnapshot(null);
+    try {
+      await withPlanTier("ENTERPRISE", async () => {
+        const loaded = await loadServerlessCatalog({ apiKey: "fw_test_key", refresh: true });
+        assert.deepEqual(
+          loaded.catalog.map((entry) => entry.id),
+          [
+            "auto",
+            "accounts/fireworks/models/example-coding-model",
+            "accounts/fireworks/routers/example-coding-model-ultrafast",
+          ],
+        );
+        assert.equal(
+          lookupFireworksPricing("accounts/fireworks/routers/example-coding-model-ultrafast")?.input,
+          5,
+        );
+      });
+    } finally {
+      globalThis.fetch = previousFetch;
+      process.env.HOME = prevHome;
+      if (prevCacheDir === undefined) {
+        delete process.env.NEXUS_CACHE_DIR;
+      } else {
+        process.env.NEXUS_CACHE_DIR = prevCacheDir;
+      }
+      setServerlessCatalogSnapshot(null);
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("buildServerlessCatalogSnapshot omits bare model id when only fast and ultrafast rows exist", () => {
+    const rows = selectCodingPickerModels([
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-fast-only",
+        serverless_mode: "fast",
+        usage_identifier: "accounts/fireworks/routers/example-fast-only-fast",
+        use_cases: ["coding"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-fast-only",
+        serverless_mode: "ultrafast",
+        usage_identifier: "accounts/fireworks/routers/example-fast-only-ultrafast",
+      }),
+    ]);
+
+    const snapshot = buildServerlessCatalogSnapshot(rows);
+    assert.deepEqual(
+      snapshot.entries.map((entry) => entry.id),
+      [
+        "accounts/fireworks/routers/example-fast-only-fast",
+        "accounts/fireworks/routers/example-fast-only-ultrafast",
+      ],
+    );
   });
 });

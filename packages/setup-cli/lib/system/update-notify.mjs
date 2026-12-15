@@ -15,6 +15,12 @@ import { isReleaseVersion } from "./tarball-update.mjs";
 import { promptYesNo } from "../auth/login/prompts.mjs";
 import { readLocalVersion } from "./version.mjs";
 import {
+  detectShadowedInstall,
+  isShellHome,
+  shadowedInstallLines,
+  writeShadowedInstallAfterUpdate,
+} from "./shadowed-install.mjs";
+import {
   isGitInstall,
   isUpgradePromptSnoozed,
   patchUpdateCache,
@@ -67,7 +73,7 @@ export function shouldSpawnChecker(cache, now = Date.now()) {
  * @param {{ isTTY?: boolean } | null | undefined} stdout
  * @param {{ isTTY?: boolean } | null | undefined} output
  */
-export function isFullyInteractiveTerminal(input, stdout, output) {
+function isFullyInteractiveTerminal(input, stdout, output) {
   return Boolean(input?.isTTY && stdout?.isTTY && output?.isTTY);
 }
 
@@ -173,6 +179,13 @@ function printUpdateTip(localVersion, latestVersion, gitInstall) {
   );
 }
 
+function printShadowedInstall(localVersion, latestVersion, shadow) {
+  process.stderr.write(
+    `\nNexus update available: v${localVersion} → v${latestVersion}\n`
+      + `${shadowedInstallLines(shadow).join("\n")}\n\n`,
+  );
+}
+
 /**
  * @param {{
  *   home: string,
@@ -253,6 +266,8 @@ export async function promptAndMaybeUpgrade({
  *   stdout?: { isTTY?: boolean },
  *   environment?: Record<string, string | undefined>,
  *   now?: number,
+ *   detectShadow?: typeof detectShadowedInstall,
+ *   cwd?: string,
  * }} [options]
  */
 export async function checkForUpdates(command, homeOverride, options = {}) {
@@ -278,7 +293,17 @@ export async function checkForUpdates(command, homeOverride, options = {}) {
   const now = options.now ?? Date.now();
 
   if (localVersion && latestVersion && versionIsNewer(latestVersion, localVersion)) {
-    const canPrompt = shouldPromptUpgrade({
+    // An update only reaches ~/.nexus/cli. When this process runs from another
+    // copy, offering one would repeat on every run without changing anything.
+    const detectShadow = options.detectShadow ?? detectShadowedInstall;
+    // With a `--home` override the update targets that home's install, which
+    // says nothing about the copy this shell starts.
+    const sameHome = isShellHome(home, environment);
+    // When ~/.nexus/cli itself trails the release, the update is still worth
+    // offering: it reaches that copy, and the explanation follows it.
+    const found = sameHome ? detectShadow({ home, environment, cwd: options.cwd }) : null;
+    const shadow = found && !versionIsNewer(latestVersion, found.managedVersion) ? found : null;
+    const canPrompt = !shadow && shouldPromptUpgrade({
       isTTY: isFullyInteractiveTerminal(input, stdout, output),
       isGitInstall: gitInstall,
       cache,
@@ -287,9 +312,14 @@ export async function checkForUpdates(command, homeOverride, options = {}) {
       now,
     });
 
-    if (canPrompt) {
+    if (shadow) {
+      // Declining the update quiets this for as long as it quiets the tip.
+      if (!isUpgradePromptSnoozed(cache, latestVersion, now)) {
+        printShadowedInstall(localVersion, latestVersion, shadow);
+      }
+    } else if (canPrompt) {
       try {
-        await promptAndMaybeUpgrade({
+        const { upgraded } = await promptAndMaybeUpgrade({
           home,
           localVersion,
           latestVersion,
@@ -298,6 +328,10 @@ export async function checkForUpdates(command, homeOverride, options = {}) {
           input,
           output,
         });
+        // The update may have just made ~/.nexus/cli newer than this copy.
+        if (upgraded && sameHome) {
+          writeShadowedInstallAfterUpdate(detectShadow({ home, environment, cwd: options.cwd }));
+        }
       } catch (error) {
         // Only fall back to the tip when the Yes/No prompt itself fails.
         if (error?.code === "ERR_UPGRADE_PROMPT") {

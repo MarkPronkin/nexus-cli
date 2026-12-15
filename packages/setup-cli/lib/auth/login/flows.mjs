@@ -1,6 +1,6 @@
 
 
-import { signInViaDeviceFlow, signInViaLocalhostCallback } from "../browser-auth.mjs";
+import { PAGE_REUSED_FAILURE, signInViaDeviceFlow, signInViaLocalhostCallback } from "../browser-auth.mjs";
 import { KEY_ACTIONS_VERSION, signInViaWebApp, usePasteCode, webAuthorizeVersion } from "../web-authorize.mjs";
 import { resolveSignInOptions } from "./sign-in-token.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig, writeGlobalConfig } from "../../config/global-config.mjs";
@@ -27,7 +27,6 @@ import {
   settleCliKey,
 } from "../../keys/mint-api-key.mjs";
 import { deleteSecret } from "../../keys/secret-store.mjs";
-import { PAGE_REUSED_FAILURE } from "../browser-auth.mjs";
 import { verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
 import { accent, link, withSpinner } from "../../ui/term.mjs";
 import {
@@ -639,10 +638,10 @@ export function accountsForKind(listed, accountType) {
  * Platform's hosted sign-in below.
  * @param {string} home
  * `storedCheck` is login's check of the stored key, reused rather than repeated.
- * @param {{ nextHint?: boolean, accountType?: "nexus" | "platform", rotate?: boolean, report?: SignInReport, json?: boolean, web?: WebFlowOptions, storedCheck?: StoredKeyCheck | null }} [options]
+ * @param {{ nextHint?: boolean, accountType?: "nexus" | "platform", rotate?: boolean, report?: SignInReport, web?: WebFlowOptions, storedCheck?: StoredKeyCheck | null }} [options]
  * @returns {Promise<boolean>} true when handled (signed in, or a fatal stop).
  */
-export async function runBrowserFlow(home, { nextHint = true, accountType, rotate = false, report, json = false, web = {}, storedCheck = null } = {}) {
+export async function runBrowserFlow(home, { nextHint = true, accountType, rotate = false, report, web = {}, storedCheck = null } = {}) {
   const say = (line) => console.log(`  ${line}`);
   console.log("");
 
@@ -808,11 +807,11 @@ async function finishSsoSignIn(home, tokens, accountId, { nextHint, say, report,
  * `nexus login --browser`: a Nexus account's browser sign-in only, no
  * chooser. There is no API-key fallback: a sign-in that doesn't finish fails.
  * @param {string} home
- * @param {{ nextHint?: boolean, rotate?: boolean, json?: boolean, report?: SignInReport, web?: WebFlowOptions }} [options]
+ * @param {{ nextHint?: boolean, rotate?: boolean, report?: SignInReport, web?: WebFlowOptions }} [options]
  * @returns {Promise<boolean>} true when signed in.
  */
-export async function runBrowserSignIn(home, { nextHint = true, rotate = false, json = false, report = {}, web = {} } = {}) {
-  const handled = await runBrowserFlow(home, { nextHint, accountType: "nexus", rotate, report, json, web });
+export async function runBrowserSignIn(home, { nextHint = true, rotate = false, report = {}, web = {} } = {}) {
+  const handled = await runBrowserFlow(home, { nextHint, accountType: "nexus", rotate, report, web });
   if (report.signedIn) {
     return true;
   }

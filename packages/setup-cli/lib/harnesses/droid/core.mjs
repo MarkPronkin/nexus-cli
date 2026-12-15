@@ -307,7 +307,7 @@ export function droidModelId(model) {
  * is sent as `nexus/auto`, which the gateway serves as the same mix.
  * @param {string} wireId
  */
-export function droidRowModel(wireId) {
+function droidRowModel(wireId) {
   return wireId === AUTO_MODEL_ID ? NEXUS_AUTO_MODEL_ID : wireId;
 }
 
@@ -467,7 +467,7 @@ function catalogIdFor(requested, wireId, catalogIds) {
  * harness lists it, reconciled through the shared list policy
  * (lib/harness/catalog-refresh.mjs), with the selected model always present.
  */
-export function droidModelList({ currentIds, catalogModelIds, catalogAvailable, selectedId }) {
+function droidModelList({ currentIds, catalogModelIds, catalogAvailable, selectedId }) {
   return planModelList({
     currentIds,
     freshIds: catalogModelIds.map(droidModelId).filter(Boolean),
@@ -483,7 +483,7 @@ export function droidModelList({ currentIds, catalogModelIds, catalogAvailable, 
  * where the first one was (or at the end). Headers a user added to a Nexus
  * row are kept; Nexus's own are replaced.
  */
-export function patchDroidSettings(settings, { modelId, modelIds, apiKey, apiKeyHelper = "", headers = {}, previousHeaderNames = [] }) {
+function patchDroidSettings(settings, { modelId, modelIds, apiKey, apiKeyHelper = "", headers = {}, previousHeaderNames = [] }) {
   const rows = customModels(settings);
   // Rows are matched by the Fireworks resource they name, not their id: an
   // id can move (a same-slug router joins the catalog), and the user's
@@ -520,7 +520,7 @@ export function patchDroidSettings(settings, { modelId, modelIds, apiKey, apiKey
  * the Nexus rows and, while the default still names one, put the previous
  * default back.
  */
-export function stripDroidSettings(settings, { hadModel = false, previousModel } = {}) {
+function stripDroidSettings(settings, { hadModel = false, previousModel } = {}) {
   const next = { ...settings };
   const rows = customModels(settings).filter((row) => !isNexusDroidRow(row));
   if (Array.isArray(settings.customModels)) {

@@ -121,8 +121,8 @@ function priceFor(model, usage) {
   return null;
 }
 
-function numberValue(value) {
-  return Number.isFinite(value) ? value : 0;
+export function numberValue(value) {
+  return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 /**

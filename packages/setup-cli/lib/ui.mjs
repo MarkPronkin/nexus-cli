@@ -45,6 +45,11 @@ function levenshtein(a, b) {
   return dist[rows - 1][cols - 1];
 }
 
+/** A path as printed in a note: control characters (terminal escapes) shown as "?". */
+export function printable(text) {
+  return String(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+}
+
 /**
  * Nearest candidate by edit distance, or "" when nothing is plausibly close.
  * @param {string} input

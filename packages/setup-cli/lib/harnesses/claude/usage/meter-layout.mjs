@@ -10,10 +10,7 @@ import { formatUsageCost, roundCachePct, usageCacheHitRatio } from "./format.mjs
 
 // ── value formatting ─────────────────────────────────────────────────────────
 
-/**
- * A cost right-aligned so the `$` sits against the digits: `formatUsageCost`
- * (the CLI-wide rule) plus the column width.
- */
+/** A `formatUsageCost` cost, right-aligned in its column. */
 export const money = (v, w = COST_COL) => formatUsageCost(v).padStart(w);
 
 /** Token count as a short magnitude: 1234 -> "1.2k", 2.3e6 -> "2.3M". */
@@ -25,9 +22,7 @@ export function tok(n) {
 
 /**
  * Cache-hit share of prompt tokens for one tally: read / (input + read +
- * write), where write is the optional Anthropic-style cache write.
- *
- * Returns unpadded text; the column table owns alignment.
+ * write). Returns unpadded text; the column table owns alignment.
  */
 export function cachePct(t) {
   const ratio = usageCacheHitRatio({
@@ -36,24 +31,21 @@ export function cachePct(t) {
     cacheWrite: t.cacheWrite,
   });
   if (ratio == null) return "—";
-  // roundCachePct, not Math.round: a 99.85% turn must not print "100%".
   return `${roundCachePct(ratio)}%`;
 }
 
 // ── column geometry ──────────────────────────────────────────────────────────
 
-/** Widest string `tok()` can produce, e.g. "235.8M" — 6 columns. */
+/** Widest string `tok()` can produce, e.g. "235.8M". */
 const TOK_WIDTH = 6;
 
 /**
  * The numeric columns: heading, minimum data width, and how to read a Tally.
- *
- * Each column is as wide as the wider of its heading and its data: `tok()`
- * can emit 6 characters ("235.8M"), wider than "write" or "out".
+ * Each column is as wide as the wider of its heading and its data.
  *
  * Headings are short because every column here is one the prompt text does
  * not get: `uncached` / `cached` are Fireworks' billing pair, and `write` is
- * Anthropic's cache-creation bucket ("cache write tokens").
+ * Anthropic's cache-creation bucket.
  */
 export const TOKEN_COLUMNS = [
   { head: "uncached", data: TOK_WIDTH, read: (t) => tok(t.input) },
@@ -76,9 +68,8 @@ export const TOKEN_COLUMNS_WIDTH = TOKEN_COLUMNS.reduce((n, c) => n + c.width, 0
 export const MODEL_COL = 12;
 
 /**
- * Footer model-name column — full priced labels ("GLM 5.3 Fast (Latest)"), not
- * the compact turn-badge width. Footer rows start their numeric block further
- * right than turn rows so names stay readable without colliding with "GLM 5.3".
+ * Footer model-name column: full priced labels ("GLM 5.3 Fast (Latest)"), so
+ * wider than the turn-badge column.
  */
 export const FOOTER_MODEL_COL = 22;
 
@@ -90,10 +81,8 @@ const TURN_NO_WIDTH = 2;
 
 /**
  * Everything left of the model badge on a header or turn row: gutter, status
- * glyph, turn number, gutter. The header's `#` sits over the number.
- *
- * One space between the number and the badge rather than two — at an 80-column
- * pane every column here is one the prompt text does not get.
+ * glyph, turn number, then one space rather than two, to leave the prompt
+ * text a column. The header's `#` sits over the number.
  */
 export const TURN_NO_PREFIX = `    ${"#".padStart(TURN_NO_WIDTH)} `;
 

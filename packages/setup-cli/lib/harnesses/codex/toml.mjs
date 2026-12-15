@@ -27,7 +27,7 @@ function collectTables(value, path, tables) {
  * A TOML parse error without the parser's code frame: the offending line
  * can hold an API key.
  */
-export class TomlSyntaxError extends Error {
+class TomlSyntaxError extends Error {
   constructor(error) {
     const reason = String(error?.message ?? error).split("\n")[0].replace(/^Invalid TOML document:\s*/, "");
     const where = Number.isInteger(error?.line) ? ` (line ${error.line}, column ${error.column})` : "";

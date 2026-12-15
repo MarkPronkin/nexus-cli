@@ -2,7 +2,7 @@
 export const KEY_STORAGE_ENV = "NEXUS_KEY_STORAGE";
 
 /** @deprecated Renamed to {@link KEY_STORAGE_ENV}. Still read for compatibility. */
-export const LEGACY_KEY_STORAGE_ENV = "FIRECONNECT_SECRET_BACKEND";
+const LEGACY_KEY_STORAGE_ENV = "FIRECONNECT_SECRET_BACKEND";
 
 /**
  * @returns {string}

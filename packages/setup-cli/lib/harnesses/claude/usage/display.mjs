@@ -4,6 +4,8 @@ import { colorsEnabled } from "../../../ui/color.mjs";
 import { ANSI, DATA } from "../../../ui/palette.mjs";
 import { bold } from "../../../ui/style.mjs";
 import {
+  BILLING_LABELS,
+  BILLING_OWNERS,
   UNPRICED_TEXT,
   addUsage,
   sumUsage,
@@ -254,7 +256,41 @@ function aggregateModels(reports) {
   return [...byModel.values()].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0) || a.displayModel.localeCompare(b.displayModel));
 }
 
-function formatHero({ totals, calls, sessions }, width, stream = stdout) {
+const BILLING_COLUMN_WIDTHS = [18, 41];
+
+/**
+ * Billing-owner totals under the hero. Two rows of columns when both fit the
+ * width, so a one-session snapshot still fits a 24-row terminal; otherwise one line per
+ * owner, with the amount on its own line when the label leaves it no room.
+ */
+function formatBillingSplit(billingTotals, width, stream = stdout) {
+  if (!billingTotals) return [];
+  const amounts = BILLING_OWNERS.map((owner) => fmtCostUsd(billingTotals[owner]?.cost));
+  const column = (text, index) => (index < BILLING_COLUMN_WIDTHS.length ? padRight(text, BILLING_COLUMN_WIDTHS[index]) : text);
+  const columns = [
+    BILLING_OWNERS.map((owner, index) => column(dim(BILLING_LABELS[owner], stream), index)).join(""),
+    amounts.map(column).join(""),
+  ];
+  // A long amount would run past the pane: stack instead of clipping it.
+  if (columns.every((line) => visibleWidth(line) <= width)) {
+    return columns;
+  }
+  return BILLING_OWNERS.flatMap((owner, index) => {
+    const label = dim(BILLING_LABELS[owner], stream);
+    return visibleWidth(label) + 1 + visibleWidth(amounts[index]) <= width
+      ? [padLine(label, amounts[index], width)]
+      : [label, padLine("", amounts[index], width)];
+  });
+}
+
+function formatHero({ totals, calls, sessions, billingTotals = null }, width, stream = stdout) {
+  return [
+    ...formatHeroStats({ totals, calls, sessions }, width, stream),
+    ...formatBillingSplit(billingTotals, width, stream),
+  ];
+}
+
+function formatHeroStats({ totals, calls, sessions }, width, stream = stdout) {
   const spend = bold(paint(PRIMARY, fmtCostUsd(totals.cost), stream), stream);
   const tokenSummary = `${paint(INPUT, fmtCompact(totals.input), stream)} in · ${paint(OUTPUT, fmtCompact(totals.output), stream)} out`;
 
@@ -552,6 +588,7 @@ function usageGroupFromInput(input) {
   return {
     sessions,
     totals,
+    billingTotals: input?.billingTotals ?? null,
     calls,
     estimated: input?.estimated ?? false,
     unpriced: input?.unpriced ?? 0,
@@ -590,7 +627,7 @@ function layerTableLimit(input, state, stream = stdout, { creditIndicator = null
   if (!report) return Infinity;
 
   const width = lineWidth(stream);
-  const heroRows = formatHero({ totals: group.totals, calls: group.calls, sessions: sessions.length }, width, stream).length;
+  const heroRows = formatHero({ totals: group.totals, calls: group.calls, sessions: sessions.length, billingTotals: group.billingTotals }, width, stream).length;
   const estimateRows = formatInteractiveEstimateNote(width, stream, { estimated: group.estimated, unpriced: group.unpriced }).length;
   const creditBannerRows = formatCreditStandingBanner(creditIndicator, width, stream).length;
   const creditRows = creditBannerRows > 0 ? creditBannerRows + 1 : 0;
@@ -621,7 +658,7 @@ export function formatClaudeUsageInteractiveFrame(input, state = {}, { stream = 
     "",
     ...formatInteractiveEstimateNote(width, stream, { estimated: group.estimated, unpriced: group.unpriced }),
     "",
-    ...formatHero({ totals: group.totals, calls: group.calls, sessions: sessions.length }, width, stream),
+    ...formatHero({ totals: group.totals, calls: group.calls, sessions: sessions.length, billingTotals: group.billingTotals }, width, stream),
     ...(creditBanner.length > 0 ? ["", ...creditBanner] : []),
     "",
     horizontalRule(width, stream),
@@ -994,7 +1031,7 @@ function formatSessionDetail(report, title, width, stream = stdout) {
     "",
     dim(title, stream),
     "",
-    ...formatHero({ totals: report.grandTotals, calls: report.grandRequests, sessions: 1 }, width, stream),
+    ...formatHero({ totals: report.grandTotals, calls: report.grandRequests, sessions: 1, billingTotals: report.billingTotals }, width, stream),
     "",
     horizontalRule(width, stream),
     dim(name ? "SESSION" : "SESSION ID", stream),
@@ -1009,7 +1046,7 @@ function formatSessionDetail(report, title, width, stream = stdout) {
   return lines;
 }
 
-function formatSummary({ sessions, totals, calls, estimated, unpriced = 0, creditIndicator = null }, stream = stdout) {
+function formatSummary({ sessions, totals, billingTotals = null, calls, estimated, unpriced = 0, creditIndicator = null }, stream = stdout) {
   const width = lineWidth(stream);
   const lines = [];
   const hasNames = sessions.some((report) => Boolean(sessionName(report)));
@@ -1032,7 +1069,7 @@ function formatSummary({ sessions, totals, calls, estimated, unpriced = 0, credi
       "",
       dim(`nexus usage · last ${sessions.length} sessions`, stream),
       "",
-      ...formatHero({ totals, calls, sessions: sessions.length }, width, stream),
+      ...formatHero({ totals, calls, sessions: sessions.length, billingTotals }, width, stream),
       "",
       horizontalRule(width, stream),
       formatSessionSummaryHeader(width, stream, { hasNames }),
@@ -1097,6 +1134,7 @@ export function formatClaudeUsageReportsSummaryDisplay(reportGroup, { stream = s
   return formatSummary({
     sessions,
     totals: reportGroup.grandTotals,
+    billingTotals: reportGroup.billingTotals,
     calls: reportGroup.grandRequests,
     estimated: reportGroup.estimated,
     unpriced: reportGroup.unpriced,

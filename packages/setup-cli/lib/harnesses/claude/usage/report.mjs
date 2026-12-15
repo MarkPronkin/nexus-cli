@@ -4,11 +4,22 @@ import { sanitize } from "../../../ui/sanitize.mjs";
 import { FIREWORKS_PRICING_DOCS_URL } from "../../../fireworks/pricing.mjs";
 import { formatCreditStandingUsageLines } from "../../../fireworks/credit-standing.mjs";
 import {
+  BILLING_LABELS,
+  BILLING_OWNERS,
   UNPRICED_TEXT,
+  addBillingTotals,
   addUsage,
+  billingTotalsForRows,
+  emptyBillingTotals,
   sumUsage,
 } from "./cost.mjs";
-import { computeClaudeUsageCost } from "./pricing.mjs";
+import { computeClaudeUsageCost, numberValue } from "./pricing.mjs";
+import {
+  SESSION_ID_RE,
+  filterNexusSessions,
+  hasNexusSessionRecord,
+  recordedNexusSessionIds,
+} from "../session-records.mjs";
 import { isModeRouterOf } from "../../../fireworks/model-specs.mjs";
 import { stripClaudeCodeContextSuffix } from "../code-context.mjs";
 import { usageCostDigits } from "./format.mjs";
@@ -19,9 +30,8 @@ import {
   sessionId,
 } from "./display.mjs";
 
-export { computeClaudeUsageCost };
+export { computeClaudeUsageCost, numberValue };
 
-const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function expandHome(value, home) {
   if (!value?.startsWith("~")) {
@@ -108,14 +118,41 @@ export function parseLastN(value) {
 /**
  * @param {{ home: string, session?: string }} args
  */
-export async function findClaudeSessionLog({ home, session = "" }) {
-  return (await findClaudeSessionLogs({ home, session, lastN: 1 }))[0];
+export async function findClaudeSessionLog({ home, session = "", nexusOnly = false }) {
+  return (await findClaudeSessionLogs({ home, session, lastN: 1, nexusOnly }))[0];
+}
+
+/** What `--nexus-only` cannot see; shared by the flag help, errors, and `scope`. */
+export const NEXUS_ONLY_LIMITS = "Sessions from before Nexus recorded them, or run with your own status line, have no record and are left out.";
+
+/**
+ * The `scope` block of `--json`: what the report covers and how far to trust it.
+ * @param {{ nexusOnly?: boolean }} [options]
+ */
+export function claudeUsageScope({ nexusOnly = false } = {}) {
+  return {
+    source: "local-logs",
+    estimate: true,
+    sessions: nexusOnly ? "nexus-only" : "all",
+    note: nexusOnly
+      ? `Estimated from local Claude Code transcripts. Only sessions that ran while Nexus routing was on. ${NEXUS_ONLY_LIMITS}`
+      : "Estimated from local Claude Code transcripts. Sessions are picked from every Claude Code session on this machine, whether or not it ran through Nexus.",
+  };
+}
+
+function noNexusSessionsError(what) {
+  return new Error(
+    `${what} ${NEXUS_ONLY_LIMITS} Nothing is recorded while NEXUS_SESSION_RECORDS=0 is set. Run without --nexus-only to see every session.`,
+  );
 }
 
 /**
- * @param {{ home: string, session?: string, lastN?: number|string, withinDays?: number }} args
+ * `nexusOnly` keeps only sessions with a Nexus routing record (see
+ * `../session-records.mjs`); the default keeps every session.
+ *
+ * @param {{ home: string, session?: string, lastN?: number|string, withinDays?: number, nexusOnly?: boolean }} args
  */
-export async function findClaudeSessionLogs({ home, session = "", lastN = 1, withinDays } = {}) {
+export async function findClaudeSessionLogs({ home, session = "", lastN = 1, withinDays, nexusOnly = false } = {}) {
   if (!home) {
     throw new Error("HOME is required to find Claude Code session logs.");
   }
@@ -123,6 +160,9 @@ export async function findClaudeSessionLogs({ home, session = "", lastN = 1, wit
   if (session && isExplicitSessionPath(session)) {
     const explicitPath = path.resolve(expandHome(session, home));
     if (await fileExists(explicitPath)) {
+      if (nexusOnly && !hasNexusSessionRecord(home, path.basename(explicitPath, ".jsonl"))) {
+        throw noNexusSessionsError("That session file has no record of running while Nexus routing was on.");
+      }
       return [explicitPath];
     }
   }
@@ -136,6 +176,18 @@ export async function findClaudeSessionLogs({ home, session = "", lastN = 1, wit
   let withMtime = await filesWithMtime(candidates);
   withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+  if (nexusOnly && !session) {
+    const kept = new Set(filterNexusSessions(
+      withMtime.map(({ filePath }) => path.basename(filePath, ".jsonl")),
+      recordedNexusSessionIds(home),
+      true,
+    ));
+    withMtime = withMtime.filter(({ filePath }) => kept.has(path.basename(filePath, ".jsonl")));
+    if (withMtime.length === 0) {
+      throw noNexusSessionsError(`No Claude Code session under ${claudeDir} has a record of running while Nexus routing was on.`);
+    }
+  }
+
   if (withinDays != null && withinDays !== "") {
     const days = Number(withinDays);
     if (!Number.isFinite(days) || days <= 0) {
@@ -147,13 +199,18 @@ export async function findClaudeSessionLogs({ home, session = "", lastN = 1, wit
 
   if (session) {
     const needle = session.toLowerCase();
-    const exactish = withMtime.find(({ filePath }) => path.basename(filePath, ".jsonl").toLowerCase().startsWith(needle));
-    if (exactish) {
-      return [exactish.filePath];
+    const idOf = ({ filePath }) => path.basename(filePath, ".jsonl");
+    const findIn = (list) => list.find((entry) => idOf(entry).toLowerCase().startsWith(needle))
+      ?? list.find((entry) => idOf(entry).toLowerCase().includes(needle));
+    // A recorded session wins over a newer unrecorded one that shares the needle.
+    const recorded = nexusOnly ? withMtime.filter((entry) => hasNexusSessionRecord(home, idOf(entry))) : withMtime;
+    const match = findIn(recorded);
+    if (match) {
+      return [match.filePath];
     }
-    const fuzzy = withMtime.find(({ filePath }) => path.basename(filePath, ".jsonl").toLowerCase().includes(needle));
-    if (fuzzy) {
-      return [fuzzy.filePath];
+    const unrecorded = nexusOnly ? findIn(withMtime) : undefined;
+    if (unrecorded) {
+      throw noNexusSessionsError(`Session ${idOf(unrecorded)} has no record of running while Nexus routing was on.`);
     }
     throw new Error(`No Claude Code session log matching '${session}' under ${claudeDir}`);
   }
@@ -163,10 +220,6 @@ export async function findClaudeSessionLogs({ home, session = "", lastN = 1, wit
   }
 
   return withMtime.slice(0, parseLastN(lastN)).map(({ filePath }) => filePath);
-}
-
-export function numberValue(value) {
-  return Number.isFinite(value) ? value : 0;
 }
 
 export function cleanSessionName(value) {
@@ -564,6 +617,7 @@ function reportFromRows(filePath, rows, { sessionName = "", includeTiming = fals
     rows: usedRows,
     currentTurnModel: lastRow && lastRow.turn === currentTurn ? lastRow.model : "",
     totals: sumRows(usedRows),
+    billingTotals: billingTotalsForRows(usedRows),
     estimated: usedRows.some((row) => row.estimated),
     unpriced: usedRows.filter((row) => row.priced === false).length,
   };
@@ -623,19 +677,23 @@ async function readClaudeUsageAtPath(sessionPath, { includeTiming = false } = {}
     ...report,
     subagents,
     grandTotals,
+    billingTotals: subagents.reduce(
+      (totals, subagent) => addBillingTotals(totals, subagent.billingTotals),
+      report.billingTotals,
+    ),
     grandRequests: report.requests + subagents.reduce((total, subagent) => total + subagent.requests, 0),
     estimated: report.estimated || subagents.some((subagent) => subagent.estimated),
     unpriced: report.unpriced + subagents.reduce((total, subagent) => total + subagent.unpriced, 0),
   };
 }
 
-export async function readClaudeUsage({ home, session = "", includeTiming = false }) {
-  return readClaudeUsageAtPath(await findClaudeSessionLog({ home, session }), { includeTiming });
+export async function readClaudeUsage({ home, session = "", includeTiming = false, nexusOnly = false }) {
+  return readClaudeUsageAtPath(await findClaudeSessionLog({ home, session, nexusOnly }), { includeTiming });
 }
 
-export async function readClaudeUsages({ home, session = "", lastN = 1 }) {
+export async function readClaudeUsages({ home, session = "", lastN = 1, nexusOnly = false }) {
   const requestedLastN = parseLastN(lastN);
-  const sessionPaths = await findClaudeSessionLogs({ home, session, lastN });
+  const sessionPaths = await findClaudeSessionLogs({ home, session, lastN, nexusOnly });
   const sessions = (await Promise.all(sessionPaths.map(readClaudeUsageAtPath))).filter(reportHasUsage);
   const grandTotals = sessions.reduce(
     (totals, report) => addTotals(totals, report.grandTotals),
@@ -644,6 +702,10 @@ export async function readClaudeUsages({ home, session = "", lastN = 1 }) {
   return {
     sessions,
     grandTotals,
+    billingTotals: sessions.reduce(
+      (totals, report) => addBillingTotals(totals, report.billingTotals),
+      emptyBillingTotals(),
+    ),
     grandRequests: sessions.reduce((total, report) => total + report.grandRequests, 0),
     estimated: sessions.some((report) => report.estimated),
     unpriced: sessions.reduce((total, report) => total + report.unpriced, 0),
@@ -963,6 +1025,14 @@ function formatTotalsLine(label, totals) {
   return `${label}: ${cost} (${fmtInt(totals.input)} input, ${fmtInt(totals.cacheRead)} cache read, ${fmtInt(totals.output)} output)`;
 }
 
+/** One line per billing owner, or nothing for a report built without the split. */
+function formatBillingLines(billingTotals) {
+  if (!billingTotals) {
+    return [];
+  }
+  return BILLING_OWNERS.map((owner) => formatTotalsLine(BILLING_LABELS[owner], billingTotals[owner]));
+}
+
 /**
  * Why a cost column reads `n/a`, named per model so it is actionable.
  *
@@ -1024,6 +1094,7 @@ function formatClaudeUsageVerboseReport(report, { creditIndicator = null } = {})
 
   lines.push("");
   lines.push(formatTotalsLine("Grand total cost", report.grandTotals));
+  lines.push(...formatBillingLines(report.billingTotals));
   lines.push(`Grand requests: ${report.grandRequests}`);
 
   if (report.estimated) {
@@ -1050,6 +1121,7 @@ function formatClaudeUsagePlainSummaryReport(report, { creditIndicator = null } 
   lines.push("");
 
   lines.push(...formatPlainSummaryTable(plainSummaryRowsForReport(report), "Usage summary:"));
+  lines.push(...formatBillingLines(report.billingTotals));
   lines.push(`Grand requests: ${report.grandRequests}`);
 
   if (report.estimated) {
@@ -1087,6 +1159,7 @@ export function formatClaudeUsageReports(reportGroup, { verbose = false, plain =
     });
     lines.push("");
     lines.push(formatTotalsLine(`Grand total cost for last ${sessions.length} sessions`, reportGroup.grandTotals));
+    lines.push(...formatBillingLines(reportGroup.billingTotals));
     lines.push(`Grand requests for last ${sessions.length} sessions: ${reportGroup.grandRequests}`);
     if (reportGroup.estimated) {
       lines.push("Note: Some rows used fallback/reference pricing because the model id was not recognized.");
@@ -1112,6 +1185,7 @@ export function formatClaudeUsageReports(reportGroup, { verbose = false, plain =
     });
     lines.push("");
     lines.push(...formatPlainSessionTotalsTable(sessions, `Session totals for last ${sessions.length} sessions:`));
+    lines.push(...formatBillingLines(reportGroup.billingTotals));
     if (reportGroup.estimated) {
       lines.push("Note: Some rows used fallback/reference pricing because the model id was not recognized.");
     }

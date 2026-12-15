@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 import { keyExportArgv } from "../../../lib/cli/path.mjs";
-import { CODEX_CATALOG_TOML_REF, codexCatalogPath, codexConfigPath, codexDataDir, disableCodexFireworks, enableCodexFireworks } from "../../../lib/harnesses/codex/core.mjs";
+import { CODEX_CATALOG_TOML_REF, codexBackupPath, codexCatalogPath, codexConfigPath, codexDataDir, disableCodexFireworks, enableCodexFireworks } from "../../../lib/harnesses/codex/core.mjs";
 import { clearListPriceCache, setListPriceCacheRates } from "../../../lib/pricing/list-price-cache.mjs";
 import {
   CODEX_AUTO_EFFORT_NOTE,
@@ -543,6 +543,23 @@ describe("reapplyCodexOnUpgrade", () => {
     });
   });
 
+  it("drops an env x-fireworks-api-key when on writes the key into the config", async () => {
+    await withTempHome("codex-literal-env-key-", async (home) => inHome(home, async () => {
+      const configPath = codexConfigPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, LEGACY_CONFIG.replace(
+        /^env_http_headers = .*$/m,
+        'env_http_headers = { "x-fireworks-api-key" = "FIREWORKS_API_KEY", "X-Team" = "TEAM" }',
+      ));
+
+      await enableCodexFireworks({ configPath, dataDir: codexDataDir(home), apiKey: KEY });
+
+      const table = parseToml(await readFile(configPath, "utf8")).tables["model_providers.fireworks-ai"];
+      assert.equal(table.http_headers["x-fireworks-api-key"], KEY);
+      assert.deepEqual({ ...table.env_http_headers }, { "X-Team": "TEAM" });
+    }));
+  });
+
   it("drops leftover env_http_headers provider keys from a sign-in config, then leaves it alone", async () => {
     await withTempHome("codex-upgrade-reon-env-keys-", async (home) => {
       await seedLegacyCodex(home);
@@ -588,6 +605,79 @@ describe("reapplyCodexOnUpgrade", () => {
       assert.match(raw, /\[features\]\nweb_search = true/);
 
       assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+    });
+  });
+
+  it("repairs any other duplicate key in Nexus's provider, never in a personal one", async () => {
+    const duplicate = (raw) => raw.replace(
+      "[model_providers.fireworks-ai]\n",
+      '[model_providers.fireworks-ai]\nname = "Duplicate"\nname = "Duplicate"\n',
+    );
+    await withTempHome("codex-upgrade-reon-duplicate-stripped-", async (home) => {
+      await seedLegacyCodex(home);
+      await inHome(home, () => reapplyCodexOnUpgrade(home));
+      const configPath = codexConfigPath(home);
+      const nexus = duplicate(await readFile(configPath, "utf8"));
+      assert.match(nexus, /HTTP-Referer/);
+      // No backup: ownership must come from the attribution header itself.
+      assert.equal(fs.existsSync(codexBackupPath(codexDataDir(home), configPath)), false);
+      await writeFile(configPath, nexus);
+      assert.throws(() => parseToml(readFileSync(configPath, "utf8")), /redefine|duplicate/i);
+
+      assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), [CODEX_DUPLICATE_KEY_REPAIR_NOTE]);
+      const repaired = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(repaired.root.model_provider, "fireworks-ai");
+      assert.ok(repaired.tables["model_providers.fireworks-ai"]);
+      assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+    });
+    // The repeat inside one inline headers line: that line never parses, so
+    // its attribution is read pair by pair.
+    await withTempHome("codex-upgrade-reon-duplicate-inline-", async (home) => {
+      await seedLegacyCodex(home);
+      await inHome(home, () => reapplyCodexOnUpgrade(home));
+      const configPath = codexConfigPath(home);
+      const valid = await readFile(configPath, "utf8");
+      const line = valid.split("\n").find((text) => text.startsWith("http_headers = {") && text.includes("HTTP-Referer"));
+      assert.ok(line, valid);
+      await writeFile(configPath, valid.replace(line, line.replace("{", '{ "X-Example" = "a", "X-Example" = "b",')));
+      assert.equal(fs.existsSync(codexBackupPath(codexDataDir(home), configPath)), false);
+
+      assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), [CODEX_DUPLICATE_KEY_REPAIR_NOTE]);
+      const repaired = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(repaired.root.model_provider, "fireworks-ai");
+      assert.ok(repaired.tables["model_providers.fireworks-ai"]);
+    });
+    await withTempHome("codex-upgrade-reon-duplicate-personal-", async (home) => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const personal = duplicate([
+        'model_provider = "fireworks-ai"',
+        'model = "accounts/example/models/personal"',
+        "",
+        "[model_providers.fireworks-ai]",
+        'name = "Fireworks"',
+        'base_url = "https://api.fireworks.ai/inference/v1"',
+        'env_key = "FIREWORKS_API_KEY"',
+        'http_headers = { "X-Title" = "Personal" }',
+        "",
+      ].join("\n"));
+      await writeFile(configPath, personal);
+      assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+      assert.equal(await readFile(configPath, "utf8"), personal);
+
+      // An example of Nexus's header inside a multiline string is data.
+      const example = 'developer_instructions = """\nhttp_headers = { "HTTP-Referer" = "nexus/v1.0.0" }\n"""\n' + personal;
+      await writeFile(configPath, example);
+      assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+      assert.equal(await readFile(configPath, "utf8"), example);
+
+      // So is one in a comment after a headers line that repeats a key.
+      const commented = personal.replace('http_headers = { "X-Title" = "Personal" }',
+        'http_headers = { "X-Title" = "a", "X-Title" = "b" } # { "HTTP-Referer" = "nexus/v1.0.0" }');
+      assert.notEqual(commented, personal);
+      await writeFile(configPath, commented);
+      assert.deepEqual(await inHome(home, () => reapplyCodexOnUpgrade(home)), []);
+      assert.equal(await readFile(configPath, "utf8"), commented);
     });
   });
 

@@ -25,6 +25,7 @@ import { windowsProgramFilesRoots, withDefaultWindowsProgramFilesRoots } from ".
  *   commands: string[],
  *   paths: string[],
  *   entries: { dir: string, pattern: RegExp, file?: boolean }[],
+ *   commandDirs: string[],
  * }} InstallSpec
  *
  * @typedef {"installed" | "missing" | "unknown"} InstallState
@@ -234,7 +235,7 @@ export function harnessInstallSpecs(home, { env = process.env, platform = proces
       ? path.join(env.LOCALAPPDATA?.trim() || path.join(home, "AppData", "Local"), "hermes")
       : path.join(home, ".hermes");
   /** @returns {InstallSpec} */
-  const spec = (hint, commands, paths = [], entries = []) => ({ hint, commands, paths, entries });
+  const spec = (hint, commands, paths = [], entries = [], commandDirs = []) => ({ hint, commands, paths, entries, commandDirs });
 
   return {
     // Native installer: ~/.local/bin/claude (claude.exe on Windows). Session
@@ -284,7 +285,15 @@ export function harnessInstallSpecs(home, { env = process.env, platform = proces
         ...extensions(/^openai\.chatgpt-/i),
       ],
     ),
-    [HARNESS.PI]: spec("the `pi` command or Pi's session history", ["pi"], [path.join(home, ".pi", "agent", "sessions")]),
+    // Pi's own installer puts its launcher in ~/.pi/agent/bin, which it adds
+    // to PATH in the interactive shell profile only.
+    [HARNESS.PI]: spec(
+      "the `pi` command or Pi's session history",
+      ["pi"],
+      [path.join(home, ".pi", "agent", "sessions")],
+      [],
+      win ? [] : [path.join(home, ".pi", "agent", "bin")],
+    ),
     // Grok Build is Cursor renamed (`Grok Build.app`, sharing Cursor's
     // user-data folder), so its bundle and AppImage count as a Cursor install.
     // Its shell command is not counted: Grok Build also names a separate
@@ -382,6 +391,7 @@ export function checkHarnessInstall(home, harnessId, options = {}) {
     ...splitPath(env.PATH ?? env.Path, platform),
     ...splitPath(options.loginPath, platform),
     ...commandFallbackDirs(home, options),
+    ...spec.commandDirs,
   ];
   const found = spec.commands.some((name) => findCommandIn(commandDirs, name, { env, platform }))
     || spec.paths.some(hasFootprint)

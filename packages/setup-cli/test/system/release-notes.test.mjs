@@ -120,6 +120,47 @@ describe("release notes", () => {
     assert.equal(releases[0].version, version);
   });
 
+  it("formats the v0.12.9 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.9");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.9/);
+    assert.match(formatted, /Also improved:/);
+    assert.deepEqual(release, {
+      version: "0.12.9",
+      highlights: [
+        "Claude Code: `nexus claude usage` snapshots (`--last-n`, `--plain`, `--verbose`) split their totals into Fireworks-billed, billed by your provider (BYOK, Bedrock), and combined, so you can compare the Fireworks share with your Fireworks dashboard. `--json` reports the split as `billingTotals`. The live meter still shows the combined total only.",
+        "Claude Code: Add `--nexus-only` to `nexus claude usage` to keep only sessions that Nexus's status line recorded in the last 90 days; a session resumed after its record expires is recorded again. Sessions run with your own status line have no record and are left out. `--json` reports which sessions the report covers in `scope`. Export `NEXUS_SESSION_RECORDS=0` before starting Claude Code to stop new records; earlier ones stay until you delete `~/.nexus/statusline-refresh/sessions`.",
+        "Usage: Claude Code usage, its status line and live meter, and Codex usage price calls served on Bedrock and Foundry copies of a model at that model's list rate instead of showing `n/a`. The status line and meter list each copy separately from the direct model.",
+        "Codex and ChatGPT: Switching Nexus off keeps your project trust decisions, providers you added, and unrelated config edits. A model you picked while Nexus was on is not kept. Both commands follow `CODEX_HOME` unless you pass `--home` or `--config-path`.",
+      ],
+      improvements: [
+        "Claude Code: `nexus claude on` shows how to pin the Sonnet and subagent slots when they are left on Claude's defaults: `nexus claude --sonnet auto --subagent auto`. Pin them if your account has no Sonnet credential.",
+        "Codex: Nexus recognizes Codex from its standalone installer again, so it can keep your Fireworks key in Nexus's key store. Switching back to OpenAI restores your earlier model and catalog when it can, and reconnecting offline can reuse a saved catalog.",
+        "Codex security: Removing a saved key cleans it from every Nexus-managed Codex config, including inactive profiles. Personal providers are left alone, and Nexus names any file you need to clean up by hand.",
+        "Pi: Nexus detects Pi from its managed installer, so `nexus pi on` works there, including before Pi's first run and when Pi's own installer put `pi` only in `~/.pi/agent/bin` and that folder is not on `PATH`. If Nexus still can't check that Pi, it says to run the command from a terminal where `pi` works instead of suggesting a second install. When Nexus disconnects Pi because of unsafe project trust settings, it keeps later edits to Pi's settings where it can, and keeps any key it cannot safely restore in its recovery backups.",
+        "Models: Ultra-fast routers for coding models no longer go missing from `nexus model list` and harness pickers.",
+        "Update: When the `nexus` your shell runs is an older copy that `nexus update` does not replace (an old launcher or npm link earlier on `PATH`), Nexus names that copy, and the command that removes it when its path needs no quoting, instead of offering the same update again.",
+        "Pricing: `nexus model list` shows prices for DeepSeek V4.1 Flash 1214 (US), and downloaded pricing labels no longer print terminal control sequences.",
+      ],
+    });
+    const heading = formatted.indexOf("\nAlso improved:\n");
+    assert.ok(heading > 0, "rendered notes have an Also improved heading");
+    for (const item of release.highlights) {
+      const at = formatted.indexOf(`\u2022 ${item}`);
+      assert.ok(at > 0 && at < heading, `highlight renders above Also improved: ${item}`);
+    }
+    for (const item of release.improvements) {
+      assert.ok(formatted.indexOf(`\u2022 ${item}`) > heading, `improvement renders below Also improved: ${item}`);
+    }
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.8", "0.12.9").map((entry) => entry.version), ["0.12.9"]);
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.8 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.8");

@@ -40,7 +40,7 @@ import { promptYesNo } from "../auth/login/prompts.mjs";
 /** Default poll cadence while waiting for an IDE quit. */
 const IDE_QUIT_POLL_MS = 750;
 /** Give the user this long to quit before offering continue-anyway. */
-export const IDE_QUIT_WAIT_MS = 90_000;
+const IDE_QUIT_WAIT_MS = 90_000;
 
 const ENTER_PROMPT = "Press Enter once it's quit: ";
 
@@ -224,7 +224,7 @@ export function isIdeRunning(spec, { platform = os.platform(), spawn = spawnSync
  * @param {string} runningMessage
  * @returns {string}
  */
-export function forcedWarning(runningMessage) {
+function forcedWarning(runningMessage) {
   return `Writing anyway (--force). ${runningMessage.replace(/\s*Or pass --force\b.*$/s, "")}`;
 }
 

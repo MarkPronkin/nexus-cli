@@ -8,10 +8,10 @@ import { readSmallRegularTextNoFollow } from "../../ratings/hook-auth.mjs";
 import { readRawIfExists } from "../opencode/core.mjs";
 import { withCodexConstantFields } from "./catalog.mjs";
 import {
-  codexCatalogPath,
+  codexActiveCatalogPath,
   codexConfigPath,
   codexDataDir,
-  fireconnectManagedVariant,
+  nexusOwnsCodexFireworks,
   snapshotReferencesFireworksCatalog,
 } from "./core.mjs";
 import {
@@ -48,11 +48,12 @@ export async function migrateCodexCatalogConstantsOnUpgrade(home) {
   if (!snapshot.existed || !snapshot.raw.trim()) {
     return false;
   }
-  if (fireconnectManagedVariant(parseToml(snapshot.raw)) !== "fireworks"
-    || !snapshotReferencesFireworksCatalog(snapshot.raw)) {
+  const doc = parseToml(snapshot.raw);
+  const catalogPath = codexActiveCatalogPath(home, codexConfigPath(home), doc);
+  if (!nexusOwnsCodexFireworks(doc, { configPath: codexConfigPath(home), home })
+    || !snapshotReferencesFireworksCatalog(snapshot.raw, catalogPath)) {
     return false;
   }
-  const catalogPath = codexCatalogPath(home);
   const catalog = await readJsonIfExists(catalogPath);
   if (!Array.isArray(catalog?.models)) {
     return false;
@@ -85,7 +86,7 @@ export async function migrateCodexWebSearchOnUpgrade(home) {
   if (!snapshot.existed || !snapshot.raw.trim()) {
     return false;
   }
-  if (fireconnectManagedVariant(parseToml(snapshot.raw)) !== "fireworks") {
+  if (!nexusOwnsCodexFireworks(parseToml(snapshot.raw), { configPath, home })) {
     return false;
   }
   const migrated = stripStaleCodexWebSearchDisabledRaw(snapshot.raw);
@@ -158,7 +159,7 @@ function ambientHomeDir(env = process.env) {
     || (process.platform === "win32" ? env?.USERPROFILE?.trim() || "" : "");
 }
 
-async function isFireworksRoutedCodexConfig(configPath) {
+async function isFireworksRoutedCodexConfig(configPath, { dataDir = "", home = "" } = {}) {
   if (!configPath) {
     return { routed: false };
   }
@@ -179,14 +180,14 @@ async function isFireworksRoutedCodexConfig(configPath) {
     return { routed: false };
   }
   try {
-    return { routed: fireconnectManagedVariant(parseToml(file.content)) === "fireworks" };
+    return { routed: nexusOwnsCodexFireworks(parseToml(file.content), { configPath, dataDir, home }) };
   } catch {
     const repaired = repairDuplicateCodexHttpHeadersRaw(file.content);
     if (repaired === file.content) {
       return { routed: false, reason: "config-invalid-toml" };
     }
     try {
-      return { routed: fireconnectManagedVariant(parseToml(repaired)) === "fireworks" };
+      return { routed: nexusOwnsCodexFireworks(parseToml(repaired), { configPath, dataDir, home }) };
     } catch {
       return { routed: false, reason: "config-invalid-toml" };
     }
@@ -310,7 +311,7 @@ export async function migrateCodexRateHookOptInOnUpgrade(home, { env = process.e
   let installedAny = false;
   const skipped = [];
   for (const [targetConfigPath, targetDataDir] of candidateDataDirs) {
-    const routing = await isFireworksRoutedCodexConfig(targetConfigPath);
+    const routing = await isFireworksRoutedCodexConfig(targetConfigPath, { dataDir: targetDataDir, home });
     if (!routing.routed) {
       if (routing.reason) {
         skipped.push({ hooksPath: codexHooksPathFor(targetConfigPath), reason: routing.reason });

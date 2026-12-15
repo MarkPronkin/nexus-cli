@@ -93,7 +93,7 @@ export async function readCopilotState(dbPath) {
  * @param {{ id: string, settings_json: string }} provider
  * @returns {string}
  */
-export function providerApiKey(provider) {
+function providerApiKey(provider) {
   try {
     const settings = JSON.parse(provider.settings_json || "{}");
     const headers = JSON.parse(settings.headersJson || "{}");

@@ -14,7 +14,7 @@ import {
 } from "./picker-labels.mjs";
 
 /** Marker on settings.modelPicker so `off` can remove Nexus rows only. */
-export const FIRECONNECT_MODEL_PICKER_MANAGED_KEY = "fireconnectManaged";
+const FIRECONNECT_MODEL_PICKER_MANAGED_KEY = "fireconnectManaged";
 export const INVALID_MODEL_PICKER_MESSAGE =
   "Claude Code's modelPicker must be an object whose options are rows with a non-empty model string. "
   + "Nexus CLI did not change it.";
@@ -60,7 +60,7 @@ export function validateClaudeModelPicker(settings) {
  * @param {string} modelId bare or full Fireworks slug
  * @returns {{ model: string, label: string, description: string }}
  */
-export function fireconnectModelPickerOption(modelId) {
+function fireconnectModelPickerOption(modelId) {
   const tagged = shortFireworksModelRef(claudeCodeModelId(modelId));
   return {
     model: tagged,

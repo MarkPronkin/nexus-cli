@@ -455,6 +455,36 @@ describe("commands off PATH", () => {
     });
   });
 
+  for (const platform of ["darwin", "linux"]) {
+    it(`${platform}: finds Pi's own installer launcher in ~/.pi/agent/bin, which no PATH here has`, async () => {
+      await withTempHome("detect-pi-managed-", async (home) => {
+        const { options } = sandbox(home, platform);
+        assert.ok(!detected(home, options).has("pi"));
+        await fakeFile(path.join(home, ".pi", "agent", "bin", "pi"));
+        assert.ok(detected(home, options).has("pi"));
+      });
+    });
+  }
+
+  // POSIX host only: Windows has no execute bit, so X_OK passes for any file.
+  itIfPosix("unix: a non-executable ~/.pi/agent/bin/pi left behind doesn't count", async () => {
+    await withTempHome("detect-pi-managed-noexec-", async (home) => {
+      const { options } = sandbox(home, "darwin");
+      await fakeFile(path.join(home, ".pi", "agent", "bin", "pi"), { executable: false });
+      assert.ok(!detected(home, options).has("pi"));
+    });
+  });
+
+  it("win32: ~/.pi/agent/bin isn't searched, since Pi's installer has no Windows layout", async () => {
+    await withTempHome("detect-pi-managed-win-", async (home) => {
+      const { options } = sandbox(home, "win32");
+      for (const name of ["pi", "pi.EXE", "pi.CMD"]) {
+        await fakeFile(path.join(home, ".pi", "agent", "bin", name));
+      }
+      assert.ok(!detected(home, options).has("pi"));
+    });
+  });
+
   it("win32: finds npm global commands under %APPDATA%\\npm", async () => {
     await withTempHome("detect-fallback-win-", async (home) => {
       const { options } = sandbox(home, "win32");

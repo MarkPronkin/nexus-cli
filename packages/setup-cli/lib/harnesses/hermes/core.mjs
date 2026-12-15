@@ -392,7 +392,7 @@ function registeredHermesModelIds(providerEntry) {
  * }} args
  * @returns {string[]}
  */
-export function hermesModelList({ currentIds, catalogModelIds, catalogAvailable, selectedId }) {
+function hermesModelList({ currentIds, catalogModelIds, catalogAvailable, selectedId }) {
   const ids = planModelList({
     currentIds,
     freshIds: catalogModelIds.map(hermesModelId).filter(Boolean),
@@ -422,7 +422,7 @@ export function hermesModelList({ currentIds, catalogModelIds, catalogAvailable,
  *   previousHeaderNames?: string[],
  * }} opts
  */
-export function patchHermesDocument(doc, { modelId, modelIds, headers = {}, previousHeaderNames = [] }) {
+function patchHermesDocument(doc, { modelId, modelIds, headers = {}, previousHeaderNames = [] }) {
   const modelNode = ensureMapNode(doc, doc, "model");
   const userHeaders = withoutNexusHeaders(
     asPlainObject(modelNode.get("extra_headers", true)?.toJSON?.()) ?? {},

@@ -447,7 +447,7 @@ const AUTO_UNREADABLE = Symbol("auto settings unreadable");
 const NO_BINDING = "Claude Desktop's Nexus token has no saved key binding. Run nexus claude-desktop on, then quit and reopen Claude Desktop.";
 
 export function createShimServer({
-  modelMap, catalogDir, upstreamOrigin = fireworksInferenceUrl(UPSTREAM, activeAccountResidency("claude-desktop")), log = console.log,
+  modelMap, upstreamOrigin = fireworksInferenceUrl(UPSTREAM, activeAccountResidency("claude-desktop")), log = console.log,
   // When provided, requests resolve the model map and discovery list from
   // this live loader (serverless cache + signed catalog) instead of the
   // static modelMap.
@@ -980,7 +980,6 @@ async function main() {
   });
   const server = createShimServer({
     modelMap: state.modelMap,
-    catalogDir,
     lineupLoader,
     autoSettingsLoader: createAutoSettingsLoader({
       configPath: path.join(home, ".nexus", "config.json"),

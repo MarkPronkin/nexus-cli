@@ -24,7 +24,8 @@ import {
   TOKEN_COLUMNS_WIDTH,
   tokenCells,
 } from "./meter-layout.mjs";
-import { badgeName } from "./meter-model.mjs";
+import { splitCloudLabel } from "../../../demo/list-pricing.mjs";
+import { badgeName, copyFooterLabel } from "./meter-model.mjs";
 import {
   ACCENT,
   B,
@@ -181,6 +182,14 @@ export function renderAgentPane(pane, width) {
   return lines.map((l) => (vislen(l) > width ? clipAnsi(l, width) : l));
 }
 
+/** Clip a model label to `w`, clipping the name before a trailing " (Bedrock)". */
+function clipKeepCopy(label, w) {
+  const { base, copy } = splitCloudLabel(label);
+  if (!copy || label.length <= w) return clip(label, w);
+  const tail = ` (${copy})`;
+  return `${clip(base, Math.max(1, w - tail.length))}${tail}`;
+}
+
 /**
  * Per-model breakdown plus the spend-attribution summary rows.
  *
@@ -206,6 +215,14 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
   const fixedRow = FOOTER_LABEL_BLOCK + TOKEN_COLUMNS_WIDTH + 1 + SHARE_COL + 1 + COST_COL;
   const barw = Math.max(0, Math.min(BAR_MAX, width - fixedRow - 2));
 
+  const compactLabels = new Map();
+  const labelCounts = new Map();
+  for (const key of totals.keys()) {
+    const label = copyFooterLabel(key);
+    compactLabels.set(key, label);
+    labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  }
+
   const lines = [];
   for (const [key, t] of totals) {
     const c = colorOf(key);
@@ -214,7 +231,9 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
     const share = `${grand ? ((t.cost / grand) * 100).toFixed(0) : "0"}%`.padStart(SHARE_COL);
     // Full priced label — turn badges stay compact; truncating here made
     // "GLM 5.3 Flash" and "GLM 5.3" indistinguishable in the footer.
-    const label = clip(key, FOOTER_MODEL_COL).padEnd(FOOTER_MODEL_COL);
+    const compact = compactLabels.get(key);
+    const label = clipKeepCopy(labelCounts.get(compact) > 1 ? key : compact, FOOTER_MODEL_COL)
+      .padEnd(FOOTER_MODEL_COL);
     lines.push(
       `  ${c}●${R} ${label}${D}${tokenCells(t)}${R} `
       + `${bar}${GHOST}${share}${R} ${GOLD}${money(t.cost)}${R}`,

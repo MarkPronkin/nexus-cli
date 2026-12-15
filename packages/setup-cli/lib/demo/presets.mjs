@@ -8,7 +8,7 @@
 
 import { readFile as fsReadFile } from "node:fs/promises";
 
-export const HTML_ONLY_SUFFIX =
+const HTML_ONLY_SUFFIX =
   " Return only a single complete HTML file. No explanation, no markdown fences.";
 
 /**
@@ -82,7 +82,7 @@ export const DEMO_PRESET_HINTS = Object.freeze({
  * @param {string} id
  * @returns {PromptPreset}
  */
-export function getPreset(id) {
+function getPreset(id) {
   const preset = DEMO_PRESETS[id];
   if (!preset) {
     throw new Error(
@@ -92,7 +92,7 @@ export function getPreset(id) {
   return preset;
 }
 
-export function wrapCustomPrompt(prompt) {
+function wrapCustomPrompt(prompt) {
   const text = String(prompt ?? "").trim();
   if (!text) {
     return "";

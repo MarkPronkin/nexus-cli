@@ -28,9 +28,6 @@ import {
   stripManagedApiKeyHelper,
 } from "./core.mjs";
 import { isNativeClaudeCredential } from "./env-key.mjs";
-import {
-  FIREWORKS_BASE_URL,
-} from "../../fireworks/model-id.mjs";
 import { assertRequestedModelsServable } from "../../fireworks/model-servability.mjs";
 import {
   MODEL_ACCESS_POLICY_HINT,
@@ -40,6 +37,7 @@ import {
   pickReplacementModel,
 } from "../../fireworks/model-access.mjs";
 import {
+  FIREWORKS_BASE_URL,
   isAnthropicModelId,
   isClaudeModelAlias,
   isClaudeNativeModel,
@@ -59,6 +57,9 @@ import {
 import {
   formatClaudeUsageReport,
   formatClaudeUsageReports,
+  NEXUS_ONLY_LIMITS,
+  claudeUsageScope,
+  findClaudeSessionLog,
   readClaudeUsage,
   readClaudeUsages,
 } from "./usage/report.mjs";
@@ -90,6 +91,7 @@ import {
   claudePathsFor,
   ensureHomeForHarness,
   harnessPathOverrides,
+  pathOverrideFlags,
   withoutPathOverrides,
 } from "../../harness/context.mjs";
 import {
@@ -130,6 +132,7 @@ import { assertBackendCanStore } from "../../keys/storage-report.mjs";
 import { disableWebsearchMcp } from "../../system/websearch-mcp.mjs";
 import { claudeJsonPath } from "../../system/websearch-state.mjs";
 import {
+  claudeNativeSlotHint,
   printClaudePickerSummary,
 } from "./onboarding.mjs";
 import {
@@ -181,7 +184,7 @@ const CLAUDE_FIREROUTER = Object.freeze({
   customHeaderOpenaiKey: true,
 });
 
-export const CLAUDE_ANTHROPIC_KEY_REMOVED_NOTE =
+const CLAUDE_ANTHROPIC_KEY_REMOVED_NOTE =
   "Nexus CLI no longer writes an Anthropic key into Claude Code's settings, so it removed the "
   + "one an earlier `nexus claude` saved. Claude Code's own sign-in pays for Claude turns: "
   + "run `claude login`, or export ANTHROPIC_API_KEY to pay with a key.";
@@ -583,7 +586,7 @@ function resolveClaudeNativeAuth({ baseline, state }) {
  * @param {string} home
  * @returns {Promise<boolean>}
  */
-export async function approveStrayAnthropicApiKey(home) {
+async function approveStrayAnthropicApiKey(home) {
   const key = process.env.ANTHROPIC_API_KEY?.trim() ?? "";
   if (!home || !key) {
     return false;
@@ -976,6 +979,10 @@ export default defineHarnessProfile({
     if (pickerVersionNote) {
       footnotes.push(() => printNote(pickerVersionNote));
     }
+    const nativeSlotHint = claudeNativeSlotHint(mapping, pathOverrideFlags(overrides));
+    if (nativeSlotHint) {
+      footnotes.push(() => printNote(nativeSlotHint));
+    }
     if (rateCommandInstallFailed) {
       footnotes.push(() => printNote("Could not install /rate command autocomplete in commands/rate.md; fix its permissions and re-run `nexus claude on` for interactive /rate."));
     }
@@ -1208,13 +1215,24 @@ export default defineHarnessProfile({
         })().catch(() => null),
     ]);
     const creditStanding = creditStandingJsonPayload(creditIndicator);
+    const nexusOnly = Boolean(ctx.nexusOnly);
+    const scope = claudeUsageScope({ nexusOnly });
+    const withScope = (report) => (creditStanding ? { ...report, scope, creditStanding } : { ...report, scope });
+    // Stderr, so piped snapshot output keeps its shape.
+    const noteScope = () => {
+      if (nexusOnly) console.error(`Showing only sessions that ran while Nexus routing was on. ${NEXUS_ONLY_LIMITS}`);
+    };
     if (shouldRunClaudeUsageLive(ctx)) {
       const withinDays = ctx.days || undefined;
       let session = ctx.session ?? "";
       const pickedAtStartup = !session;
+      if (session && nexusOnly) {
+        // Refuse an unrecorded session up front; the meter resolves it unfiltered.
+        session = await findClaudeSessionLog({ home: ctx.home, session, nexusOnly });
+      }
       if (!session) {
         // Needs stdin TTY for the multi-session menu; otherwise picks newest.
-        session = await promptClaudeUsageSession({ home: ctx.home, withinDays });
+        session = await promptClaudeUsageSession({ home: ctx.home, withinDays, nexusOnly });
         if (!session) {
           return;
         }
@@ -1235,16 +1253,17 @@ export default defineHarnessProfile({
         // "back" somewhere you have been, but the list is a destination in its
         // own right: --session names a starting point, not a cage, and the only
         // way out used to be quitting and rerunning.
-        promptSession: (opts) => promptClaudeUsageSession({ ...opts, withinDays }),
+        promptSession: (opts) => promptClaudeUsageSession({ ...opts, withinDays, nexusOnly }),
       });
       return;
     }
     if (ctx.lastN) {
-      const reportGroup = await readClaudeUsages({ home: ctx.home, session: ctx.session ?? "", lastN: ctx.lastN });
+      const reportGroup = await readClaudeUsages({ home: ctx.home, session: ctx.session ?? "", lastN: ctx.lastN, nexusOnly });
       if (ctx.json) {
-        console.log(JSON.stringify(creditStanding ? { ...reportGroup, creditStanding } : reportGroup, null, 2));
+        console.log(JSON.stringify(withScope(reportGroup), null, 2));
         return;
       }
+      noteScope();
       if (!ctx.verbose && !ctx.plain && hasClaudeUsageRows(reportGroup)) {
         await playUsageIntroAnimation();
         if (canRunClaudeUsageInteractiveDisplay() && await runClaudeUsageInteractiveDisplay(reportGroup, { creditIndicator })) {
@@ -1259,11 +1278,12 @@ export default defineHarnessProfile({
       return;
     }
 
-    const report = await readClaudeUsage({ home: ctx.home, session: ctx.session ?? "" });
+    const report = await readClaudeUsage({ home: ctx.home, session: ctx.session ?? "", nexusOnly });
     if (ctx.json) {
-      console.log(JSON.stringify(creditStanding ? { ...report, creditStanding } : report, null, 2));
+      console.log(JSON.stringify(withScope(report), null, 2));
       return;
     }
+    noteScope();
     if (!ctx.verbose && !ctx.plain && hasClaudeUsageRows(report)) {
       await playUsageIntroAnimation();
       if (canRunClaudeUsageInteractiveDisplay() && await runClaudeUsageInteractiveDisplay(report, { creditIndicator })) {

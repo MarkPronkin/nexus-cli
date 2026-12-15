@@ -63,3 +63,33 @@ export function addUsage(a, b) {
 export function sumUsage(items) {
   return items.reduce(addUsage, emptyUsage());
 }
+
+/** Canonical wording for the billing-owner split; every surface renders these. */
+export const BILLING_LABELS = Object.freeze({
+  fireworks: "Fireworks-billed",
+  provider: "Billed by your provider (BYOK, Bedrock)",
+  combined: "Combined",
+});
+
+export const BILLING_OWNERS = Object.freeze(Object.keys(BILLING_LABELS));
+const hasOwner = (row) => row.priced !== false && row.cost != null;
+
+/**
+ * Split rows by who bills them: a row priced at a Fireworks rate is
+ * Fireworks-billed, any other priced row is billed by the user's provider.
+ * An unpriced row has no known owner, so only `combined` includes it.
+ */
+export function billingTotalsForRows(rows) {
+  return {
+    fireworks: sumUsage(rows.filter((row) => hasOwner(row) && row.fireworks === true)),
+    provider: sumUsage(rows.filter((row) => hasOwner(row) && row.fireworks !== true)),
+    combined: sumUsage(rows),
+  };
+}
+
+/** Add billing totals owner by owner; a missing side counts as empty. */
+export function addBillingTotals(a, b) {
+  return Object.fromEntries(BILLING_OWNERS.map((owner) => [owner, addUsage(a?.[owner], b?.[owner])]));
+}
+
+export const emptyBillingTotals = () => billingTotalsForRows([]);

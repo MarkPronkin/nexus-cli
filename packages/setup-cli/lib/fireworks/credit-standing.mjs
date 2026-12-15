@@ -38,22 +38,18 @@ import { scopedCacheFilePath } from "./serverless-catalog-cache.mjs";
 export const CREDIT_STANDING_DEFAULT_GATEWAY_URL = "https://api.fireworks.ai";
 const DEFAULT_GATEWAY_URL = CREDIT_STANDING_DEFAULT_GATEWAY_URL;
 
-/** Public billing URL where users can review or add Nexus credits. */
 export const NEXUS_BILLING_URL = "https://nexus.fireworks.ai/settings/billing";
 
-/** Refresh cadence for an active Nexus Plan usage snapshot (60 seconds). */
 export const CREDIT_STANDING_TTL_MS = 60_000;
-/** Longer cadence when the gateway definitely reported no active plan or access. */
+/** Refresh cadence once the gateway definitely reported no active plan or access. */
 export const CREDIT_STANDING_NO_PLAN_TTL_MS = 5 * 60_000;
-/** Maximum age a cached standing may be displayed before failing quietly to normal display. */
+/** Oldest cached standing still displayed. */
 export const CREDIT_STANDING_MAX_AGE_MS = 5 * 60_000;
-/** Cooldown / stale-lock window preventing concurrent or tight-loop background refreshes. */
+/** Refresh cooldown, and the age at which a lock counts as stale. */
 export const CREDIT_STANDING_LOCK_TTL_MS = 60_000;
-/** Upper bound on gateway reads during a refresh. */
-export const CREDIT_STANDING_FETCH_TIMEOUT_MS = 5_000;
-/** Upper bound on gateway reads in interactive CLI commands (`usage`, `status`). */
+const CREDIT_STANDING_FETCH_TIMEOUT_MS = 5_000;
+/** For interactive CLI commands (`usage`, `status`). */
 const CREDIT_STANDING_CLI_TIMEOUT_MS = 3_000;
-/** Maximum JSON response body buffered from gateway endpoints (256 KiB). */
 export const MAX_CREDIT_RESPONSE_BYTES = 256 * 1024;
 
 const FUTURE_CLOCK_SKEW_MS = 60_000;
@@ -191,11 +187,10 @@ export function resolveCreditStanding({
 }
 
 /**
- * Compact indicator to display when the user has reached a plan cap and is
- * drawing down (or has exhausted) own-wallet Nexus credits. Returns `null` when
- * under cap, unavailable, org-billed, suspended for non-credit reasons, or
- * unconfirmed so callers stay quiet and never show misleading standing.
- *
+ * The indicator to display once the user has reached a plan cap and is
+ * drawing down (or has exhausted) own-wallet Nexus credits. `null` in every
+ * other case (under cap, org-billed, other suspensions, unconfirmed), so
+ * callers never show a misleading standing.
  * @param {CreditStandingSnapshot | null | undefined} snapshot
  * @returns {ActiveCreditIndicator | null}
  */
@@ -213,8 +208,7 @@ export function resolveActiveCreditIndicator(snapshot) {
 }
 
 /**
- * Plain-text notice lines for CLI usage views (`nexus claude usage`).
- * Empty when no credit indicator is active.
+ * Notice lines for CLI usage views (`nexus claude usage`); empty without an indicator.
  * @param {ActiveCreditIndicator | null | undefined} indicator
  * @returns {string[]}
  */
@@ -228,8 +222,7 @@ export function formatCreditStandingUsageLines(indicator) {
 }
 
 /**
- * Structured JSON payload for CLI `--json` views when an indicator is active,
- * or `null` when nothing should be added.
+ * Payload for CLI `--json` views, or `null` without an indicator.
  * @param {ActiveCreditIndicator | null | undefined} indicator
  */
 export function creditStandingJsonPayload(indicator) {
@@ -268,9 +261,8 @@ export function creditStandingCachePath(home, keyFingerprint = "") {
 }
 
 /**
- * Per-key sanitized last-attempt diagnostic file inside `statusline-refresh/`.
- * Records non-PII failure/unconfirmed metadata so `nexus status --verbose` can
- * explain why no credit indicator appeared while keeping the status line quiet.
+ * Per-key last-attempt diagnostic file inside `statusline-refresh/`: non-PII
+ * metadata that lets `nexus status --verbose` explain a missing indicator.
  * @param {string} [home]
  * @param {string} [keyFingerprint]
  */
@@ -294,14 +286,13 @@ export function creditStandingLockPath(home, keyFingerprint = "") {
 }
 
 /** @param {string} [home] */
-export function creditStandingStoredKeyFingerprintPath(home) {
+function creditStandingStoredKeyFingerprintPath(home) {
   return scopedCacheFilePath(path.join(CACHE_SUBDIR, STORED_KEY_FP_FILENAME), home);
 }
 
 /**
- * Read a private local state file only when `lstatSync` confirms it is a
- * regular file within `maxBytes`. Prevents named pipes (FIFOs) or symlinks
- * from blocking the synchronous status-line hot path.
+ * Read a local state file only when it is a regular file within `maxBytes`,
+ * so a FIFO or symlink never blocks the synchronous status-line hot path.
  */
 function readRegularFileSync(filePath, maxBytes = MAX_LOCAL_STATE_BYTES) {
   try {
@@ -353,7 +344,6 @@ function finiteNumberOrNull(value) {
 }
 
 /**
- * Parse a plan usage response JSON object.
  * @param {unknown} body
  * @returns {{ monthlyUsedPercent: number | null, sessionUsedPercent: number | null, overageStatus: string | null } | null}
  */
@@ -687,7 +677,7 @@ export function readActiveCreditIndicator(home, {
   }
 }
 
-/** Generate a unique ownership token for a single credit-standing refresh lock. */
+/** A unique ownership token for one refresh lock. */
 export function createRefreshLockToken() {
   return `${process.pid}-${randomBytes(12).toString("hex")}`;
 }
@@ -915,10 +905,7 @@ async function boundedGet(url, apiKey, deadline, fetchFn) {
   }
 }
 
-/**
- * Internal snapshot fetcher returning both the public outcome and any
- * sanitized diagnostic metadata for `credit-standing-<fp16>.last.json`.
- */
+/** The public outcome plus sanitized metadata for `credit-standing-<fp16>.last.json`. */
 async function fetchCreditStandingSnapshotDetailed({
   apiKey,
   userName,
@@ -1042,10 +1029,8 @@ export async function fetchCreditStandingSnapshot(options) {
 }
 
 /**
- * Resolve `accounts/{account}/users/{user}` for `apiKey` within `deadline`:
- * checks the local sign-in record first (zero network), and delegates fallback
- * verification + user lookup to the shared `lookupUserNameForKey` helper.
- * Never throws.
+ * `accounts/{account}/users/{user}` for `apiKey` within `deadline`: the local
+ * sign-in record first (no network), then `lookupUserNameForKey`. Never throws.
  */
 async function resolveUserNameBounded({ apiKey, home, userName = "", gatewayUrl = "", deadline, env = process.env, fetchFn = fetch }) {
   if (parseUserResourceName(userName)) return userName.trim();
@@ -1133,9 +1118,9 @@ async function resolveNonInteractiveStoredKey(home, { detectBackendFn } = {}) {
 }
 
 /**
- * Persist a refreshed record (and update or clear the sanitized last-attempt
- * diagnostic) only while this caller still owns its lock (when lock-coordinated),
- * keeping the lock as a cooldown if the cache write fails.
+ * Persist a refreshed record and update or clear the last-attempt diagnostic,
+ * only while this caller still owns its lock (when lock-coordinated). A failed
+ * cache write keeps the lock as a cooldown.
  * @returns {{ lostOwnership: boolean }}
  */
 function commitCreditStandingCache({

@@ -41,7 +41,7 @@ function prettyClaudeLabel(modelId) {
 }
 
 /** Claude Code subscription aliases — routed through Fireworks when fireconnected. */
-export const ANTHROPIC_SLOT_IDS = Object.freeze(["opus", "sonnet", "haiku", "fable"]);
+const ANTHROPIC_SLOT_IDS = Object.freeze(["opus", "sonnet", "haiku", "fable"]);
 
 /**
  * Concrete canonical Anthropic model ids for each slot — the Claude 5 family
@@ -132,7 +132,7 @@ export function refreshDemoPickerFromServerlessCatalog() {
  * the catalog only lists what this account may use.
  * @returns {string[]}
  */
-export function demoFireworksPickerIds() {
+function demoFireworksPickerIds() {
   if (demoPickerFireworksIds) {
     return demoPickerFireworksIds;
   }
@@ -233,9 +233,8 @@ function toDemoRateShape(pricing, { label, pricingRef }) {
  * Unpriced shape for a delegating router: no pre-run cost, priced after the
  * run from the backend model that actually served the request.
  * @param {string} id
- * @param {string} labelPrefix Optional "Claude Opus (via …)" prefix for slots.
  */
-function unpricedRouterRates(id, labelPrefix = null) {
+function unpricedRouterRates(id) {
   return {
     inputPerMillion: null,
     outputPerMillion: null,
@@ -245,9 +244,7 @@ function unpricedRouterRates(id, labelPrefix = null) {
     cacheReadPerMillion: null,
     tier: "unpriced",
     source: "",
-    label: labelPrefix
-      ? `${labelPrefix} (via ${demoModelLabel(id)})`
-      : demoModelLabel(id),
+    label: demoModelLabel(id),
     estimated: true,
   };
 }
@@ -257,23 +254,19 @@ function unpricedRouterRates(id, labelPrefix = null) {
  * per-token price of its own. If the catalog does not publish a rate for the
  * selected router, leave the pre-run rate unavailable; the demo runner prices
  * the backend model that actually served the request once usage arrives.
- *
- * Shared by the top-level `firerouter` demo id and by Anthropic slots whose
- * pinned backend is FireRouter (e.g. `opus` -> `firerouter[1m]`).
  * @param {string} id
- * @param {string} labelPrefix Optional "Claude Opus (via …)" prefix for slots.
  * @returns {{ inputPerMillion: number | null, outputPerMillion: number | null, cachedInputPerMillion: number | null, cacheWrite1hPerMillion: number | null, cacheWrite5mPerMillion: number | null, cacheReadPerMillion: number | null, tier: string, source: string, label: string, estimated: boolean } | null}
  */
-function firerouterRates(id, labelPrefix = null) {
+function firerouterRates(id) {
   const p = lookupFireworksPricing(id)
     ?? lookupFireworksPricing(FIREROUTER_ROUTER_ID);
   if (p) {
     return toDemoRateShape(p, {
-      label: labelPrefix ? `${labelPrefix} (via ${p.label})` : p.label,
+      label: p.label,
       pricingRef: id,
     });
   }
-  return unpricedRouterRates(id, labelPrefix);
+  return unpricedRouterRates(id);
 }
 
 /**

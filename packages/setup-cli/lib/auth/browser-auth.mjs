@@ -34,20 +34,20 @@ import { warnInsecureUrlOverride } from "../system/url-override-warning.mjs";
  * public OAuth client — no secret exists). Env overrides point the CLI at a
  * different pool.
  */
-export const OAUTH_CLIENT_ID = process.env.NEXUS_OAUTH_CLIENT_ID?.trim()
+const OAUTH_CLIENT_ID = process.env.NEXUS_OAUTH_CLIENT_ID?.trim()
   || "sueas7prsfrdp16nantbeqcjv";
-export const COGNITO_DOMAIN = process.env.NEXUS_COGNITO_DOMAIN?.trim()
+const COGNITO_DOMAIN = process.env.NEXUS_COGNITO_DOMAIN?.trim()
   || "https://fireworks.auth.us-west-2.amazoncognito.com";
-export const COGNITO_POOL_ID = process.env.NEXUS_COGNITO_POOL_ID?.trim()
+const COGNITO_POOL_ID = process.env.NEXUS_COGNITO_POOL_ID?.trim()
   || "us-west-2_feAWJl2Gd";
 const DEFAULT_DEVICE_AUTH_URL = "https://device-auth.fireworks.ai";
 // How long the first request may take before the one-time code is skipped.
 const DEVICE_PROBE_TIMEOUT_MS = 8_000;
-export const DEVICE_AUTH_URL = process.env.NEXUS_DEVICE_AUTH_URL?.trim()
+const DEVICE_AUTH_URL = process.env.NEXUS_DEVICE_AUTH_URL?.trim()
   || DEFAULT_DEVICE_AUTH_URL;
 
 /** The exact redirect URI registered on the Cognito app client (root path, port 18000). */
-export const CALLBACK_URI = "http://localhost:18000";
+const CALLBACK_URI = "http://localhost:18000";
 const CALLBACK_PORT = 18000;
 const CALLBACK_TIMEOUT_MS = 300_000;
 /** How long the sign-in page's custom-SSO account lookup may take. */

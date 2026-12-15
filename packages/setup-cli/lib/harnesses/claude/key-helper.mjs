@@ -7,10 +7,10 @@
  * in `-p` too, and re-runs it every 5 minutes and after a 401, so a rotated
  * key is picked up without rewriting settings.
  *
- * Opt-in: `NEXUS_CLAUDE_KEY_HELPER=1` turns it on, and a later `on` keeps
- * it (an upgrade or `nexus auto` re-runs `on` without the variable) until
- * `NEXUS_CLAUDE_KEY_HELPER=0`. Without it the key stays in the
- * X-Fireworks-Api-Key header as before.
+ * Opt-in: `NEXUS_CLAUDE_KEY_HELPER=1` (or `=always`, even over a claude.ai
+ * sign-in) turns it on, and a later `on` keeps it (an upgrade or `nexus auto`
+ * re-runs `on` without the variable) until `=0`. Without it the key stays in
+ * the X-Fireworks-Api-Key header as before.
  *
  * The helper outranks every other Claude Code credential except
  * ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN, a claude.ai sign-in included (and
@@ -117,15 +117,13 @@ function strictKeyExportArgv(home, options = {}) {
 
 /**
  * The apiKeyHelper command string for `home`: the lean export script run by
- * the absolute Node, so it works where Claude Code runs it without `node` on
- * PATH. Outside Windows that Node is reached through the node finder
- * (`/bin/sh -c <script> <node> …`, see node-finder.mjs), so removing that
- * Node version doesn't break Claude Code. On Windows, where Claude Code runs
- * it through cmd.exe, it starts with WINDOWS_NODE_ENV_CLEAR instead. Claude
- * Code hands the string to a shell, so each argument is quoted to read the
- * same in sh and cmd.exe where it can be, and POSIX-quoted otherwise. "" when
- * a path can't be quoted for Windows (the caller keeps the key in
- * settings.json then).
+ * the absolute Node, so it works without `node` on PATH. Outside Windows it
+ * goes through the node finder (see node-finder.mjs), so removing that Node
+ * version doesn't break Claude Code; on Windows it starts with
+ * WINDOWS_NODE_ENV_CLEAR. Claude Code hands the string to a shell, so each
+ * argument is quoted to read the same in sh and cmd.exe where it can be, and
+ * POSIX-quoted otherwise. "" when a path can't be quoted for Windows (the
+ * caller keeps the key in settings.json then).
  * @param {string} home
  * @param {{ argv?: typeof keyExportArgv, platform?: NodeJS.Platform }} [deps]
  */
@@ -144,11 +142,10 @@ export function claudeKeyHelperCommand(home, { argv = strictKeyExportArgv, platf
 }
 
 /**
- * The parts of an apiKeyHelper command string: the Node it names, the
- * export's own arguments (entry script first), and whether it goes through
- * the node finder, with the finder script's text (WINDOWS_NODE_ENV_CLEAR for
- * the Windows form, "" for the direct one).
- * null for an empty or unreadable command.
+ * The parts of an apiKeyHelper command string: its Node, the export's
+ * arguments (entry script first), whether it goes through the node finder,
+ * and the finder script's text (WINDOWS_NODE_ENV_CLEAR for the Windows form,
+ * "" for the direct one). null for an empty or unreadable command.
  * @param {unknown} command
  * @returns {{ finder: boolean, script: string, node: string, entry: string[] } | null}
  */
@@ -215,11 +212,10 @@ function isExecutableFile(file) {
 }
 
 /**
- * Run an apiKeyHelper command string as Claude Code does: through the shell
- * (`sh -c`, or cmd.exe on Windows), no TTY (stdin ignored), bounded time and
- * output. Resolves its trimmed stdout, or "" on any failure. stdout holds the
- * key: it goes back to the caller only, never logged. Never rejects. On a
- * timeout or too much output the whole process group goes (outside
+ * Run an apiKeyHelper command string as Claude Code does: through the shell,
+ * no TTY (stdin ignored), bounded time and output. Resolves its trimmed
+ * stdout (the key: never logged), or "" on any failure. Never rejects. On a
+ * timeout or too much output the whole process group is killed (outside
  * Windows), so a child the shell started can't keep this process alive.
  * @param {string} command
  * @param {{ env?: NodeJS.ProcessEnv, timeoutMs?: number, maxBytes?: number, spawnFn?: typeof spawn }} [options]
@@ -286,12 +282,10 @@ function present(value) {
 
 /**
  * Whether Claude Code is signed in to claude.ai: a `.claude.json` it reads
- * names the signed-in account (`oauthAccount`). It looks in `~/.claude.json`,
- * in `$CLAUDE_CONFIG_DIR/.claude.json`, and next to a custom settings file
- * (a `--settings-path` in a Claude config folder), and any one counts. Reads
- * only that account record, never a token. A file that is there but can't
- * be read counts as signed in, so the helper never takes over a sign-in
- * nobody could check.
+ * (`~/.claude.json`, `$CLAUDE_CONFIG_DIR/.claude.json`, or one next to a
+ * custom settings file) names the signed-in account (`oauthAccount`). Reads
+ * only that account record, never a token. An unreadable file counts as
+ * signed in, so the helper never takes over a sign-in nobody could check.
  * @param {string} home
  * @param {{ settingsPath?: string, env?: NodeJS.ProcessEnv }} [options]
  */
@@ -312,9 +306,9 @@ export async function claudeAiLoginPresent(home, { settingsPath = "", env = proc
 }
 
 /**
- * Whether the user has opted in to the helper: NEXUS_CLAUDE_KEY_HELPER=1 or
- * =0 decides; otherwise the choice `on` saved in provider state, or (from a
- * release that didn't save it) whether Nexus's helper is set up now.
+ * Whether the user has opted in to the helper: NEXUS_CLAUDE_KEY_HELPER=1,
+ * =always or =0 decides; otherwise the choice `on` saved in provider state, or
+ * (from a release that didn't save it) whether Nexus's helper is set up now.
  * @param {Record<string, any>} settings live Claude Code settings
  * @param {{ keyHelperOptIn?: boolean, managedApiKeyHelper?: string }} state
  * @param {NodeJS.ProcessEnv} [env]
@@ -344,12 +338,10 @@ export function claudeKeyHelperOverSignIn(state, env = process.env) {
 
 /**
  * Why the helper must not be used whatever the key store holds: not opted in
- * ("off": no NEXUS_CLAUDE_KEY_HELPER=1 and no helper set up already),
- * opted out ("disabled"), or an Anthropic credential of the user's own that
- * the helper would outrank (see the module comment). "" when none applies.
- * `settings` are the live Claude Code settings: an Anthropic OAuth token in
- * their env, or an apiKeyHelper of the user's own added since `on` first
- * ran, stays through the write and would be outranked or replaced.
+ * ("off"), opted out ("disabled"), or an Anthropic credential of the user's
+ * own that the helper would outrank (see the module comment). "" when none
+ * applies. `settings` are the live Claude Code settings: an OAuth token in
+ * their env, or the user's own apiKeyHelper, stays through `on`'s write.
  * @param {{
  *   nativeAuth?: { anthropicApiKey?: string, anthropicAuthToken?: string, nativeApiKeyHelper?: unknown },
  *   env?: NodeJS.ProcessEnv,
@@ -379,8 +371,7 @@ export function claudeKeyHelperBlocker({
     return "anthropic-credential";
   }
   // Bedrock, Vertex or Foundry, or an Anthropic profile or federation rule:
-  // Claude Code authenticates another way, and the helper would take over or
-  // be ignored. Either way, today's header is the safe setup.
+  // Claude Code authenticates another way, so the header is the safe setup.
   if (CLAUDE_OTHER_AUTH_ENV.some((name) => otherAuthSet(name, env[name]) || otherAuthSet(name, settings?.env?.[name]))) {
     return "anthropic-credential";
   }
@@ -438,11 +429,10 @@ export const CLAUDE_KEY_HELPER_OVER_SIGN_IN_NOTE =
  * Plan the Fireworks key for `claude on`: the helper command, or why the key
  * stays in settings.json. The helper is used only when opted in, nothing
  * would be outranked by it (see the module comment), and `nexus key export
- * --stored-only` returns the key `on` is configuring, so a key that only came
- * from `--api-key`, or a key store that can't be read now, keeps today's
- * header. Last, it runs the command the way Claude Code will and uses it
- * only if that prints the key: a macOS keychain item an older Nexus stored
- * can read here at a terminal but not under Claude Code. Never rejects.
+ * --stored-only` returns the key `on` is configuring (not one that only came
+ * from `--api-key`, or an unreadable key store). Last, the command must print
+ * the key when run the way Claude Code will: a macOS keychain item an older
+ * Nexus stored can read at a terminal but not under Claude Code. Never rejects.
  * @param {{
  *   home: string,
  *   effectiveKey: string,
@@ -559,11 +549,10 @@ async function readClaudeSettingsAndState({ settingsPath, dataDir }) {
 
 /**
  * Whether the Claude Code settings at `settingsPath` get the Fireworks key
- * from Nexus's apiKeyHelper, so they always send the stored key and a key
- * store has nothing in them to re-point: the helper is Nexus's, they route
- * to Fireworks, no Anthropic key in their env outranks it, and (given
- * `home`) it reads that home's key store. False when either file can't be
- * read.
+ * from Nexus's apiKeyHelper, so a key store has nothing in them to re-point:
+ * the helper is Nexus's, they route to Fireworks, no Anthropic key in their
+ * env outranks it, and (given `home`) it reads that home's key store. False
+ * when either file can't be read.
  * @param {{ settingsPath: string, dataDir: string, home?: string }} paths
  */
 export async function claudeSettingsUseNexusKeyHelper(paths) {
@@ -587,11 +576,10 @@ export async function claudeSettingsUseNexusKeyHelper(paths) {
 
 /**
  * Whether the Claude Code settings at `settingsPath` hold a usable copy of a
- * Fireworks key, for logout's key-copy note: "none" when they get it from
- * Nexus's apiKeyHelper and carry no Fireworks key anywhere in their env,
- * "copy" when they are routed through Fireworks otherwise or can't be read
- * (they may still hold the key), and "unrouted" for settings that are
- * missing or pointed elsewhere.
+ * Fireworks key, for logout's key-copy note: "none" when they use Nexus's
+ * apiKeyHelper and have no Fireworks key in their env, "copy" when they
+ * otherwise route through Fireworks or can't be read (they may still hold
+ * the key), and "unrouted" when missing or pointed elsewhere.
  * @param {{ settingsPath: string, dataDir: string }} paths
  * @returns {Promise<"none" | "copy" | "unrouted">}
  */

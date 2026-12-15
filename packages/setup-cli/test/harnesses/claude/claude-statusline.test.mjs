@@ -33,6 +33,7 @@ import {
   writeCreditStandingCache,
   writeStoredKeyFingerprint,
 } from "../../../lib/fireworks/credit-standing.mjs";
+import { clearListPriceCache, setListPriceCacheRates } from "../../../lib/pricing/list-price-cache.mjs";
 import { mockServerlessModel, mockServerlessModelRows, runFireconnect, withTempHome } from "../../helpers.mjs";
 import { clearMintedKeyState, mintedKeyStatePath, writeMintedKeyState } from "../../../lib/keys/mint-api-key.mjs";
 
@@ -227,6 +228,189 @@ describe("claude status line", () => {
       assert.doesNotMatch(plain, /cost n\/a/, plain);
       assert.equal((plain.match(/GPT-6 Astra/g) ?? []).length, 1, plain);
       assert.doesNotMatch(plain, /astra n\/a/, plain);
+    });
+  });
+
+  it("shows Bedrock copies as their own distinctly labelled legend rows", async () => {
+    await withTempHome("statusline-cloud-copies", async (home) => {
+      for (const [direct, copy, directLabel, copyLabel, rate] of [
+        ["claude-opus-5-5", "claude-opus-5-5-bedrock", "Claude Opus 5.5", "Claude Opus 5.5 (Bedrock)", 0.4],
+        ["gpt-6-sol", "gpt-6-sol-foundry", "GPT-6 Sol", "GPT-6 Sol (Foundry)", 0.2],
+      ]) {
+        const transcript = path.join(home, `${copy}.jsonl`);
+        await writeFile(transcript, [
+          assistantLine({ id: "m1", model: direct, input: 100_000 }),
+          assistantLine({ id: "m2", model: copy, input: 100_000 }),
+          assistantLine({ id: "m3", model: copy, input: 100_000 }),
+        ].join("\n"));
+
+        const usage = await claudeStatusLineUsage(transcript, { home });
+        assert.deepEqual(usage.models.map((m) => m.label).sort(), [copyLabel, directLabel].sort());
+        const byLabel = Object.fromEntries(usage.models.map((m) => [m.label, m]));
+        assert.equal(byLabel[directLabel].calls, 1);
+        assert.equal(byLabel[copyLabel].calls, 2);
+        assert.equal(byLabel[directLabel].cost, rate);
+        assert.equal(byLabel[copyLabel].cost, rate * 2);
+
+        const plain = stripAnsi(await renderClaudeStatusLine({
+          model: { id: direct },
+          transcript_path: transcript,
+        }, { home }));
+        assert.match(plain, new RegExp(`${copyLabel.replace(/[().]/g, "\\$&")} \\$`), plain);
+        assert.match(plain, new RegExp(`${directLabel.replace(/\./g, "\\.")} \\$`), plain);
+        assert.doesNotMatch(plain, /n\/a/, plain);
+      }
+    });
+  });
+
+  it("names the cloud on a lone cloud-copy row", async () => {
+    await withTempHome("statusline-lone-copy", async (home) => {
+      for (const [model, expected] of [
+        ["claude-opus-5-5-bedrock", "Claude Opus 5.5 (Bedrock)"],
+        ["gpt-6-sol-foundry", "GPT-6 Sol (Foundry)"],
+      ]) {
+        const transcript = path.join(home, `${model}.jsonl`);
+        await writeFile(transcript, assistantLine({ id: "m1", model, input: 100_000 }));
+        const plain = stripAnsi(await renderClaudeStatusLine({
+          model: { id: model },
+          transcript_path: transcript,
+        }, { home }));
+        assert.ok(plain.includes(expected), plain);
+      }
+    });
+  });
+
+  it("labels only the served copy as Bedrock when the cache includes a cloud name", async () => {
+    await withTempHome("statusline-cloud-label", async (home) => {
+      try {
+        const label = "GPT-6 Sol Extended Reasoning Preview";
+        setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: `${label} (Bedrock)` } } });
+        const transcript = path.join(home, "cloud-label.jsonl");
+        await writeFile(transcript, [
+          assistantLine({ id: "m1", model: "gpt-6-sol", input: 100_000 }),
+          assistantLine({ id: "m2", model: "gpt-6-sol-bedrock", input: 200_000 }),
+        ].join("\n"));
+        const plain = stripAnsi(await renderClaudeStatusLine({
+          model: { id: "gpt-6-sol" }, transcript_path: transcript,
+        }, { home }));
+        assert.match(plain, new RegExp(`${label} \\$0\\.2000`), plain);
+        assert.match(plain, new RegExp(`${label} \\(Bedrock\\) \\$0\\.4000`), plain);
+      } finally {
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("keeps the spend bar bounded with a nearly offsetting negative copy counter", async () => {
+    await withTempHome("statusline-negative-usage", async (home) => {
+      const transcript = path.join(home, "negative-usage.jsonl");
+      await writeFile(transcript, [
+        assistantLine({ id: "m1", model: "claude-opus-5-5", input: 1_000_000_000 }),
+        assistantLine({ id: "m2", model: "claude-opus-5-5-foundry", input: 1_000_000_000 }),
+        assistantLine({ id: "m3", model: "claude-opus-5-5-bedrock", input: -1_999_999_999, output: 1 }),
+      ].join("\n"));
+      const plain = stripAnsi(await renderClaudeStatusLine({
+        model: { id: "claude-opus-5-5" }, transcript_path: transcript,
+      }, { home }));
+      assert.match(plain, /Claude Opus 5\.5 \(Bedrock\)/, plain);
+      assert.ok(plain.length < 1000, plain.slice(0, 300));
+      const usage = await claudeStatusLineUsage(transcript, { home });
+      assert.ok(usage.models.every(({ costShare }) => costShare >= 0 && costShare <= 1));
+      assert.equal(usage.models.find(({ id }) => id === "claude-opus-5-5-bedrock").cost, 0.00002);
+    });
+  });
+
+  it("renders a status line for a label with tens of thousands of cloud qualifiers", async () => {
+    await withTempHome("statusline-qualifier-flood", async (home) => {
+      try {
+        setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: `GPT-6 Sol${" (Bedrock)".repeat(50_000)}` } } });
+        const transcript = path.join(home, "flood.jsonl");
+        await writeFile(transcript, assistantLine({ id: "m1", model: "gpt-6-sol", input: 100_000 }));
+        const plain = stripAnsi(await renderClaudeStatusLine({
+          model: { id: "gpt-6-sol" },
+          transcript_path: transcript,
+        }, { home }));
+        assert.match(plain, /GPT-6 Sol/, plain.slice(0, 300));
+        // The flood is capped and peeled once, never printed whole.
+        assert.ok(plain.split("\n").every((line) => line.length <= 200), plain.slice(0, 300));
+      } finally {
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("renders a status line quickly for a label of 100k unmatched openers", async () => {
+    await withTempHome("statusline-opener-flood", async (home) => {
+      try {
+        for (const name of ["GPT-6 Sol " + "(".repeat(100_000), "GPT-6 Sol " + "(".repeat(100_000) + " (Bedrock)"]) {
+          setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: name } } });
+          for (const model of ["gpt-6-sol", "gpt-6-sol-bedrock"]) {
+            const transcript = path.join(home, `${model}.jsonl`);
+            await writeFile(transcript, assistantLine({ id: "m1", model, input: 100_000 }));
+            const start = performance.now();
+            const plain = stripAnsi(await renderClaudeStatusLine({ model: { id: model }, transcript_path: transcript }, { home }));
+            assert.ok(performance.now() - start < 2_000, "status line should not stall");
+            assert.match(plain, /GPT-6 Sol/, plain.slice(0, 300));
+          }
+        }
+      } finally {
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("keeps a multiline cached label on one legend line", async () => {
+    await withTempHome("statusline-multiline-label", async (home) => {
+      try {
+        setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: "GPT-6\nSol\r\t" } } });
+        const transcript = path.join(home, "multi.jsonl");
+        await writeFile(transcript, assistantLine({ id: "m1", model: "gpt-6-sol-bedrock", input: 100_000 }));
+        const plain = stripAnsi(await renderClaudeStatusLine({
+          model: { id: "gpt-6-sol-bedrock" },
+          transcript_path: transcript,
+        }, { home }));
+        assert.ok(plain.includes("GPT-6 Sol (Bedrock)"), plain);
+        assert.ok(!/GPT-6\s*[\r\n]/.test(plain), JSON.stringify(plain));
+      } finally {
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("keeps other parentheticals compact on a lone row", async () => {
+    await withTempHome("statusline-lone-qualifier", async (home) => {
+      try {
+        setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: "GPT-6 Sol (Latest)" } } });
+        const transcript = path.join(home, "lone.jsonl");
+        await writeFile(transcript, assistantLine({ id: "m1", model: "gpt-6-sol", input: 100_000 }));
+        const plain = stripAnsi(await renderClaudeStatusLine({
+          model: { id: "gpt-6-sol" },
+          transcript_path: transcript,
+        }, { home }));
+        assert.match(plain, /GPT-6 Sol/, plain);
+        assert.doesNotMatch(plain, /Latest/, plain);
+      } finally {
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("never emits a control character from a cached rate label", async () => {
+    await withTempHome("statusline-label-controls", async (home) => {
+      try {
+        setListPriceCacheRates({
+          openai: { "gpt-6-sol": { input: 2, output: 8, label: "GPT-6 \u001b[2JSol\u0007" } },
+        });
+        for (const model of ["gpt-6-sol", "gpt-6-sol-bedrock"]) {
+          const transcript = path.join(home, `${model}.jsonl`);
+          await writeFile(transcript, assistantLine({ id: "m1", model, input: 100_000 }));
+          const raw = await renderClaudeStatusLine({ model: { id: model }, transcript_path: transcript }, { home });
+          assert.ok(!raw.includes("[2J") && !raw.includes("\u0007"), JSON.stringify(raw));
+          assert.ok(stripAnsi(raw).includes("GPT-6 Sol"), raw);
+        }
+      } finally {
+        clearListPriceCache();
+      }
     });
   });
 

@@ -27,9 +27,9 @@ export {
 };
 /** Fireworks key header FireConnect before 0.9 wrote in router mode. */
 export const LEGACY_FIREROUTER_FIREWORKS_HEADER = "x-firerouter-fireworks-key";
-export const AUTO_TAGLINE =
+const AUTO_TAGLINE =
   "Smart routing: automatically picks the best model for the task.";
-export const AUTO_INSTANT_TAGLINE =
+const AUTO_INSTANT_TAGLINE =
   "Routes each user turn across the fastest Fireworks open models.";
 
 /** @param {string} modelId  `auto` or an `auto-*` mix */
@@ -272,7 +272,7 @@ const MANAGED_CUSTOM_HEADER_NAMES = [
 ].map((name) => name.toLowerCase());
 
 /** @param {unknown} value @returns {boolean} */
-export function hasManagedCustomHeaderLine(value) {
+function hasManagedCustomHeaderLine(value) {
   if (typeof value !== "string") {
     return false;
   }

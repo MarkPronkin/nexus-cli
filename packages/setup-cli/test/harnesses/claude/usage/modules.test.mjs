@@ -178,7 +178,8 @@ describe("cost meter module layering", () => {
       "meter-model": 300,
       "meter-render": 350,
       meter: 700,
-      cost: 80,
+      // Includes the billing-owner split, which must sum where cost is summed.
+      cost: 100,
       pricing: 220,
       format: 150,
       live: 400,

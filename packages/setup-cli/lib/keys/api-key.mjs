@@ -124,7 +124,7 @@ export function verifyFailureLine(result, { interactive = false, keysUrl = NEXUS
   return `The Fireworks API returned an unexpected response (${result.status}). Try again in a moment.`;
 }
 
-export function assertFireworksKeyShape(key) {
+function assertFireworksKeyShape(key) {
   const trimmed = key?.trim() ?? "";
   if (isFirePassKey(trimmed)) {
     throw new Error(FIREPASS_KEY_UNSUPPORTED_MESSAGE);
@@ -233,7 +233,7 @@ const HARNESS_KEY_SOURCE = {
  * Short label for where a harness reads its Fireworks key at runtime.
  * @param {string} harnessId
  */
-export function harnessKeySourceLabel(harnessId) {
+function harnessKeySourceLabel(harnessId) {
   return HARNESS_KEY_SOURCE[harnessId]?.readsFrom ?? "";
 }
 

@@ -375,7 +375,7 @@ export function settleCliKey(fresh, { previous, plan, storedKey = "", refreshed 
  * Keys the web app makes expire (7 days); `nexus status` warns this long
  * before, and a browser sign-in in that window replaces the key.
  */
-export const KEY_EXPIRY_WARNING_MS = 24 * 60 * 60 * 1000;
+const KEY_EXPIRY_WARNING_MS = 24 * 60 * 60 * 1000;
 
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
 

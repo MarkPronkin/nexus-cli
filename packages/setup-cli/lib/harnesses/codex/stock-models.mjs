@@ -159,6 +159,23 @@ function homebrewCodex(file, prefix, root) {
   }
 }
 
+/**
+ * Codex's standalone installer links `~/.local/bin/codex` to
+ * `~/.codex/packages/standalone/current/bin/codex`, and `current` to one
+ * release under `releases/`. Trust the link only when its real target lies
+ * under that `releases` folder and passes the same owner and permission
+ * checks as any other install; a link to anywhere else stays untrusted.
+ */
+function standaloneCodex(file, home, platform) {
+  try {
+    const target = realpathSync(file);
+    const releases = path.join(realpathSync(home), ".codex", "packages", "standalone", "releases");
+    return trustedFile(target, releases, platform);
+  } catch {
+    return "";
+  }
+}
+
 function npmCodexAtPrefix(prefix, platform, anchor = prefix) {
   const cpu = { x64: "x86_64", arm64: "aarch64" }[process.arch];
   const targetOs = { linux: "unknown-linux-musl", darwin: "apple-darwin", win32: "pc-windows-msvc" }[platform];
@@ -206,7 +223,8 @@ function installedCodexCommands(home, { platform = process.platform, root = path
     const anchor = !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`) ? home : root;
     const file = path.join(dir, platform === "win32" ? "codex.exe" : "codex");
     const native = trustedFile(file, anchor, platform)
-      || (platform === "darwin" && brewDirs.has(dir) ? homebrewCodex(file, path.dirname(dir), root) : "");
+      || (platform === "darwin" && brewDirs.has(dir) ? homebrewCodex(file, path.dirname(dir), root) : "")
+      || (anchor === home ? standaloneCodex(file, home, platform) : "");
     if (native) bins.push({ bin: native });
     const npm = npmCodexAtPrefix(platform === "win32" ? dir : path.dirname(dir), platform, anchor);
     if (npm) bins.push(npm);

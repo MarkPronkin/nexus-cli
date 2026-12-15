@@ -15,6 +15,8 @@ process.env.NO_COLOR = "1";
 // and an inherited COLORTERM would defeat the Terminal.app 256-color specs.
 delete process.env.TERM_PROGRAM;
 delete process.env.COLORTERM;
+// A developer's active Codex profile must never override a test's temp HOME.
+delete process.env.CODEX_HOME;
 
 // Default every test process to the isolated secret store. Individual
 // secret-backend specs explicitly unset these and force file/null storage.

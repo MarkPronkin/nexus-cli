@@ -34,6 +34,7 @@ import {
 import { accent, check, link, withSpinner } from "../../ui/term.mjs";
 import { runBrowserSignIn, runInteractiveSignIn, runSsoBrowserFlow } from "../../auth/login/flows.mjs";
 import {
+  KEYS_URL,
   fail,
   loginNonInteractive,
   runJsonCommand,
@@ -43,7 +44,6 @@ import { signInForKeyManagement } from "../../auth/login/sign-in-token.mjs";
 import { KEY_ACTIONS_VERSION, revokeViaWebApp, usePasteCode, webAuthorizeVersion } from "../../auth/web-authorize.mjs";
 
 import { clearCreditStandingCache } from "../../fireworks/credit-standing.mjs";
-import { KEYS_URL } from "../../auth/login/output.mjs";
 
 export { KEYS_URL };
 export {
@@ -151,7 +151,6 @@ async function runBrowserLogin(home, ctx) {
     const report = {};
     await runBrowserSignIn(home, {
       rotate: ctx.force,
-      json: ctx.json,
       report,
       nextHint: !ctx.json,
       web: {

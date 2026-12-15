@@ -1313,11 +1313,11 @@ describe("codex harness integration", () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-codex-invalid-rewrite-"));
     const configPath = codexConfigPath(home);
     await mkdir(path.dirname(configPath), { recursive: true });
+    // Valid on its own, but `model_providers` is not a table, so adding the
+    // Fireworks provider under it would make a file Codex rejects.
     const original = [
       'model = "gpt-4.1"',
-      "",
-      "[model_providers]",
-      'fireworks-ai = { name = "Fireworks", base_url = "https://api.fireworks.ai/inference/v1", env_key = "FIREWORKS_API_KEY" }',
+      'model_providers = "example"',
       "",
     ].join("\n");
     await writeFile(configPath, original);

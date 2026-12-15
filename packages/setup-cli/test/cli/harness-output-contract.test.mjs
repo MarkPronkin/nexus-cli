@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { describe, it } from "node:test";
 
 import { runCli, seedKeychainConfig, withTempHome } from "../helpers.mjs";
@@ -14,6 +16,7 @@ import {
 } from "../../lib/cli/messages.mjs";
 import { symbols } from "../../lib/ui/style.mjs";
 import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
+import { shellQuote } from "../../lib/harness/context.mjs";
 
 function nonemptyLines(output) {
   return output.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -80,12 +83,10 @@ describe("compact harness command output", () => {
     assert.equal(lines[1], "Also in your model list: glm-latest");
     assert.equal(lines[2], "Restart Claude Code to use the new setup.");
     assert.match(lines[3], /Quit & reopen the ChatGPT app/);
-    assert.match(lines[4], /^To resume existing Codex sessions with Fireworks:\n/);
-    assert.match(lines[4], /^ {2}codex resume <id> -c model_provider="fireworks-ai"/m);
-    assert.match(
-      lines[4],
-      /^ChatGPT app threads started on OpenAI stay on OpenAI\. Start a new thread to use Fireworks models\.$/m,
-    );
+    assert.match(lines[4], /hide threads from other providers/);
+    assert.match(lines[4], /OpenAI threads stay on OpenAI/);
+    assert.match(lines[4], /^ {2}codex fork <id> -c model_provider="fireworks-ai"/m);
+    assert.doesNotMatch(lines[4], /codex resume/);
     assert.equal(lines[5], "Restart Pi to use the new setup.");
     assert.equal(lines[6], "Restart DeepSeek Harness to use the new setup.");
     assert.equal(lines[7], "Restart OpenCode to use the new setup.");
@@ -104,7 +105,7 @@ describe("compact harness command output", () => {
     assert.equal(lines[1], "Start Codex again to use the new setup.");
     assert.equal(
       lines[2],
-      "ChatGPT app threads started on Fireworks won't open until you run `nexus codex on` again.",
+      "Your Fireworks threads are still saved. To reopen them, run `nexus codex on` again.",
     );
     assert.doesNotMatch(lines.join("\n"), /codex resume/);
   });
@@ -189,6 +190,50 @@ describe("compact harness command output", () => {
       assert.equal(lines.length, 3, result.stdout);
       assert.match(lines[0], /OpenCode → Fireworks · auto/);
       assert.doesNotMatch(result.stdout, /Routing:/);
+    });
+  });
+
+  it("shows the Sonnet pin hint on `claude on` until both slots are pinned, without changing slots", async () => {
+    await withTempHome("compact-claude-slot-hint-", async (home) => {
+      const env = { FIREWORKS_API_KEY: "", ANTHROPIC_API_KEY: "" };
+      const login = await runCli(["login", "--api-key", "fw_compact_output_key"], { home, env });
+      assert.equal(login.code, 0, login.stderr);
+      const settingsPath = path.join(home, ".claude", "settings.json");
+      const hint = "Sonnet and subagent slots use Claude's defaults. If your account has no Sonnet "
+        + "credential, pin them: `nexus claude --sonnet auto --subagent auto`";
+
+      const plain = await runCli(["claude", "on"], { home, env });
+      assert.equal(plain.code, 0, plain.stderr);
+      assert.ok(plain.stdout.includes(hint), plain.stdout);
+      const plainEnv = JSON.parse(await readFile(settingsPath, "utf8")).env;
+      assert.equal(plainEnv.ANTHROPIC_DEFAULT_SONNET_MODEL, undefined);
+      assert.equal(plainEnv.CLAUDE_CODE_SUBAGENT_MODEL, undefined);
+
+      const pinned = await runCli(["claude", "on", "--sonnet", "auto", "--subagent", "auto"], { home, env });
+      assert.equal(pinned.code, 0, pinned.stderr);
+      assert.doesNotMatch(pinned.stdout, /Sonnet credential/);
+      const pinnedEnv = JSON.parse(await readFile(settingsPath, "utf8")).env;
+      assert.match(pinnedEnv.ANTHROPIC_DEFAULT_SONNET_MODEL, /^auto/);
+      assert.match(pinnedEnv.CLAUDE_CODE_SUBAGENT_MODEL, /^auto/);
+
+      // A plain re-`on` keeps the pins, so the hint stays gone.
+      const again = await runCli(["claude", "on"], { home, env });
+      assert.equal(again.code, 0, again.stderr);
+      assert.doesNotMatch(again.stdout, /Sonnet credential/);
+
+      const partial = await runCli(["claude", "on", "--subagent", "native"], { home, env });
+      assert.equal(partial.code, 0, partial.stderr);
+      assert.ok(
+        partial.stdout.includes("The subagent slot uses Claude's default. If your account has no Sonnet "
+          + "credential, pin it: `nexus claude --subagent auto`"),
+        partial.stdout,
+      );
+
+      // A custom settings file gets a pin command that targets that same file.
+      const customPath = path.join(home, "work", "settings.json");
+      const custom = await runCli(["claude", "on", "--settings-path", customPath], { home, env });
+      assert.equal(custom.code, 0, custom.stderr);
+      assert.ok(custom.stdout.includes(`--settings-path ${shellQuote(customPath)}\``), custom.stdout);
     });
   });
 

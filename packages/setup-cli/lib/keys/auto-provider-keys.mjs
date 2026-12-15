@@ -165,8 +165,10 @@ export async function promptForProviderKey(provider, { isTTY = process.stdin.isT
  */
 export async function unsetAutoProviderKeys(home, providers, { stderr = false } = {}) {
   const say = stderr ? console.error : console.log;
-  const config = await readGlobalConfig(home);
-  for (const provider of providers) {
+  // A damaged global config must not prevent cleanup of independently
+  // discoverable copies. Leave it untouched and report partial failure.
+  const config = await readGlobalConfig(home).catch(() => null);
+  for (const provider of config ? providers : []) {
     const { label, configField, envRef, envVar } = AUTO_PROVIDER_KEYS[provider];
     const stored = config[configField]?.trim() ?? "";
     if (stored && stored !== envRef) {
@@ -198,6 +200,9 @@ export async function unsetAutoProviderKeys(home, providers, { stderr = false } 
     for (const { label } of skipped) {
       say(`${label} is open, so its saved key copy is still there — quit ${label}, then run ${accent(`nexus auto ${flags}`)} again.`);
     }
+  }
+  if (!config) {
+    throw new Error("Couldn't read the global config. Saved keys may remain there or in unlisted profiles. Repair the file and retry removal.");
   }
   if (providers.includes("anthropic") && await claudeSignsInWithAnthropicKey(home, config.harnesses)) {
     say("Claude Code still signs in with the Anthropic key in its own settings; Nexus CLI leaves that alone.");

@@ -7,9 +7,7 @@ import process from "node:process";
  * - macOS: ~/Library/Application Support/<name>
  * - Windows: %APPDATA%\<name>, else ~/AppData/Roaming/<name>
  * - Linux and others: $XDG_CONFIG_HOME/<name>, else ~/.config/<name>
- * Shared by the harnesses that write into these folders and by install
- * detection, so both always look in the same place.
- *
+ * Shared by harnesses and install detection so both look in the same place.
  * @param {string} home
  * @param {string} name the app's folder name, e.g. "Cursor" or "Code"
  * @param {{ platform?: string, env?: NodeJS.ProcessEnv }} [options]

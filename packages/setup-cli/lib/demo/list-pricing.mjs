@@ -10,6 +10,7 @@
  */
 
 import { cachedListRateTable } from "../pricing/list-price-cache.mjs";
+import { LABEL_MAX, sanitizeInline } from "../ui/sanitize.mjs";
 
 const ANTHROPIC_PRICING_URL = "https://www.anthropic.com/pricing";
 const OPENAI_PRICING_URL = "https://openai.com/api/pricing/";
@@ -163,50 +164,142 @@ const OPENAI_ALIASES = {
   astra: "gpt-6-astra",
 };
 
+const hasOwn = (object, key) => Object.hasOwn(object, key);
+
+/**
+ * FireRouter's cloud-copy id suffixes and the label each appends to its rate
+ * label. Exact suffixes only.
+ */
+export const CLOUD_COPY_SUFFIXES = Object.freeze({
+  "-bedrock": "Bedrock",
+  "-foundry": "Foundry",
+});
+
+/** Cloud names a rate label can carry in parentheses, e.g. "(Bedrock)". */
+export const CLOUD_COPY_LABELS = Object.freeze(Object.values(CLOUD_COPY_SUFFIXES));
+
+/**
+ * Split a trailing cloud-copy suffix off an id (case-insensitive).
+ * @param {string} id
+ * @returns {{ base: string, copy: string | null, suffix: string | null }}
+ */
+export function splitCloudCopy(id) {
+  const text = String(id ?? "");
+  const lower = text.toLowerCase();
+  for (const [suffix, copy] of Object.entries(CLOUD_COPY_SUFFIXES)) {
+    if (lower.endsWith(suffix)) {
+      return { base: text.slice(0, text.length - suffix.length), copy, suffix };
+    }
+  }
+  return { base: text, copy: null, suffix: null };
+}
+
 /**
  * Resolve an id to its rate-table key, or null when it names no known row.
  * Exact id first, then the last `/`-separated segment (provider prefixes like
  * `openai/gpt-6-astra` and router paths like `firerouter/astra` carry the
  * model id last), then explicit aliases. Each candidate is also tried without
- * Claude Code's `[1m]` context tag and without an Anthropic snapshot date
- * (`-YYYYMMDD`), both of which real transcript ids carry. Deliberately NOT
- * substring matching: `gpt-5.6` must not inherit `gpt-5` rates and `o3-mini`
- * must not inherit `o3` — an unknown id stays unpriced (or
- * estimated-reference upstream) rather than borrowing a shorter key's dollars.
+ * Claude Code's `[1m]` context tag, without a trailing `-bedrock` / `-foundry`
+ * cloud-copy suffix, and without an Anthropic snapshot date (`-YYYYMMDD`), all
+ * of which real transcript ids carry. FireRouter names an AWS Bedrock or Azure
+ * Foundry copy of a model `<direct model>-bedrock` / `-foundry`, and the
+ * transcript records that id; the copy bills at the direct model's list rates,
+ * so it resolves to the direct model's row and `copy` reports which cloud.
+ * Only those exact suffixes strip. Deliberately NOT substring matching:
+ * `gpt-5.6` must not inherit `gpt-5` rates and `o3-mini` must not inherit `o3`
+ * — an unknown id stays unpriced (or estimated-reference upstream) rather than
+ * borrowing a shorter key's dollars. Only own keys count, so ids like
+ * `constructor` never resolve to inherited `Object.prototype` members.
  * @param {string} modelId
  * @param {Record<string, any>} table
  * @param {Record<string, string>} [aliases]
- * @returns {string | null}
+ * @returns {{ key: string, copy: string | null } | null}
  */
-function strictTableKey(modelId, table, aliases = {}) {
+function resolveTableRow(modelId, table, aliases = {}) {
   const id = String(modelId ?? "").toLowerCase().trim();
-  const candidates = [id];
+  /** @type {Array<[string, string | null]>} */
+  const candidates = [[id, null]];
   const untagged = id.replace(/\[1m\]$/i, "");
   if (untagged !== id) {
-    candidates.push(untagged);
+    candidates.push([untagged, null]);
+  }
+  const { base: uncopied, copy } = splitCloudCopy(untagged);
+  if (uncopied !== untagged) {
+    candidates.push([uncopied, copy]);
   }
   // Anthropic snapshot dates are exactly YYYYMMDD with a real month/day, so
   // `claude-sonnet-5-20250901` resolves to its base row while an id that
   // merely ends in digits (e.g. a future `claude-opus-9`) never strips down
   // to a shorter key's rates.
-  const undated = untagged.replace(/-(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, "");
-  if (undated !== untagged) {
-    candidates.push(undated);
+  const undated = uncopied.replace(/-(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$/, "");
+  if (undated !== uncopied) {
+    candidates.push([undated, copy]);
   }
-  for (const candidate of candidates) {
-    if (table[candidate]) {
-      return candidate;
+  for (const [candidate, candidateCopy] of candidates) {
+    if (hasOwn(table, candidate)) {
+      return { key: candidate, copy: candidateCopy };
     }
     const slug = candidate.split("/").pop() ?? candidate;
-    if (table[slug]) {
-      return slug;
+    if (hasOwn(table, slug)) {
+      return { key: slug, copy: candidateCopy };
     }
-    const aliased = aliases[slug] ?? aliases[candidate];
-    if (aliased && table[aliased]) {
-      return aliased;
+    const aliased = hasOwn(aliases, slug) ? aliases[slug] : hasOwn(aliases, candidate) ? aliases[candidate] : null;
+    if (aliased && hasOwn(table, aliased)) {
+      return { key: aliased, copy: candidateCopy };
     }
   }
   return null;
+}
+
+function strictTableKey(modelId, table, aliases = {}) {
+  return resolveTableRow(modelId, table, aliases)?.key ?? null;
+}
+
+/**
+ * Rate label, with the cloud-copy provider appended: "Claude Opus 5.5 (Bedrock)".
+ * Labels come from a downloaded cache, so control characters never pass through.
+ */
+function copyLabel(label, copy, fallback = "") {
+  let clean = typeof label === "string" ? sanitizeInline(label, LABEL_MAX) : "";
+  let suffix = splitCloudLabel(clean);
+  while (suffix.copy) {
+    clean = suffix.base.trimEnd();
+    suffix = splitCloudLabel(clean);
+  }
+  if (!clean && copy) {
+    clean = sanitizeInline(fallback, LABEL_MAX);
+  }
+  return copy && clean ? `${clean} (${copy})` : clean;
+}
+
+/**
+ * Drop one trailing "(...)" qualifier in linear time: "GPT-6 Sol (Latest)" ->
+ * "GPT-6 Sol". Text without a plain trailing group, or that would empty out,
+ * comes back unchanged (a regex here goes quadratic on many unmatched "(").
+ * @param {string} text
+ * @returns {string}
+ */
+export function dropTrailingQualifier(text) {
+  const trimmed = String(text).trimEnd();
+  if (!trimmed.endsWith(")")) {
+    return text;
+  }
+  const open = trimmed.lastIndexOf("(");
+  if (open < 0 || trimmed.indexOf(")", open) !== trimmed.length - 1) {
+    return text;
+  }
+  return trimmed.slice(0, open).trimEnd() || text;
+}
+
+/**
+ * Split one trailing cloud qualifier off a label: "GPT-6 Sol (Bedrock)" ->
+ * { base: "GPT-6 Sol", copy: "Bedrock" }. Peels at most one, so untrusted
+ * labels cannot drive repeated work.
+ */
+export function splitCloudLabel(label) {
+  const text = String(label);
+  const copy = CLOUD_COPY_LABELS.find((name) => text.endsWith(` (${name})`)) ?? null;
+  return { base: copy ? text.slice(0, -` (${copy})`.length) : text, copy };
 }
 
 /**
@@ -222,7 +315,10 @@ function strictTableKey(modelId, table, aliases = {}) {
 function mergeRateTables(bundled, cached) {
   const merged = { ...bundled };
   for (const [key, row] of Object.entries(cached)) {
-    const base = bundled[key];
+    if (key === "__proto__") {
+      continue;
+    }
+    const base = hasOwn(bundled, key) ? bundled[key] : undefined;
     merged[key] = base
       ? {
         ...base,
@@ -258,12 +354,18 @@ export function isOpenAiPricedModelId(modelId) {
  * Canonical OpenAI rate-table key for an id (`astra` -> `gpt-6-astra`), or
  * null when it names no known row. Same normalization as `strictTableKey`,
  * returned as the key rather than a boolean, so callers that bucket by model
- * id can keep alias spellings in one row.
+ * id can keep alias spellings in one row. A cloud copy keeps its
+ * suffix (e.g. `gpt-6-sol-bedrock`) so it stays a separate row from the direct model.
  * @param {string} modelId
  * @returns {string | null}
  */
 export function canonicalOpenAiModelId(modelId) {
-  return strictTableKey(modelId, openAiRateTable(), OPENAI_ALIASES);
+  const row = resolveTableRow(modelId, openAiRateTable(), OPENAI_ALIASES);
+  if (!row) {
+    return null;
+  }
+  const suffix = Object.entries(CLOUD_COPY_SUFFIXES).find(([, copy]) => copy === row.copy)?.[0] ?? "";
+  return `${row.key}${suffix}`;
 }
 
 /**
@@ -284,20 +386,20 @@ export function canonicalOpenAiModelId(modelId) {
 export function providerListPricing({ provider, modelId, speed = "standard", inputTokens = null }) {
   if (provider === "anthropic") {
     const table = anthropicRateTable();
-    const key = strictTableKey(modelId, table);
-    const rate = key ? table[key] : null;
+    const row = resolveTableRow(modelId, table);
+    const rate = row ? table[row.key] : null;
     if (rate) {
       const selected = speed === "fast" && rate.fast
         ? { ...rate, ...rate.fast }
         : rate;
-      return toRateShape(selected, selected.source ?? ANTHROPIC_PRICING_URL, selected.cacheRead, false);
+      return toRateShape(selected, selected.source ?? ANTHROPIC_PRICING_URL, selected.cacheRead, false, "standard", row.copy, row.key);
     }
     return toRateShape(DEFAULT_ANTHROPIC_RATE, ANTHROPIC_PRICING_URL, 0.2, true);
   }
   if (provider === "openai") {
     const table = openAiRateTable();
-    const key = strictTableKey(modelId, table, OPENAI_ALIASES);
-    const rate = key ? table[key] : null;
+    const row = resolveTableRow(modelId, table, OPENAI_ALIASES);
+    const rate = row ? table[row.key] : null;
     if (rate) {
       const threshold = Number(rate.long?.threshold) > 0
         ? rate.long.threshold
@@ -312,6 +414,8 @@ export function providerListPricing({ provider, modelId, speed = "standard", inp
         selected.cacheRead ?? selected.input * 0.5,
         false,
         useLong ? "long" : "standard",
+        row.copy,
+        row.key,
       );
     }
     return toRateShape(DEFAULT_OPENAI_RATE, OPENAI_PRICING_URL, 1.25, true);
@@ -328,7 +432,7 @@ export function providerListPricing({ provider, modelId, speed = "standard", inp
   };
 }
 
-function toRateShape(rate, source, cachedInput, estimated, contextTier = "standard") {
+function toRateShape(rate, source, cachedInput, estimated, contextTier = "standard", copy = null, key = "") {
   return {
     inputPerMillion: rate.input,
     outputPerMillion: rate.output,
@@ -344,7 +448,7 @@ function toRateShape(rate, source, cachedInput, estimated, contextTier = "standa
     // OpenAI long-context tier ("long") vs every other lookup ("standard").
     contextTier,
     source,
-    label: rate.label,
+    label: copyLabel(rate.label, copy, key),
     estimated,
   };
 }

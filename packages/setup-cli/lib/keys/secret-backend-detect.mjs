@@ -1,4 +1,4 @@
-export const ENCRYPTED_FILE_BACKEND_LABEL = "Encrypted file (AES-256-GCM, 0600)";
+const ENCRYPTED_FILE_BACKEND_LABEL = "Encrypted file (AES-256-GCM, 0600)";
 
 const DEFAULT_FILE_UNAVAILABLE_ERROR =
   "HOME is not set and XDG_DATA_HOME is unset. Set HOME (or XDG_DATA_HOME) to a writable path so the encrypted-file store can be created.";

@@ -1,13 +1,12 @@
 /**
  * Billing state for the live cost meter: what a call cost, and what a turn is.
  *
- * Nothing here renders anything. COST IS NOT COMPUTED HERE either — every call
- * is priced by `computeClaudeUsageCost`, the same helper behind one-shot
- * `nexus claude usage`, so the live figures and the snapshot cannot
- * disagree.
+ * Nothing here renders or computes cost: every call is priced by
+ * `computeClaudeUsageCost`, the helper behind one-shot `nexus claude usage`,
+ * so the live figures and the snapshot cannot disagree.
  */
 
-import { providerListPricing } from "../../../demo/list-pricing.mjs";
+import { dropTrailingQualifier, providerListPricing, splitCloudCopy, splitCloudLabel } from "../../../demo/list-pricing.mjs";
 import { fireworksModelSlug } from "../../../fireworks/model-id.mjs";
 import { sanitize } from "../../../ui/sanitize.mjs";
 import { computeClaudeUsageCost } from "./pricing.mjs";
@@ -17,15 +16,13 @@ import { computeClaudeUsageCost } from "./pricing.mjs";
 /**
  * Price one API call via the CLI's own cost path.
  *
- * Returns the token split alongside the cost so no renderer has to re-derive the
- * 5m/1h cache-write breakdown — `computeClaudeUsageCost` already does that,
- * including the flat-total fallback for older logs that lack `cache_creation`.
+ * Returns the token split with the cost so no renderer re-derives the 5m/1h
+ * cache-write breakdown, which `computeClaudeUsageCost` already does
+ * (including the flat-total fallback for older logs without `cache_creation`).
  *
- * `estimated` is the CLI's own "this id matched no known model, here's a
- * reference rate" flag. The meter treats that as unpriced and excludes it: a
- * plausible-looking wrong number during a demo is worse than a visible gap.
- * `cost: null` is the engine saying the same thing outright — it found no rate
- * at all — and is excluded on the same grounds.
+ * `estimated` (the id matched no known model, so the rate is a reference) and
+ * `cost: null` (no rate at all) both count as unpriced and are excluded: a
+ * plausible-looking wrong number is worse than a visible gap.
  *
  * @param {string} model
  * @param {object} usage
@@ -46,12 +43,10 @@ export function priceCall(model, usage) {
 }
 
 /**
- * Display label for a served model id.
- *
- * Anthropic ids get a versioned short name ("Opus 5"), because the CLI's label
- * is family-only ("Claude Opus") and the meter's 8-char column would render
- * Opus 5 and Opus 4.8 identically. Fireworks ids already carry a versioned
- * label ("GLM 5.2"), so those pass through.
+ * Display label for a served model id. Anthropic ids get a versioned short
+ * name ("Opus 5"): the CLI's family-only label ("Claude Opus") would render
+ * Opus 5 and Opus 4.8 identically. Fireworks labels ("GLM 5.2") are already
+ * versioned and pass through.
  */
 export function labelFor(model, priced) {
   if (/claude|opus|sonnet|haiku|fable/i.test(model)) {
@@ -60,34 +55,50 @@ export function labelFor(model, priced) {
     // reference row ("Claude Sonnet (reference)") would mislabel an
     // unrecognized id, so those rows read back their own id instead.
     const reference = !a.estimated && a.label ? a.label : model;
-    return anthropicLabel(model, priced.rates?.label ?? reference);
+    return anthropicLabel(model, textOr(priced.rates?.label, reference));
   }
-  return priced.rates?.label ?? fireworksModelSlug(model) ?? model;
+  return textOr(priced.rates?.label, fireworksModelSlug(model) ?? model);
+}
+
+/**
+ * A cloud copy keeps only its name and the provider: "GPT-6 Sol (Latest)
+ * (Bedrock)" -> "GPT-6 Sol (Bedrock)", so the fixed-width footer column never
+ * has to clip the provider (same compaction as the status line).
+ */
+export function copyFooterLabel(label) {
+  const { base, copy } = splitCloudLabel(label);
+  if (!copy) return label;
+  return `${dropTrailingQualifier(base)} (${copy})`;
+}
+
+/** A cached rate row may carry a non-string label; only text may name a model. */
+function textOr(value, fallback) {
+  return typeof value === "string" && value ? value : String(fallback ?? "");
 }
 
 /**
  * Compact badge for a turn row: "Opus 5" -> "Opus5", "GLM 5.2" -> "GLM5.2".
  *
- * Keeps the VERSION. Taking only the first word would collapse Opus 5 and
- * Opus 4.8 to the same "Opus" badge, which is the distinction the whole
- * versioned-label path exists to show. Spaces go so a multi-model turn still
- * reads as one token per model ("GLM5.2+Opus5").
+ * Keeps the version: the first word alone would collapse Opus 5 and Opus 4.8
+ * into one "Opus" badge. Spaces go so a multi-model turn reads as one token
+ * per model ("GLM5.2+Opus5").
  */
 export function badgeName(label) {
-  // A trailing qualifier such as "(Latest)" or "(US)" stays in the footer's
-  // full name; the badge keeps the model and version.
-  return label.replace(/\s*\([^)]*\)\s*$/, "").replace(/\s+/g, "").slice(0, BADGE_MAX);
+  // Badges omit the qualifier and cloud name. The footer keeps the cloud name
+  // and retains the qualifier if shortening would make two rows look alike.
+  return dropTrailingQualifier(copyFooterLabel(label)).replace(/\s+/g, "").slice(0, BADGE_MAX);
 }
 
 /** Longest badge; equals `MODEL_COL` in meter-layout.mjs (modules.test.mjs checks). */
 export const BADGE_MAX = 12;
 
 function anthropicLabel(model, fallback) {
-  const bare = model.replace(/\[.*?\]$/, "").replace(/-\d{8}$/, "");
-  const m = bare.match(/(opus|sonnet|haiku|fable)-(\d+(?:[-.]\d+)?)/i);
+  // Order matches resolveTableRow: [1m] tag, cloud-copy suffix, snapshot date.
+  const { base, copy } = splitCloudCopy(model.replace(/\[.*?\]$/, ""));
+  const m = base.replace(/-\d{8}$/, "").match(/(opus|sonnet|haiku|fable)-(\d+(?:[-.]\d+)?)/i);
   if (!m) return fallback;
   const family = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
-  return `${family} ${m[2].replace("-", ".")}`;
+  return `${family} ${m[2].replace("-", ".")}${copy ? ` (${copy})` : ""}`;
 }
 
 /**
@@ -101,9 +112,9 @@ export class ModelIndex {
   }
 
   /**
-   * Record a priced call and return its bucket key. Buckets on the LABEL, so
-   * "glm-5p2" and "accounts/fireworks/models/glm-5p2" land in one footer row
-   * with one colour rather than two — both forms appear in real logs.
+   * Record a priced call and return its bucket key. Buckets on the label, so
+   * "glm-5p2" and "accounts/fireworks/models/glm-5p2" (both appear in real
+   * logs) share one footer row and colour.
    */
   bucket(model, priced) {
     if (!this.bucketOf.has(model)) {
@@ -138,11 +149,9 @@ export class Tally {
   }
 
   /**
-   * Back out a previously added call.
-   *
-   * Claude Code repeats a message.id across content-block records and only the
-   * last carries real usage, so the live meter counts an early all-zero payload
-   * and must revise it when the richer one streams in.
+   * Back out a previously added call. Claude Code repeats a message.id across
+   * content-block records and only the last carries real usage, so the meter
+   * counts an early all-zero payload and revises it when the real one arrives.
    */
   remove(priced) {
     this.input -= priced.input;
@@ -167,11 +176,9 @@ export class Turn {
     this.models = [];
     this.calls = 0;
     this.done = false;
-    // `done` means "a later prompt superseded this turn"; `settled` means "the
-    // model stopped talking". They differ for the newest turn, which is settled
-    // but not done — without `settled` nothing marks the last turn until the NEXT
-    // prompt arrives, which on an idle session never happens, so the meter spins
-    // forever after the work is finished.
+    // `done`: a later prompt superseded this turn. `settled`: the model stopped
+    // talking. The newest turn is settled but not done; without `settled` an
+    // idle session's last turn would spin until a next prompt arrives.
     this.settled = false;
   }
 
@@ -182,11 +189,9 @@ export class Turn {
 }
 
 /**
- * Stop reasons that end a turn.
- *
- * From Anthropic's stop-reason reference. The continuation reasons are the ones
- * NOT listed: `tool_use` (yielding to run a tool) and `pause_turn` (a server-tool
- * loop hit its iteration limit) both mean more calls follow in the same turn.
+ * Stop reasons that end a turn, from Anthropic's stop-reason reference. The
+ * unlisted ones continue it: `tool_use` (yielding to run a tool) and
+ * `pause_turn` (a server-tool loop hit its iteration limit).
  */
 const SETTLED_STOP_REASONS = new Set([
   "end_turn",
@@ -199,10 +204,10 @@ const SETTLED_STOP_REASONS = new Set([
 /**
  * Whether an assistant record's `stop_reason` means the model is done talking.
  *
- * A missing/null stop_reason is a streaming record that has not landed yet, so
- * it means "still going" — treating unknown as settled would flicker the spinner
- * off mid-turn. An unrecognised value is treated the same way: a future
- * continuation reason should keep the spinner honest rather than claim idle.
+ * A missing/null stop_reason is a streaming record that has not landed yet:
+ * "still going", or the spinner would flicker off mid-turn. An unrecognised
+ * value is treated the same way, so a future continuation reason never reads
+ * as idle.
  */
 export function isSettledStopReason(reason) {
   return typeof reason === "string" && SETTLED_STOP_REASONS.has(reason);

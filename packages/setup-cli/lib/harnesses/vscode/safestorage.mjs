@@ -383,7 +383,7 @@ function macReadMasterPassword(variant) {
 /* -------------------------------------------------------------------------- */
 
 /** Chromium OSCrypt v2 libsecret collection schema. */
-export const LINUX_OSCRYPT_V2_SCHEMA = "chrome_libsecret_os_crypt_password_v2";
+const LINUX_OSCRYPT_V2_SCHEMA = "chrome_libsecret_os_crypt_password_v2";
 
 const PYTHON_OSCRYPT_V2_LOOKUP = [
   "import os, sys",

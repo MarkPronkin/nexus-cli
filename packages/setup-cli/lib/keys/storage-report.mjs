@@ -5,10 +5,9 @@ import { formatKeyStorageOverrideHint, isKeyStorageForcedNull } from "./storage-
 import { accent } from "../ui/term.mjs";
 
 /**
- * Shared, backend-aware messaging for the places that store a Fireworks API
- * key (`login`, `configure`). Keeps the user
- * informed about *where* their key actually lives — OS keychain vs encrypted
- * file fallback — so sandboxes/Linux-without-keychain users aren't misled.
+ * Backend-aware messages for the commands that store a Fireworks API key
+ * (`login`, `configure`): they say where the key actually lives (OS keychain
+ * or encrypted-file fallback).
  */
 
 /**
@@ -16,9 +15,8 @@ import { accent } from "../ui/term.mjs";
  */
 
 /**
- * The refusal line when no backend can store a key. Names the file-backend
- * path for headless machines — every credential must land in storage because
- * env vars are not a credential source.
+ * The refusal line when no backend can store a key. Names the file backend
+ * for headless machines, since env vars are not a credential source.
  * @param {string} [error]  backend detection error, when known
  */
 export function cannotStoreKeyMessage(error = "") {
@@ -30,10 +28,8 @@ export function cannotStoreKeyMessage(error = "") {
 }
 
 /**
- * Throw a friendly, actionable error if no backend can store a key. Call this
- * *before* attempting `setSecret` so the user gets a clear message instead of
- * a raw storage error.
- *
+ * Throw an actionable error if no backend can store a key. Call before
+ * `setSecret` so the user sees it instead of a raw storage error.
  * @param {SecretBackend} backend
  * @param {string} [home]
  * @returns {Promise<void>}
@@ -51,18 +47,16 @@ export async function assertBackendCanStore(backend, home = process.env.HOME ?? 
 }
 
 /**
- * One-line summary of where a key was just stored. Returns "" for unavailable
- * (caller should have refused first).
- *
+ * One-line summary of where a key was just stored, or "" for unavailable
+ * (the caller should have refused first).
  * @param {SecretBackend} backend
  * @returns {string}
  */
 export function storedKeyMessage(backend) {
   if (backend.backend === "keychain") {
-    // Nexus's own config holds only a reference, but harnesses that cannot
-    // read the keychain (Claude Code's header, Codex, OpenCode, ...) keep a
-    // literal copy in their own config, so don't imply the keychain is the
-    // only place the key lives.
+    // Harnesses that cannot read the keychain (Claude Code's header, Codex,
+    // OpenCode, ...) keep a literal copy in their own config, so don't imply
+    // the keychain is the only place the key lives.
     return (
       `Stored Fireworks API key in the OS keychain (${backend.label}). `
       + "Connected harnesses may also save it in their owner-only config files."
@@ -96,10 +90,8 @@ export function storedKeyMessage(backend) {
 }
 
 /**
- * Convenience: detect the backend and return the storage summary line plus the
- * backend descriptor. Used by commands that need both the message and the
- * backend for further branching.
- *
+ * Detect the backend and return it with its storage summary line, for
+ * commands that branch on the backend after printing the message.
  * @param {string} home
  * @returns {Promise<{ backend: SecretBackend, message: string }>}
  */
@@ -122,13 +114,10 @@ function maskKey(key) {
 }
 
 /**
- * One explicit line stating which Fireworks credential tools will actually use,
- * so the source of truth is never ambiguous — especially at `login`.
- *
- * The stored secret is the source of truth. `FIREWORKS_API_KEY` in the shell
- * is NOT a credential source — Nexus ignores it — so when it is set we warn
- * that it has no effect. Returns "" only when there is no key at all.
- *
+ * One line stating which Fireworks credential tools will use. The stored
+ * secret is the source of truth; Nexus ignores `FIREWORKS_API_KEY` in the
+ * shell, so when it is set the line warns that it has no effect. Returns ""
+ * only when there is no key at all.
  * @param {string} storedKey  the key that was just stored (or resolved as stored)
  * @returns {string}
  */

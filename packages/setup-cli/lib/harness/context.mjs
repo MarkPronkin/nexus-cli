@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isWindowsUncPath } from "../harnesses/codex/rate-hook.mjs";
 import {
   resolveDataDir,
   userSettingsPath,
@@ -72,11 +73,17 @@ export function opencodePathsFor(ctx) {
 /**
  * @param {HarnessContext} ctx
  */
-export function codexPathsFor(ctx) {
+export function codexPathsFor(ctx, platform = process.platform) {
+  if (!ctx.configPath && ctx.codexHome && (isWindowsUncPath(ctx.codexHome, platform)
+    || isWindowsUncPath(path.resolve(ctx.codexHome), platform))) {
+    throw new Error("CODEX_HOME must be a local directory. Use --config-path to select a network path explicitly.");
+  }
+  const configPath = codexConfigPath(ctx.home, ctx.configPath
+    || (ctx.codexHome && path.resolve(ctx.codexHome, "config.toml")));
   return {
-    configPath: codexConfigPath(ctx.home, ctx.configPath),
+    configPath,
     dataDir: codexDataDir(ctx.home, ctx.dataDir),
-    catalogPath: codexCatalogPath(ctx.home, ctx.catalogPath),
+    catalogPath: codexCatalogPath(ctx.home, ctx.catalogPath, configPath),
   };
 }
 
@@ -384,6 +391,9 @@ const PATH_OVERRIDE_FLAGS = {
  * @returns {Record<string, string>}
  */
 export function harnessPathOverrides(ctx, harnessId) {
+  if (harnessId === "codex" && ctx.codexHome && !ctx.configPath) {
+    ctx = { ...ctx, configPath: codexPathsFor(ctx).configPath };
+  }
   const fields = HOME_VALIDATION[harnessId]?.fields ?? [];
   const set = (field) => typeof ctx[field] === "string" && ctx[field];
   const overrides = fields.filter(set);
@@ -402,6 +412,7 @@ export function harnessPathOverrides(ctx, harnessId) {
  */
 export function withoutPathOverrides(ctx, harnessId) {
   const fields = [...(HOME_VALIDATION[harnessId]?.fields ?? []), "dataDir"];
+  if (harnessId === "codex" && ctx.codexHome) fields.push("codexHome");
   return { ...ctx, ...Object.fromEntries(fields.map((field) => [field, ""])) };
 }
 
@@ -424,7 +435,12 @@ export function pathOverrideFlags(overrides) {
 export function codexModelSwitchTarget(ctx, model) {
   const flags = [];
   const defaultHome = process.env.HOME || "";
-  if (ctx.home && (!defaultHome || path.resolve(ctx.home) !== path.resolve(defaultHome))) flags.push("--home");
+  // Even --home "$HOME" overrides CODEX_HOME. Omitting it can send the
+  // recovery command to a different profile.
+  const overridesCodexHome = !ctx.configPath && !ctx.codexHome && process.env.CODEX_HOME?.trim();
+  if (ctx.home && (overridesCodexHome || !defaultHome || path.resolve(ctx.home) !== path.resolve(defaultHome))) {
+    flags.push("--home");
+  }
   if (ctx.configPath) flags.push("--config-path");
   if (ctx.dataDir) flags.push("--data-dir");
   const safeModel = /^[\w][\w./-]*$/.test(model);

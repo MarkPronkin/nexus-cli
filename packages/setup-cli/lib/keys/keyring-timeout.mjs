@@ -16,11 +16,9 @@ export class KeyringTimeoutError extends Error {
 
 /**
  * Bound a cross-keychain / libsecret call so a dead OS keyring cannot hang the
- * CLI indefinitely (common on SSH sessions without an unlocked gnome-keyring).
- *
- * Note: this unblocks the caller only; the underlying subprocess is not
- * cancelled and may continue until the OS keyring responds.
- *
+ * CLI (common on SSH sessions without an unlocked gnome-keyring). Only the
+ * caller is unblocked: the subprocess is not cancelled and may run until the
+ * keyring responds.
  * @template T
  * @param {Promise<T>} promise
  * @param {string} label Short operation name for error messages.

@@ -21,7 +21,7 @@ export function isLegacyLiteralConfigRef(stored) {
     && !isEnvConfigRef(stored);
 }
 
-export async function ensureKeychainSecret(key, home) {
+async function ensureKeychainSecret(key, home) {
   if (!key) {
     return true;
   }

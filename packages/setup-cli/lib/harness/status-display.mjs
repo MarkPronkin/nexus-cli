@@ -93,6 +93,7 @@ export function harnessConnectionFromProvider(provider) {
  * @param {string} harnessId
  * @param {{
  *   connected?: boolean,
+ *   showAuth?: boolean,
  *   provider?: string,
  *   keyConfigured?: boolean,
  *   authMode?: string,
@@ -106,6 +107,7 @@ export function harnessConnectionFromProvider(provider) {
  */
 export function printStructuredHarnessStatus(harnessId, {
   connected,
+  showAuth = true,
   provider = "default",
   keyConfigured = false,
   authMode,
@@ -131,7 +133,7 @@ export function printStructuredHarnessStatus(harnessId, {
   const authValue = keySource && keyConfigured
     ? keySource
     : formatAuthStatusValue(authMode, keyConfigured);
-  fields.push({ label: "Auth", value: authValue });
+  if (showAuth) fields.push({ label: "Auth", value: authValue });
   if (endpoint) {
     fields.push({ label: "Endpoint", value: endpoint });
   }

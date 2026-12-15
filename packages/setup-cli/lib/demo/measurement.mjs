@@ -1,15 +1,12 @@
 /**
- * Measurement and cost math for `nexus demo`.
- *
- * Everything here is pure and deterministic so the math can be unit-tested and
- * audited. Display rounding is applied only at format time; internal values and
- * the JSON result keep full precision.
+ * Measurement and cost math for `nexus demo`. Pure and deterministic, so it
+ * can be unit-tested and audited. Rounding happens only at format time;
+ * internal values and the JSON result keep full precision.
  */
 
 /**
- * Speed ratio: how many times faster the challenger (Fireworks) was than the
- * incumbent. >1 means Fireworks was faster. Uses wall-clock seconds.
- *
+ * How many times faster Fireworks was than the incumbent, in wall-clock
+ * seconds. >1 means Fireworks was faster.
  * @param {{ incumbentSeconds: number, fireworksSeconds: number }} args
  * @returns {number}
  */
@@ -23,10 +20,8 @@ export function speedRatio({ incumbentSeconds, fireworksSeconds }) {
 }
 
 /**
- * Fraction of cost saved by using Fireworks instead of the incumbent.
- *   1 - (fireworks_cost / incumbent_cost)
- * Returns a fraction (0.5 == 50% cheaper). >0 means Fireworks was cheaper.
- *
+ * Fraction of cost saved by Fireworks: 1 - (fireworks_cost / incumbent_cost).
+ * 0.5 == 50% cheaper; >0 means Fireworks was cheaper.
  * @param {{ incumbentCost: number | null, fireworksCost: number | null }} args
  * @returns {number}
  */
@@ -43,9 +38,8 @@ export function costSavedFraction({ incumbentCost, fireworksCost }) {
 }
 
 /**
- * Linear extrapolation: cost per N generations (default 1000). Clearly linear;
- * the caller labels it as such.
- *
+ * Cost extrapolated linearly to N generations (default 1000); the caller
+ * labels it as linear.
  * @param {{ cost: number | null, generations?: number }} args
  * @returns {number | null}
  */
@@ -57,8 +51,8 @@ export function costPerGenerations({ cost, generations = 1000 }) {
 }
 
 /**
- * Compose a full result object from two measured provider runs. This is the
- * single source of truth for what goes into result.json and --json.
+ * The result object for two measured provider runs: the single source of
+ * truth for result.json and --json.
  *
  * @param {{
  *   incumbent: ProviderRun,

@@ -471,7 +471,7 @@ export async function promptCheckbox({ message, choices, validate, pageSize = 10
     return null;
   }
   const names = choices
-    .filter((choice, i) => checked[i])
+    .filter((_, i) => checked[i])
     .map((choice) => choice.short ?? stripAnsi(choice.name));
   summaryLine(output, message, names.join(", "));
   return value;

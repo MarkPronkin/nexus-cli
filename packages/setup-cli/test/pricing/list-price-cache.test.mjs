@@ -17,6 +17,7 @@ import {
 } from "../../lib/pricing/list-price-cache.mjs";
 import {
   canonicalOpenAiModelId,
+  dropTrailingQualifier,
   isOpenAiPricedModelId,
   providerListPricing,
 } from "../../lib/demo/list-pricing.mjs";
@@ -204,6 +205,21 @@ describe("list-price disk cache", () => {
   });
 });
 
+describe("multiline cached names", () => {
+  it("collapses a name with newlines and tabs to one line, direct and as a copy", () => {
+    const doc = { openai: { models: { "gpt-6-sol": { id: "gpt-6-sol", name: "GPT-6\nSol\r\t", cost: { input: 2, output: 8 } } } } };
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    assert.equal(rates.openai["gpt-6-sol"].label, "GPT-6 Sol");
+    setListPriceCacheRates(rates);
+    try {
+      assert.equal(providerListPricing({ provider: "openai", modelId: "gpt-6-sol" }).label, "GPT-6 Sol");
+      assert.equal(providerListPricing({ provider: "openai", modelId: "gpt-6-sol-bedrock" }).label, "GPT-6 Sol (Bedrock)");
+    } finally {
+      clearListPriceCache();
+    }
+  });
+});
+
 describe("providerListPricing with list-price cache", () => {
   it("prices cache-only models without a static row", () => {
     setListPriceCacheRates(parseModelsDevListPrices(JSON.stringify(fixtureDoc())));
@@ -323,5 +339,57 @@ describe("providerListPricing with list-price cache", () => {
     const unknown = providerListPricing({ provider: "anthropic", modelId: "claude-opus-9" });
     assert.equal(unknown.estimated, true);
     assert.equal(isOpenAiPricedModelId("gpt-9-future"), false);
+  });
+});
+
+describe("dropTrailingQualifier", () => {
+  it("drops one plain trailing parenthetical", () => {
+    assert.equal(dropTrailingQualifier("GPT-6 Sol (Latest)"), "GPT-6 Sol");
+    assert.equal(dropTrailingQualifier("GPT-6 Sol (Latest)  "), "GPT-6 Sol");
+    assert.equal(dropTrailingQualifier("A (x) (y)"), "A (x)");
+  });
+
+  it("leaves nested, unmatched, absent, and label-less parens alone", () => {
+    assert.equal(dropTrailingQualifier("A (b (c))"), "A (b (c))");
+    assert.equal(dropTrailingQualifier("A (b"), "A (b");
+    assert.equal(dropTrailingQualifier("A ((((("), "A (((((");
+    assert.equal(dropTrailingQualifier("Plain name"), "Plain name");
+    assert.equal(dropTrailingQualifier("(Latest)"), "(Latest)");
+    assert.equal(dropTrailingQualifier("()"), "()");
+    assert.equal(dropTrailingQualifier(""), "");
+  });
+
+  it("stays linear on a flood of unmatched openers", () => {
+    const start = performance.now();
+    dropTrailingQualifier(`GPT-6 Sol ${"(".repeat(200_000)})`);
+    dropTrailingQualifier(`GPT-6 Sol ${"(".repeat(200_000)}`);
+    assert.ok(performance.now() - start < 200);
+  });
+});
+
+describe("label bounds", () => {
+  it("caps cached and rate labels at a sane length", () => {
+    const name = `GPT-6 Sol ${"x".repeat(5_000)}`;
+    const doc = { openai: { models: { "gpt-6-sol": { id: "gpt-6-sol", name, cost: { input: 2, output: 8 } } } } };
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    assert.ok(rates.openai["gpt-6-sol"].label.length <= 120);
+    setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: name } } });
+    try {
+      assert.ok(providerListPricing({ provider: "openai", modelId: "gpt-6-sol" }).label.length <= 120);
+      assert.match(providerListPricing({ provider: "openai", modelId: "gpt-6-sol-bedrock" }).label, / \(Bedrock\)$/);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("keeps a copy's cloud when the cached name sanitizes to nothing", () => {
+    setListPriceCacheRates({ anthropic: { "claude-opus-5-5": { input: 5, output: 25, label: "\u001b[2J\u0007" } } });
+    try {
+      const copy = providerListPricing({ provider: "anthropic", modelId: "claude-opus-5-5-bedrock" });
+      assert.equal(copy.label, "claude-opus-5-5 (Bedrock)");
+      assert.equal(providerListPricing({ provider: "anthropic", modelId: "claude-opus-5-5" }).label, "");
+    } finally {
+      clearListPriceCache();
+    }
   });
 });

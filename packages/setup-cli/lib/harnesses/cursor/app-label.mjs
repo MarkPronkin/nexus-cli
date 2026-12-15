@@ -9,7 +9,7 @@ import path from "node:path";
  * unchanged; only the name the user sees differs.
  */
 export const GROK_BUILD_LABEL = "Grok Build";
-export const CURSOR_LABEL = "Cursor";
+const CURSOR_LABEL = "Cursor";
 
 /**
  * Every name this app ships under, in display order. The single source for
@@ -19,8 +19,7 @@ export const CURSOR_LABEL = "Cursor";
 export const CURSOR_APP_BUNDLES = Object.freeze([CURSOR_LABEL, GROK_BUILD_LABEL]);
 
 /**
- * macOS `pgrep -f` ERE for the main process of these bundles. Every bundle
- * runs the same `Cursor` executable.
+ * macOS `pgrep -f` ERE for the main process of these bundles.
  * @param {readonly string[]} [names]
  * @returns {string}
  */
@@ -51,9 +50,8 @@ function accountHome() {
 /**
  * The name to show for the app `nexus cursor` drives: "Grok Build" when that is
  * the only one of the two installed on macOS, else "Cursor". A few local
- * stat/readdir calls that never throw, so it is safe on any hot path. A bundle
- * counts by the same rule as install detection: an empty leftover folder
- * isn't an install.
+ * stat/readdir calls that never throw, so it is safe on any hot path. As in
+ * install detection, an empty leftover folder isn't an install.
  *
  * The machine-wide `/Applications` only counts when `home` is the account's
  * real home: a run against a temp or `--home` sandbox sees just that sandbox's

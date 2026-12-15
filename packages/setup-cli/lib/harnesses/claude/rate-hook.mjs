@@ -40,7 +40,7 @@ export {
   submitRatingSignal,
 };
 
-export const RATE_HOOK_MARKER = "bin/claude-rate-hook.mjs";
+const RATE_HOOK_MARKER = "bin/claude-rate-hook.mjs";
 export const RATE_COMMAND_MARKER = "<!-- nexus-managed: rate-command -->";
 // Compatibility marker preserved for earlier /rate command installations.
 const COMPAT_TRIAL_RATE_COMMAND_MARKER = "<!-- managed-by: nexus-claude-trial -->";
@@ -69,12 +69,12 @@ export function claudeRateHookCommand({ settingsPath = "" } = {}) {
   return settingsPath ? `${base} --settings-path ${shellQuote(path.resolve(settingsPath))}` : base;
 }
 
-export function isNexusRateHookCommand(hook) {
+function isNexusRateHookCommand(hook) {
   return typeof hook?.command === "string"
     && hook.command.replaceAll("\\", "/").includes(RATE_HOOK_MARKER);
 }
 
-export function isNexusRateHookEntry(entry) {
+function isNexusRateHookEntry(entry) {
   if (!entry || typeof entry !== "object" || !Array.isArray(entry.hooks)) {
     return false;
   }

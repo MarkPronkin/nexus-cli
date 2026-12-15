@@ -98,7 +98,7 @@ export const VSCODE_FIREWORKS_MODEL_URL = "https://api.fireworks.ai/inference";
 /** Provider display name nexus writes. */
 export const FIRECONNECT_PROVIDER_NAME = "Fireworks";
 /** Secret id prefix that marks a provider as fireconnect-owned. */
-export const FIRECONNECT_SECRET_PREFIX = "chat.lm.secret.fw-";
+const FIRECONNECT_SECRET_PREFIX = "chat.lm.secret.fw-";
 
 /* -------------------------------------------------------------------------- */
 /* Path resolution                                                            */
@@ -431,7 +431,7 @@ export function backfillVscodeThinking(model) {
 }
 
 /** Tier VS Code's Effort Level picker starts on for Fireworks models. */
-export const VSCODE_DEFAULT_REASONING_EFFORT = "high";
+const VSCODE_DEFAULT_REASONING_EFFORT = "high";
 
 /**
  * The effort fields of a Fireworks row. Copilot's custom-endpoint provider
@@ -708,7 +708,7 @@ export async function writeVscodeBackup(dataDir, filePath, snapshot) {
 }
 
 /** @param {string} dataDir @param {string} filePath @returns {Promise<void>} */
-export async function removeVscodeBackup(dataDir, filePath) {
+async function removeVscodeBackup(dataDir, filePath) {
   try {
     await unlink(vscodeBackupPath(dataDir, filePath));
   } catch (error) {
@@ -734,7 +734,7 @@ export async function removeVscodeBackup(dataDir, filePath) {
  * @param {string} [vscodePath] the resolved chatLanguageModels.json path, if known
  * @returns {"stable" | "insiders"}
  */
-export function currentVariant(vscodePath) {
+function currentVariant(vscodePath) {
   if (vscodePath && /Code - Insiders/i.test(vscodePath)) {
     return "insiders";
   }

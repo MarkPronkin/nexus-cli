@@ -14,7 +14,7 @@ import { HARNESS, HARNESSES } from "../harness/id.mjs";
 import { normalizeAutoSettings } from "./auto-providers.mjs";
 import { supportedResidency } from "../fireworks/residency-regions.mjs";
 
-export const GLOBAL_CONFIG_RELATIVE_PATH = ".nexus/config.json";
+const GLOBAL_CONFIG_RELATIVE_PATH = ".nexus/config.json";
 export const FIREWORKS_API_KEY_ENV_REF = "{env:FIREWORKS_API_KEY}";
 export const ANTHROPIC_API_KEY_ENV_REF = "{env:ANTHROPIC_API_KEY}";
 export const OPENAI_API_KEY_ENV_REF = "{env:OPENAI_API_KEY}";

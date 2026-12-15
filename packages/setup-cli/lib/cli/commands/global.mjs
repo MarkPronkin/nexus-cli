@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { readFile, rename, rm, stat } from "node:fs/promises";
+import { lstat, readFile, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { randomUUID } from "node:crypto";
@@ -14,11 +14,9 @@ import {
   OPENCODE_DATA_RELATIVE_DIR,
 } from "../../harnesses/opencode/core.mjs";
 import {
-  CODEX_CATALOG_RELATIVE_PATH,
   CODEX_DATA_RELATIVE_DIR,
   codexConfigPath,
   codexDataDir,
-  snapshotReferencesFireworksCatalog,
 } from "../../harnesses/codex/core.mjs";
 import { removeCodexRateHookWithBestBackup, removeCustomCodexRateHooks } from "../../harnesses/codex/rate-hook.mjs";
 import {
@@ -48,7 +46,7 @@ import { COPILOT_CLI_DATA_RELATIVE_DIR } from "../../harnesses/copilot-cli/confi
 import { globalConfigPath, readGlobalConfig } from "../../config/global-config.mjs";
 import { getHarness, listHarnessIdsToRestore, listHarnesses } from "../../harness/registry.mjs";
 import { isHarnessRouted } from "../../harness/engine.mjs";
-import { harnessCustomConfigs, printable } from "../../keys/sync.mjs";
+import { codexRecoveryInventory, harnessCustomConfigs } from "../../keys/sync.mjs";
 import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
 import { runConfigureCommand } from "./configure.mjs";
 import { runAutoCommand } from "./auto.mjs";
@@ -74,7 +72,7 @@ import {
 import { deleteSecret } from "../../keys/secret-store.mjs";
 import { demoHelpText } from "../../demo/help.mjs";
 import { info, printBanner, success } from "../../ui/index.mjs";
-import { colorizeHelp } from "../../ui.mjs";
+import { colorizeHelp, printable } from "../../ui.mjs";
 import { accent, check as checkGlyph, red, symbols } from "../../ui/style.mjs";
 
 /**
@@ -171,6 +169,7 @@ function claudeHelp() {
       ["--session <id|path>", "Start on one session; Esc still opens the session list."],
       ["--days <N>", "Lookback for the session list, 1-365 (default 3)."],
       ["--last-n <N>", "Snapshot of the latest N parent sessions."],
+      ["--nexus-only", "Only sessions that ran while Nexus routing was on. Leaves out sessions from before Nexus recorded them, or run with your own status line."],
       ["--plain", "Plain text summary (no interactive TUI styling)."],
       ["-v, --verbose", "Request-level usage rows and rate details."],
     ]),
@@ -283,7 +282,7 @@ function ideHarnessHelp(id, label, { pathFlag, pathDesc, note, displayId = id })
   );
 }
 
-export function mainCommandsHelp() {
+function mainCommandsHelp() {
   return helpLines(
     "Nexus CLI: use Fireworks models in AI coding tools.",
     "",
@@ -319,9 +318,9 @@ export function printHelp(topic = "") {
 
   const codexHelpOpts = {
     configPath: "--config-path <path>",
-    configPathNote: "Explicit ~/.codex/config.toml path.",
-    codexNote: "The Codex CLI and the ChatGPT desktop app share ~/.codex/config.toml, so "
-      + "`nexus codex` and `nexus chatgpt` switch both.\n"
+    configPathNote: "Use this config.toml instead of CODEX_HOME or ~/.codex.",
+    codexNote: "The Codex CLI and the ChatGPT desktop app share ~/.codex/config.toml by default. "
+      + "`nexus codex` and `nexus chatgpt` follow CODEX_HOME when set.\n"
       + "GPT turns are paid by Codex's own sign-in (your ChatGPT plan, or an OpenAI key from "
       + "`codex login --with-api-key`), else by an OpenAI Provider Key on your Fireworks account.",
     force: true,
@@ -617,7 +616,7 @@ async function readInstalledVersion(installDir) {
 /**
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
-export function runVersionCommand(ctx) {
+function runVersionCommand(ctx) {
   const version = readLocalVersion();
   if (!version) {
     throw new Error("Unable to determine Nexus CLI version.");
@@ -635,7 +634,7 @@ export function runVersionCommand(ctx) {
  * Hidden easter-egg entry point — not listed in help. Use for local preview;
  * install.sh uses bin/nexus-banner.mjs directly.
  */
-export function runBannerCommand() {
+function runBannerCommand() {
   printBanner({ version: readLocalVersion() || undefined });
 }
 
@@ -876,9 +875,8 @@ async function runTarballUpdate({
   }
   await rm(previous, { recursive: true, force: true });
 
-  // Finalize first: it runs the rename and the harness migrations the new
-  // version needs. Only once it completes is the update done, so success
-  // and the release notes print after it, not before.
+  // Finalize runs the rename and the harness migrations the new version
+  // needs, so success and the release notes print only after it.
   await finalize(home, installDir);
 
   if (!claudePreflight.restored) {
@@ -957,10 +955,9 @@ export async function runUpgradeCommand({
   printBannerFn();
 
   // The rename to ~/.nexus is part of this update, and a ~/.nexus owned by
-  // another program blocks it. Discover that before fetch/reset/npm — and
-  // before any "Updated" output — so a blocked update changes nothing and
-  // the installed version keeps working. (install.sh checks the same thing
-  // before it changes anything.)
+  // another program blocks it. Checked before fetch/reset/npm and any
+  // "Updated" output, so a blocked update changes nothing (install.sh checks
+  // the same).
   if (dataDirBlocked(home)) {
     throw new Error(
       `Update stopped before changing anything: ~/${DATA_DIRNAME} belongs to another program, `
@@ -977,9 +974,8 @@ export async function runUpgradeCommand({
     return;
   }
 
-  // Tarball installs (no .git — the curl installer downloads the HTTPS
-  // tarball, not a git clone) update by re-downloading the tarball; git is
-  // only needed for installs that still carry a .git directory.
+  // The curl installer downloads a tarball, not a git clone: those installs
+  // (no .git) update by re-downloading it.
   if (!exists(path.join(installDir, ".git"))) {
     return runTarballUpdate({
       home,
@@ -1108,9 +1104,8 @@ export async function runUpgradeCommand({
   const afterHash = targetHash;
   const after = await readVersion(installDir);
 
-  // Reinstall runtime dependencies after the pull — a new release may have
-  // added/changed deps (e.g. yaml). Skip npm when the lockfile is unchanged
-  // *and* every package.json dependency is already on disk.
+  // Skip npm when the lockfile is unchanged and every package.json
+  // dependency is already on disk.
   const lockfileRel = "packages/setup-cli/package-lock.json";
   let depsChanged = true;
   if (beforeHash && afterHash) {
@@ -1123,9 +1118,8 @@ export async function runUpgradeCommand({
   }
   installRuntimeDeps(depsChanged);
 
-  // Finalize first: it runs the rename and the harness migrations the new
-  // version needs. Only once it completes is the update done, so success
-  // and the release notes print after it, not before.
+  // Finalize runs the rename and the harness migrations the new version
+  // needs, so success and the release notes print only after it.
   await finalize(home, installDir);
 
   if (!claudePreflight.restored) {
@@ -1263,7 +1257,7 @@ async function restoreHarness(ctx, home, harnessId, force, { quiet = false, over
 
 /** `ctx` pointed at one config of a harness: its default one, or the one `overrides` names. */
 function customConfigCtx(ctx, home, overrides = {}) {
-  return { ...ctx, home, settingsPath: "", configPath: "", dataDir: "", ...overrides };
+  return { ...ctx, home, settingsPath: "", configPath: "", dataDir: "", codexHome: "", ...overrides };
 }
 
 /**
@@ -1275,7 +1269,9 @@ function customConfigCtx(ctx, home, overrides = {}) {
  * - Claude, Copilot CLI and the rest keep one backup per data dir, so `off`
  *   at a custom path could restore another config's snapshot over it, and
  *   their routed check can't tell a Nexus setup from the user's own.
- * - OpenCode and Codex restore the snapshot taken at `on` without checking
+ * - Codex uses a separate inventory because an inactive provider table
+ *   or a missing config may still have a backup that needs restoring.
+ * - OpenCode restores the snapshot taken at `on` without checking
  *   for later edits, which `nexus uninstall` must not discard unasked
  *   (`<harness> off --config-path` still restores it on request).
  * - Pi decides whether a `fireworks` settings file is Nexus's from one
@@ -1295,11 +1291,10 @@ const CUSTOM_PATH_RESTORE_HARNESSES = new Set([
  * reports instead (see CUSTOM_PATH_RESTORE_HARNESSES). Listed before anything
  * is restored, since a backup in a harness's default data dir can belong to
  * one of them.
- * `all` is every custom config found, routed or not.
  * @returns {Promise<{
- *   all: { harnessId: string, overrides: Record<string, string> }[],
  *   restore: { harnessId: string, overrides: Record<string, string> }[],
  *   leave: { harnessId: string, overrides: Record<string, string> }[],
+ *   codex: Awaited<ReturnType<typeof codexRecoveryInventory>>,
  * }>}
  */
 async function customConfigsToRestore(ctx, home) {
@@ -1309,7 +1304,7 @@ async function customConfigsToRestore(ctx, home) {
   const restore = [];
   const leave = [];
   for (const entry of all) {
-    if (!known.has(entry.harnessId) || entry.harnessId === HARNESS.DEEPSEEK) continue;
+    if (!known.has(entry.harnessId) || entry.harnessId === HARNESS.DEEPSEEK || entry.harnessId === HARNESS.CODEX) continue;
     const restorable = CUSTOM_PATH_RESTORE_HARNESSES.has(entry.harnessId);
     // A deleted config reads as unrouted, but its backup may hold the only
     // copy of the original: `off` puts that back, or does nothing when there
@@ -1319,7 +1314,8 @@ async function customConfigsToRestore(ctx, home) {
       (restorable ? restore : leave).push(entry);
     }
   }
-  return { all, restore, leave };
+  const codex = await codexRecoveryInventory(home, harnesses.codex?.customPaths);
+  return { restore, leave, codex };
 }
 
 /** Whether a custom config's file is gone (a dangling link counts as gone). */
@@ -1458,7 +1454,6 @@ function unrecordedLegacyAside(home, recordedAsideDirs = setAsideDirs(home)) {
  * the interactive path; in the non-interactive path they're included here.
  *
  * @param {string} home
- * @param {boolean} removeCatalog
  * @param {{
  *   skipPerHarnessDirs?: Set<string>,
  *   reportStep?: (label: string) => Promise<void> | void,
@@ -1470,7 +1465,7 @@ function unrecordedLegacyAside(home, recordedAsideDirs = setAsideDirs(home)) {
  *   cleanup step so the interactive path can tick a checklist.
  * @returns {Promise<{ path: string, message: string }[]>} removal failures
  */
-async function removeFireConnectFiles(home, removeCatalog, { skipPerHarnessDirs, reportStep, cleanupPaths = removeUninstallPaths } = {}) {
+async function removeFireConnectFiles(home, { skipPerHarnessDirs, reportStep, cleanupPaths = removeUninstallPaths } = {}) {
   const aside = unrecordedLegacyAside(home);
   await removeShellEnvHook(home).catch(() => {});
   await reportStep?.("Shell environment hook");
@@ -1483,7 +1478,6 @@ async function removeFireConnectFiles(home, removeCatalog, { skipPerHarnessDirs,
 
   const pathsToRemove = [
     ...perHarnessDirs.map((dir) => path.join(home, dir)),
-    ...(removeCatalog ? [path.join(home, CODEX_CATALOG_RELATIVE_PATH)] : []),
     globalConfigPath(home),
     ...await installFootprint(home),
   ];
@@ -1641,29 +1635,46 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
   // Configs connected with --config-path and the like are restored too, or
   // their keys would outlive the backups uninstall deletes.
   const {
-    all: allCustomConfigs,
     restore: customConfigs,
     leave: customConfigsLeft,
+    codex,
   } = await customConfigsToRestore(ctx, home);
-  // Listed now, while ~/.nexus still holds the records: the catalog check
-  // after the restores needs every custom Codex config, routed or not.
-  const codexCustomConfigPaths = allCustomConfigs
-    .filter((entry) => entry.harnessId === HARNESS.CODEX && typeof entry.overrides.configPath === "string")
-    .map((entry) => path.resolve(entry.overrides.configPath));
+  // A manual switch changes routing status without removing the displaced
+  // settings. Always restore verified snapshots, including at the default
+  // path. Use the data dir which actually holds the backup exactly once.
+  const codexJobs = [];
+  for (const { configPath, dataDir, hasBackup } of codex.configs) {
+    const isDefault = configPath === path.resolve(codexConfigPath(home));
+    if (isDefault && !hasBackup && !defaultIds.includes(HARNESS.CODEX)) continue;
+    // Do not read a pipe or replace a symlink at a previously recorded path.
+    const safe = await lstat(configPath).then((info) => info.isFile(), (error) => error.code === "ENOENT");
+    if (!safe) codex.failed.push(configPath);
+    codexJobs.push({ configPath, dataDir });
+  }
   const customsFor = (harnessId) => customConfigs
     .filter((entry) => entry.harnessId === harnessId)
     .map((entry) => entry.overrides);
   const harnessIds = listHarnesses()
     .map((adapter) => adapter.id)
-    .filter((id) => defaultIds.includes(id) || customsFor(id).length > 0);
-  const restoreAll = (harnessId, force, opts = {}) => restoreHarnessConfigs(ctx, home, harnessId, force, {
-    ...opts,
-    includeDefault: defaultIds.includes(harnessId),
-    customs: customsFor(harnessId),
-  });
-  // Interactive only when stdin is a TTY and the user didn't pass --force.
-  // This mirrors `ensureIdeStopped`'s own TTY gate, so the two stay consistent:
-  // a non-TTY (CI/pipe) keeps the historical force-restore-all behavior.
+    .filter((id) => id === HARNESS.CODEX
+      ? codexJobs.length > 0 || codex.failed.length > 0
+      : defaultIds.includes(id) || customsFor(id).length > 0);
+  const restoreAll = (harnessId, force, opts = {}) => {
+    if (harnessId === HARNESS.CODEX && codex.failed.length) {
+      return { ok: false, error: {
+        harnessId,
+        label: "Codex",
+        message: `Could not verify Codex recovery files. Check ${codex.failed.map(printable).join(", ")} and retry uninstall.`,
+      } };
+    }
+    return restoreHarnessConfigs(ctx, home, harnessId, force, {
+      ...opts,
+      includeDefault: harnessId !== HARNESS.CODEX && defaultIds.includes(harnessId),
+      customs: harnessId === HARNESS.CODEX ? codexJobs : customsFor(harnessId),
+    });
+  };
+  // Mirrors `ensureIdeStopped`'s own TTY gate: a non-TTY (CI/pipe) or
+  // --force restores every harness without asking.
   const interactive = Boolean(process.stdin.isTTY) && !ctx.force;
   const routingUnverified = offErrors.length > 0;
 
@@ -1673,10 +1684,9 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
 
   if (interactive) {
     if (harnessIds.length === 0 && !routingUnverified) {
-      // No harness is on, but Nexus itself may still be
-      // installed (CLI launcher, ~/.nexus, stored key). Don't bail —
-      // fall through to file removal. Only say "not installed" when there
-      // are no harnesses AND no Nexus files on disk.
+      // No harness is on, but Nexus itself may still be installed (CLI
+      // launcher, ~/.nexus, stored key): fall through to file removal unless
+      // none of its files are on disk.
       if (!(await installFootprint(home)).some((file) => existsSync(file))) {
         console.log("Nexus CLI is not installed.");
         return;
@@ -1695,11 +1705,9 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
       for (const harnessId of harnessIds) {
         const adapter = getHarness(harnessId);
         const label = adapter.label.padEnd(width);
-        // No spinner here. `off` narrates on stdout itself (and Cursor/VS Code
-        // may print an interactive "quit the IDE" prompt), and a spinner
-        // rewriting the current line collides with both. `quiet` silences the
-        // harness's own restored/restart lines so this checklist is the single
-        // source of narration; the prompt, which the user must see, still prints.
+        // No spinner: it would collide with `off`'s own stdout lines and the
+        // Cursor/VS Code "quit the IDE" prompt. `quiet` silences the harness's
+        // restored/restart lines in favor of this checklist; the prompt still prints.
         const result = await restoreAll(harnessId, false, { quiet: true });
 
         if (result.ok) {
@@ -1711,7 +1719,8 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
           // Delete this harness's data dir now that restore is confirmed, so
           // the backup only goes away once `off` has succeeded.
           const dir = HARNESS_DATA_DIR[harnessId];
-          if (dir && !routingUnverified) {
+          // Codex may still need its hooks backup in the final sweep below.
+          if (dir && !routingUnverified && harnessId !== HARNESS.CODEX) {
             await removePath(path.join(home, dir));
             removedHarnessDirs.add(dir);
           }
@@ -1736,7 +1745,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     }
   }
 
-  if (offErrors.length === 0 && !defaultIds.includes(HARNESS.CODEX)) {
+  if (offErrors.length === 0 && !codexJobs.some((job) => job.configPath === path.resolve(codexConfigPath(home)))) {
     const defaultConfigPath = codexConfigPath(home);
     const dataDir = codexDataDir(home);
     try {
@@ -1751,14 +1760,12 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     }
   }
 
-  // A harness that failed to restore is still routed through Fireworks, and its
-  // backup under ~/.nexus/<id> is the only way back. Stop before any
-  // destructive cleanup so that backup — plus the config and the CLI needed to
-  // use it — survives for a retry. The most likely trigger is the user
-  // declining to quit Cursor; deleting their backup in response to "no" would
-  // be indefensible. Non-interactive and --force runs stop too: they already
-  // force past the IDE guard, so a failure here is a real restore error, and
-  // deleting the backup would leave the harness routed with no way back.
+  // A harness that failed to restore is still routed through Fireworks, and
+  // its backup under ~/.nexus/<id> is the only way back. Stop before any
+  // destructive cleanup so the backup, the config and the CLI survive for a
+  // retry (the likely trigger is declining to quit Cursor). Non-interactive
+  // and --force runs stop too: they already force past the IDE guard, so a
+  // failure there is a real restore error.
   if (offErrors.length > 0) {
     printUninstallAborted(offErrors, restoredLabels, { interactive });
     process.exitCode = 1;
@@ -1766,33 +1773,8 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
   }
   printCustomConfigsLeft(customConfigsLeft);
 
-  // Codex catalog: keep it if codex `off` failed, or if any Codex config left
-  // on disk still references it (otherwise that Codex would 404). Every
-  // config names the same `~/.codex` catalog, so the custom-path configs
-  // uninstall restored (or found) count as well as the default one.
-  const codexOffFailed = offErrors.some((error) => error.harnessId === HARNESS.CODEX);
-  let removeCatalog = !codexOffFailed;
-  if (removeCatalog) {
-    const codexConfigs = [codexConfigPath(home), ...codexCustomConfigPaths];
-    for (const configPath of codexConfigs) {
-      try {
-        const raw = await readFile(configPath, "utf8");
-        if (snapshotReferencesFireworksCatalog(raw)) {
-          removeCatalog = false;
-          break;
-        }
-      } catch (error) {
-        // A custom config may be gone or unreadable by now: an unreadable
-        // one might still reference the catalog, so keep it.
-        if (error.code !== "ENOENT") {
-          if (configPath === codexConfigPath(home)) throw error;
-          removeCatalog = false;
-          break;
-        }
-      }
-    }
-  }
-
+  // Codex off already restored or removed the owned picker. Sweeping it
+  // again by filename would delete a user catalog it just restored.
   if (interactive) {
     console.log("");
     console.log("  Cleaning up");
@@ -1800,7 +1782,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
 
   const cleanupWidth = "Shell environment hook".length;
   await checkProcesses(home);
-  const removalFailures = await removeFireConnectFiles(home, removeCatalog, {
+  const removalFailures = await removeFireConnectFiles(home, {
     cleanupPaths,
     skipPerHarnessDirs: interactive ? removedHarnessDirs : undefined,
     reportStep: interactive
@@ -1822,7 +1804,7 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
 /**
  * @param {import("../parse-args.mjs").parseCli extends Function ? ReturnType<import("../parse-args.mjs").parseCli> : never} parsed
  */
-export async function runGlobalCommand(parsed) {
+export async function runGlobalCommand(parsed, { runUpgrade = runUpgradeCommand, detectShadow } = {}) {
   const { command, ctx } = parsed;
 
   if (command === "help") {
@@ -1881,7 +1863,11 @@ export async function runGlobalCommand(parsed) {
   }
 
   if (command === "update") {
-    await runUpgradeCommand();
+    await runUpgrade();
+    const { detectShadowedInstall, writeShadowedInstallAfterUpdate } = await import("../../system/shadowed-install.mjs");
+    // `nexus update` always updates HOME's install (it takes no `--home`), so
+    // the copy this shell starts is checked against HOME even under `--home`.
+    writeShadowedInstallAfterUpdate((detectShadow ?? detectShadowedInstall)());
     return;
   }
 
