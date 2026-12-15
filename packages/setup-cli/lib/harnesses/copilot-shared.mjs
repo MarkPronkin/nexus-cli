@@ -20,18 +20,18 @@ export const COPILOT_FIREWORKS_BASE_URL = FIREWORKS_OPENAI_BASE_URL;
 
 /**
  * Reasoning-effort levels published for every registered model: the shared
- * ladder vocabulary ({@link ALL_REASONING_EFFORTS}), not a per-model ladder.
- * The gateway accepts all four levels on every model Nexus registers, and
- * `max` is each model's strongest setting. Narrow per model with
- * `reasoningEffortNamesFor` from `../fireworks/reasoning.mjs` only after
- * probing, since that removes a level the gateway would have accepted.
+ * vocabulary ({@link ALL_REASONING_EFFORTS}), not a per-model ladder. The
+ * gateway accepts all four on every model Nexus registers, with `max` the
+ * strongest. Narrow per model with `reasoningEffortNamesFor` from
+ * `../fireworks/reasoning.mjs` only after probing, since that removes a level
+ * the gateway would have accepted.
  *
  * Deliberately absent: `none` (the GLM models reject it outright — "GLM-5.3 is
  * a thinking-only model"), `xhigh` (accepted, but sits between `high` and
  * `max` with no distinct behaviour), and `minimal` (absent from Fireworks'
  * `reasoning_effort` enum entirely).
  */
-export const COPILOT_REASONING_EFFORTS = ALL_REASONING_EFFORTS;
+const COPILOT_REASONING_EFFORTS = ALL_REASONING_EFFORTS;
 
 /**
  * Default model id both harnesses register.

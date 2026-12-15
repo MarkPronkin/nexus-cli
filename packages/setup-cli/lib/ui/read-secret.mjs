@@ -9,7 +9,7 @@ import { stdin, stdout } from "node:process";
  * @param {{ stdin?: NodeJS.ReadStream, stdout?: NodeJS.WriteStream }} [streams]
  * @returns {Promise<string>}
  */
-export async function readLineVisible(prompt, { stdin: in_ = stdin, stdout: out_ = stdout } = {}) {
+async function readLineVisible(prompt, { stdin: in_ = stdin, stdout: out_ = stdout } = {}) {
   const rl = createInterface({ input: in_, output: out_ });
   try {
     return await rl.question(prompt);

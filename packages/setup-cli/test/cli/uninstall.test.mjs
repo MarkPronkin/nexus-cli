@@ -11,10 +11,11 @@ import { piAuthPath, piModelsPath, piSettingsPath } from "../../lib/harnesses/pi
 import { codexBackupPath, codexCatalogPath, codexConfigPath, codexDataDir, CODEX_CATALOG_TOML_REF, enableCodexFireworks } from "../../lib/harnesses/codex/core.mjs";
 import { codexHooksBackupPath, codexHooksPathFor, hasNexusCodexRateHook } from "../../lib/harnesses/codex/rate-hook.mjs";
 import { resetSecretStoreForTests } from "../../lib/keys/secret-store.mjs";
+import { CODEX_AUTO_MODEL_SLUG } from "../../lib/harnesses/codex/catalog.mjs";
 import { patchCodexCatalogRefRaw } from "../../lib/harnesses/codex/toml-patch.mjs";
 import { globalConfigPath, recordHarnessCustomPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { writeJson } from "../../lib/io/json.mjs";
-import { importSpecifier, isolatedProfileEnv, IS_WINDOWS, itIfSymlinks, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
+import { FW_CODEX_KEY, seedKeychainConfig, seedServerlessCatalogCache, mockServerlessModel, importSpecifier, isolatedProfileEnv, IS_WINDOWS, itIfSymlinks, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
 import { fileURLToPath } from "node:url";
 import * as registry from "../../lib/harness/registry.mjs";
 import { HARNESS } from "../../lib/harness/id.mjs";
@@ -1240,7 +1241,92 @@ describe("uninstall after an interrupted on", () => {
     });
   });
 
-  it("leaves an edited custom Codex config as it is and keeps the catalog it references", async () => {
+  it("restores a CODEX_HOME activation before removing Nexus backups", async () => {
+    await withTempHome("uninstall-codex-home", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const dir = path.join(home, "work");
+        const configPath = path.join(dir, "config.toml");
+        const original = 'model = "example-model"\n';
+        await mkdir(dir);
+        await writeFile(configPath, original);
+        await seedKeychainConfig(home, FW_CODEX_KEY);
+        seedServerlessCatalogCache(home, [mockServerlessModel()]);
+        const on = await runFireconnect(["codex", "on"], { HOME: home, CODEX_HOME: dir });
+        assert.equal(on.code, 0, on.stderr);
+        const catalog = codexCatalogPath(home, "", configPath);
+        assert.ok(await pathExists(catalog));
+        const uninstall = await runFireconnect(["uninstall", "--force"], { HOME: home, CODEX_HOME: dir });
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        assert.ok(await readFile(configPath, "utf8") === original);
+        assert.equal(await pathExists(catalog), false);
+        assert.equal(await pathExists(codexDataDir(home)), false);
+      });
+    });
+  });
+
+  it("cleans inactive Codex tables while keeping a new selection in both homes", async () => {
+    await withTempHome("uninstall-codex-inactive", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const custom = path.join(home, "other", "config.toml");
+        const customDir = path.join(home, "other-backups");
+        const configs = [codexConfigPath(home), custom];
+        for (const configPath of configs) {
+          const dataDir = configPath === custom ? customDir : codexDataDir(home);
+          await enableCodexFireworks({
+            configPath, dataDir, home, catalogPath: codexCatalogPath(home, "", configPath),
+            apiKey: FW_CODEX_KEY, modelId: "auto",
+          });
+          const raw = await readFile(configPath, "utf8");
+          await writeFile(configPath, raw.replace('model_provider = "fireworks-ai"', 'model_provider = "openai"')
+            .replace(JSON.stringify(CODEX_AUTO_MODEL_SLUG), '"example-model"'));
+        }
+        await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: custom, dataDir: customDir }, true);
+        const uninstall = await runFireconnect(["uninstall", "--force"], { HOME: home });
+        assert.equal(uninstall.code, 0, uninstall.stderr);
+        for (const configPath of configs) {
+          const restored = await readFile(configPath, "utf8");
+          assert.ok(restored.includes('model_provider = "openai"'));
+          assert.ok(restored.includes('model = "example-model"'));
+          assert.ok(!restored.includes("fireworks-ai"));
+        }
+        assert.equal(await pathExists(codexBackupPath(customDir, custom)), false);
+      });
+    });
+  });
+
+  for (const unsafe of ["file", "directory", "parent"]) {
+    it("refuses a writable Codex backup " + unsafe + " on uninstall", { skip: process.platform === "win32" }, async () => {
+      await withTempHome("uninstall-codex-permissions", async (home) => {
+        const configPath = path.join(home, "other", "config.toml");
+        const dataDir = codexDataDir(home);
+        const backup = codexBackupPath(dataDir, configPath);
+        await mkdir(dataDir, { recursive: true });
+        await writeFile(backup, JSON.stringify({ configPath, snapshot: { existed: true, raw: 'model = "example"\n' } }));
+        const target = unsafe === "file" ? backup : unsafe === "directory" ? dataDir : path.dirname(dataDir);
+        await chmod(target, unsafe === "file" ? 0o666 : 0o777);
+        const result = await runFireconnect(["uninstall", "--force"], { HOME: home });
+        assert.notEqual(result.code, 0);
+        assert.match(result.stderr, /failed to restore codex/i);
+        assert.equal(await pathExists(configPath), false);
+        assert.equal(await pathExists(backup), true);
+      });
+    });
+  }
+
+  it("stops before deleting a custom Codex backup it cannot verify", async () => {
+    await withTempHome("uninstall-codex-damaged", async (home) => {
+      const configPath = path.join(home, "other", "config.toml");
+      const backup = codexBackupPath(codexDataDir(home), configPath);
+      await mkdir(path.dirname(backup), { recursive: true });
+      await writeFile(backup, "{");
+      const result = await runFireconnect(["uninstall", "--force"], { HOME: home });
+      assert.notEqual(result.code, 0);
+      assert.match(result.stderr, /failed to restore codex/i);
+      assert.equal(await readFile(backup, "utf8"), "{");
+    });
+  });
+
+  it("restores a custom Codex config, preserving edits and its original legacy catalog", async () => {
     await withTempHome("uninstall-codex-custom-catalog-", async (home) => {
       await withIsolatedUninstallEnv(home, async () => {
         const customConfigPath = path.join(home, "work-codex", "config.toml");
@@ -1259,21 +1345,16 @@ describe("uninstall after an interrupted on", () => {
           modelId: "auto",
         });
         await recordHarnessCustomPath(home, HARNESS.CODEX, { configPath: customConfigPath }, true);
-        const editedRaw = `${await readFile(customConfigPath, "utf8")}\n# my note\n`;
+        const editedRaw = `${await readFile(customConfigPath, "utf8")}\n[projects.work]\ntrust_level = "trusted"\n`;
         await writeFile(customConfigPath, editedRaw);
 
-        const logged = [];
-        const log = console.log;
-        console.log = (...args) => { logged.push(args.join(" ")); };
-        try {
-          await runUninstallCommand({ home, force: true }, { checkProcesses: async () => {} });
-        } finally {
-          console.log = log;
-        }
+        await runUninstallCommand({ home, force: true }, { checkProcesses: async () => {} });
 
-        assert.equal(await readFile(customConfigPath, "utf8"), editedRaw, "the edit made while connected survives");
-        assert.ok(logged.some((line) => /Codex at .*config\.toml still points at Fireworks/.test(line)), logged.join("\n"));
-        assert.equal(await pathExists(catalogPath), true, "catalog the custom config names is kept");
+        const restored = await readFile(customConfigPath, "utf8");
+        assert.ok(restored.includes(original));
+        assert.ok(restored.includes('[projects.work]\ntrust_level = "trusted"'));
+        assert.ok(!restored.includes("[model_providers.fireworks-ai]"));
+        assert.equal(await readFile(catalogPath, "utf8"), '{"models":[]}\n');
         assert.equal(await pathExists(path.join(home, ".nexus")), false);
       });
     });
@@ -1292,7 +1373,7 @@ describe("uninstall after an interrupted on", () => {
         await enableCodexFireworks({
           configPath: customConfigPath,
           dataDir,
-          // As `codex on` passes it: the catalog sits in ~/.codex.
+          // Legacy custom configs shared the default catalog.
           catalogPath: codexCatalogPath(home),
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
@@ -1329,7 +1410,7 @@ describe("uninstall after an interrupted on", () => {
         await enableCodexFireworks({
           configPath: customConfigPath,
           dataDir: customDataDir,
-          // As `codex on` passes it: the catalog sits in ~/.codex.
+          // Legacy custom configs shared the default catalog.
           catalogPath: codexCatalogPath(home),
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",
@@ -1390,7 +1471,7 @@ describe("uninstall after an interrupted on", () => {
         await enableCodexFireworks({
           configPath: customConfigPath,
           dataDir,
-          // As `codex on` passes it: the catalog sits in ~/.codex.
+          // Legacy custom configs shared the default catalog.
           catalogPath: codexCatalogPath(home),
           apiKey: "fw_test_codex_key_12345",
           modelId: "auto",

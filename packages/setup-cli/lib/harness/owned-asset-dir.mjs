@@ -131,7 +131,7 @@ export function canInstallOwnedDir(dir, recognize) {
   return !existsSync(dir) || isNexusOwnedDir(dir, recognize) || isEmptyDir(dir) || holdsOnlyStagedMarker(dir);
 }
 
-/** Larger than any file Nexus ships in an owned folder. */
+/** Larger than any file Nexus ships in an owned folder. Exported for the Pi catalog test. */
 export const MAX_OWNED_FILE_BYTES = 256 * 1024;
 
 /**
@@ -286,7 +286,7 @@ async function replaceWithCopy(source, dest) {
  * @param {string} dest
  * @param {string} text
  */
-export async function replaceOwnedFile(dest, text) {
+async function replaceOwnedFile(dest, text) {
   await replaceAtomically(dest, async (temp) => {
     const handle = await open(
       temp,

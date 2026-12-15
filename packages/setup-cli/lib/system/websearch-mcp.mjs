@@ -4,7 +4,6 @@ import { HARNESS } from "../harness/id.mjs";
 import {
   WEBSEARCH_MCP_SERVER_NAME,
   claudeJsonPath,
-  hasManagedWebsearchMcp,
 } from "./websearch-state.mjs";
 
 export {

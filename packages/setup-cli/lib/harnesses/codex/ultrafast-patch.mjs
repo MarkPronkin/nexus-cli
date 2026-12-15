@@ -19,7 +19,7 @@ import { statements } from "./feature-patch.mjs";
 import { parseToml, tomlString } from "./toml.mjs";
 
 export const ULTRAFAST_MARKER = "# nexus: ultrafast";
-export const ULTRAFAST_SERVER_NAME = "fireworks-nexus";
+const ULTRAFAST_SERVER_NAME = "fireworks-nexus";
 export const ULTRAFAST_TOOL_NAME = "ultrafast_status";
 /** Codex release that has the custom status line provider (`tui_extensions_statusline`). */
 export const CODEX_ULTRAFAST_MIN_VERSION = "0.171.0";

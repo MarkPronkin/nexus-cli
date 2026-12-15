@@ -134,6 +134,9 @@ function validateHarnessOptions(route, ctx) {
   if (hasUsageOption && !(usageHarness && verb === "usage" && !noun)) {
     throw new Error("--days/--last-n/--verbose/--plain apply only to `nexus claude usage` and `nexus codex usage`.");
   }
+  if (ctx.nexusOnly && !(harnessId === HARNESS.CLAUDE && verb === "usage" && !noun)) {
+    throw new Error("--nexus-only applies only to `nexus claude usage`.");
+  }
   if (verb === "live" && harnessId !== HARNESS.CLAUDE) {
     throw new Error("`nexus <harness> live` is supported only for Claude Code.");
   }

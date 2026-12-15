@@ -27,7 +27,7 @@ export const CLAUDE_CODE_MODS_MIN_VERSION = "2.1.287";
 
 const ULTRAFAST_MOD_DIRNAME = "ultrafast-fireworks";
 /** The `name` in the mod's `.claude-plugin/plugin.json`. */
-export const ULTRAFAST_MOD_PLUGIN_NAME = "nexus-ultrafast";
+const ULTRAFAST_MOD_PLUGIN_NAME = "nexus-ultrafast";
 /** Path suffix of the mod's folder in any Nexus install. */
 const MOD_MARKER = `mods/${ULTRAFAST_MOD_DIRNAME}`;
 // Folders a Nexus install keeps the mod under, for an entry whose folder is

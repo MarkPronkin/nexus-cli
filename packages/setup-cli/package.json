@@ -1,6 +1,6 @@
 {
   "name": "@nexus/cli",
-  "version": "0.12.8",
+  "version": "0.12.9",
   "description": "Nexus CLI for using Fireworks models in AI coding tools",
   "type": "module",
   "bin": {

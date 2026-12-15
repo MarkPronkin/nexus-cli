@@ -35,7 +35,7 @@ import {
   specShortIdFromModelRef,
 } from "../../fireworks/model-specs.mjs";
 import { lookupFireworksPricing } from "../../fireworks/pricing.mjs";
-import { canonicalOpenAiModelId, isOpenAiPricedModelId, providerListPricing } from "../../demo/list-pricing.mjs";
+import { canonicalOpenAiModelId, dropTrailingQualifier, isOpenAiPricedModelId, providerListPricing, splitCloudLabel } from "../../demo/list-pricing.mjs";
 import {
   AUTO_MODEL_ID,
   FIREROUTER_MODEL_ID,
@@ -63,6 +63,7 @@ import {
 } from "./usage/format.mjs";
 import {
   claimSessionPriceHealing,
+  recordNexusSession,
   maybeSpawnCreditStandingRefresh,
   sessionIdFromTranscript,
   spawnPriceRefresh,
@@ -298,13 +299,17 @@ function renderModelBar(models, width) {
     widths[0] = Math.max(1, widths[0] + drift);
   }
   return models
-    .map((model, index) => paintSeries(index, BAR_MARK.repeat(widths[index])))
+    .map((_, index) => paintSeries(index, BAR_MARK.repeat(widths[index])))
     .join(" ");
 }
 
 /** Drop trailing parenthetical qualifiers when they fit the legend width. */
 function compactModelLabel(label) {
-  return String(label).replace(/\s*\([^)]*\)\s*$/, "").trim() || String(label);
+  // A cloud copy ("(Bedrock)") is the row's identity, so it always stays.
+  // Peel one qualifier only: labels come from a cache, so no recursion.
+  const { base, copy } = splitCloudLabel(label);
+  const compact = dropTrailingQualifier(base);
+  return copy ? `${compact} (${copy})` : compact;
 }
 
 /** True when `modelId` routes across multiple models per user turn (matches `firerouterTagline`). */
@@ -707,7 +712,7 @@ export function claudeStatusLineUltrafastBadge(badge, { compact = false } = {}) 
 }
 
 /** True when `NEXUS_BLIND=1` (or `true`/`yes`) requests client-side blind status line rendering. */
-export function isBlindStatusLineEnv(env = process.env) {
+function isBlindStatusLineEnv(env = process.env) {
   const raw = String(env?.NEXUS_BLIND ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
 }
@@ -719,7 +724,7 @@ export function isMaskedResponseModel(modelId) {
 }
 
 /** True when the session's transcript responses are server-masked for blind evaluation. */
-export function isServerMaskedBlindUsage(usage) {
+function isServerMaskedBlindUsage(usage) {
   if (!usage) return false;
   const lastModel = String(usage.lastModel ?? "").trim();
   if (lastModel && lastModel !== "?") {
@@ -755,6 +760,8 @@ async function renderBlindStatusLine({ home, env }) {
  * @returns {Promise<string>}
  */
 export async function renderClaudeStatusLine(input = {}, { home = process.env.HOME ?? "", env = process.env } = {}) {
+  // This line only runs while routing is on; `usage --nexus-only` reads the record.
+  recordNexusSession({ home: home || env.USERPROFILE || "", transcriptPath: input.transcript_path ?? "", env });
   if (isBlindStatusLineEnv(env)) {
     return await renderBlindStatusLine({ home, env });
   }
@@ -892,7 +899,7 @@ export async function renderClaudeStatusLine(input = {}, { home = process.env.HO
  * @param {string[]} lines
  * @returns {string[]}
  */
-export function withStatusLineLogo(lines) {
+function withStatusLineLogo(lines) {
   if (!COLOR) {
     return lines;
   }

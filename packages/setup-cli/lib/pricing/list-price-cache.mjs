@@ -21,6 +21,7 @@
 import { readFileSync, rmSync } from "node:fs";
 import { writeFileAtomicSync } from "../io/atomic-write.mjs";
 import { catalogTtlMs, ensureCacheParent, scopedCacheFilePath } from "../fireworks/serverless-catalog-cache.mjs";
+import { LABEL_MAX, sanitizeInline } from "../ui/sanitize.mjs";
 import { fetchModelsDevApi } from "./models-dev.mjs";
 
 /** Where cached rows claim their rates came from. */
@@ -87,7 +88,7 @@ function toCachedRow(model, { provider }) {
   const fastCost = model?.experimental?.modes?.fast?.cost;
   const fast = fastCost ? deriveFastRow(fastCost, { provider }) : null;
   const row = {
-    label: typeof model?.name === "string" && model.name ? model.name : String(model?.id ?? ""),
+    label: sanitizeInline(typeof model?.name === "string" && model.name ? model.name : String(model?.id ?? ""), LABEL_MAX),
     ...base,
     source: MODELS_DEV_PRICING_SOURCE,
   };

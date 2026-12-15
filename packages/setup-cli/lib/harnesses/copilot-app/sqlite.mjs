@@ -164,10 +164,10 @@ export function copilotDataDbPath({ home = "", dbPath = "" } = {}) {
 export const COPILOT_PROVIDER_ID_PREFIX = "fc-";
 
 /** Provider name shown in Copilot's model picker. */
-export const COPILOT_PROVIDER_NAME = "Fireworks";
+const COPILOT_PROVIDER_NAME = "Fireworks";
 
 /** The nexus BYOK provider type (OpenAI-compatible custom endpoint). */
-export const COPILOT_PROVIDER_TYPE = "openai";
+const COPILOT_PROVIDER_TYPE = "openai";
 
 /** Fireworks OpenAI-compatible inference base URL. */
 import { COPILOT_FIREWORKS_BASE_URL } from "../copilot-shared.mjs";

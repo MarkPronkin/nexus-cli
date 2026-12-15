@@ -7,7 +7,7 @@ export const CUSTOM_MATCHUP_ID = "custom";
 /** @typedef {{ id: string, label: string, description: string, leftModel: string, rightModel: string }} DemoMatchupPreset */
 
 /** @type {DemoMatchupPreset[]} */
-export const DEMO_MATCHUP_PRESETS = Object.freeze([
+const DEMO_MATCHUP_PRESETS = Object.freeze([
   {
     id: "subscription-vs-fireworks",
     label: "Claude Opus vs Fireworks",

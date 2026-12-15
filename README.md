@@ -181,6 +181,10 @@ tier slots on Claude's own defaults unless you pin them. Auth is a static
 source of truth), which wins over any stray `ANTHROPIC_API_KEY`, so a leftover key can't
 quietly break routing. An exact backup is kept for `off`.
 
+**No Sonnet credential?** Sonnet and subagent slots use Claude's defaults. If your account has
+no Sonnet credential, pin them: `nexus claude --sonnet auto --subagent auto`. `nexus claude on`
+prints this hint while either slot is unpinned; it never changes a slot on its own.
+
 **Keep the key out of `settings.json`.** Run `NEXUS_CLAUDE_KEY_HELPER=1 nexus claude on`
 instead: Claude Code then gets the Fireworks key from Nexus's key store (the OS keychain
 where there is one) through an `apiKeyHelper` that runs `nexus key export`, and
@@ -228,6 +232,21 @@ Checks are billed to your Fireworks account at Fireworks rates. A turn with tool
 add a check request. `nexus claude usage` and the status line read Claude Code's local
 transcripts, so they may not include these checks.
 
+`nexus claude usage` snapshots (`--last-n`, `--plain`, `--verbose`) split their totals by
+who bills you: `Fireworks-billed` (compare this one with your Fireworks dashboard),
+`Billed by your provider (BYOK, Bedrock)`, and `Combined`. `--json` reports the same split
+as `billingTotals`. The live meter shows the combined total only. A call with no known
+rate counts toward neither owner.
+
+`nexus claude usage` reads every Claude Code session on this machine, whether or not it ran
+through Nexus. Add `--nexus-only` to keep only sessions that ran while Nexus routing was
+on. Nexus's status line records each such session in `~/.nexus/statusline-refresh/sessions`
+(local only, kept 90 days). Export `NEXUS_SESSION_RECORDS=0` in the shell that starts Claude
+Code to stop new records; earlier ones stay until you delete that directory. Sessions from before Nexus recorded them, or
+run with your own status line, have no record and are left out. A record means routing was
+on, not that every request in the session went through Nexus. `--json` includes a `scope`
+field that says which sessions the report covers and that it is a local-log estimate.
+
 To opt out, run `export CLAUDE_CODE_AUTO_MODE_SERVER=0` in your shell before starting
 Claude Code. In `~/.claude/settings.json`, `nexus claude` keeps a value you set before
 connecting but removes one added later.
@@ -260,7 +279,13 @@ status line; the Fireworks symbol appears only with color. `NO_COLOR` gives plai
 ## Codex
 
 Sends [OpenAI Codex CLI](https://developers.openai.com/codex) (and the ChatGPT desktop app,
-which shares `~/.codex`) through Fireworks via the Responses API.
+which shares `~/.codex` by default) through Fireworks via the Responses API.
+If you set `CODEX_HOME`, both `nexus codex` and `nexus chatgpt` use that directory.
+An explicit `--home` or `--config-path` takes precedence. Use the same path when switching
+off. New connections have their own model catalogs. If another profile still uses an
+older shared catalog, Nexus keeps it available. When restoring your personal catalog
+would overwrite that shared file, Nexus recovers a separate copy and prints its path.
+Uninstall also restores known Codex profiles before removing their backups.
 
 ```bash
 nexus codex                       # writes ~/.codex/config.toml (auto, ChatGPT sign-in)
@@ -323,9 +348,13 @@ layouts, or if no install can be verified, Nexus uses the cached or default list
   in `~/.codex/config.toml` unless you've already set a preference. Your explicit setting
   is kept; `nexus codex off` restores your saved config or removes Nexus's added setting
   if no usable backup is available.
-- **Threads keep the provider they started on.** ChatGPT app threads started on OpenAI stay
-  on OpenAI; start a new thread for Fireworks. Resuming a CLI session needs the provider on:
-  `codex resume <id> -c model_provider="fireworks-ai"`.
+- **Threads keep their original provider.** Switching providers may hide other threads
+  from the history list. To resume the original, switch back to its provider. To continue
+  an OpenAI conversation on Fireworks, turn Nexus on and start a new chat or fork a copy
+  with `codex fork <id> -c model_provider="fireworks-ai"`. Switching off keeps your
+  Fireworks chats on disk. Run `nexus codex on` to reopen them.
+- **Switching off preserves unrelated edits** to Codex settings made while connected.
+  Nexus restores your previous routing settings and removes its own additions.
 - **MiniMax doesn't work on Codex** (its templates reject Codex's message shape);
   `nexus codex --model minimax-latest` explains the Responses-API problem. Use a Chat Completions harness instead.
 - **Quit the ChatGPT app before `on`/`off`** (it caches config at boot), like the IDEs;

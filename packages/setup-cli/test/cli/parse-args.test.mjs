@@ -183,6 +183,11 @@ describe("parseCli", () => {
     assert.equal(parsed.ctx.verbose, true);
   });
 
+  it("parses the Nexus-only usage scope flag, off by default", () => {
+    assert.equal(parseCli(["claude", "usage", "--last-n", "3"]).ctx.nexusOnly, false);
+    assert.equal(parseCli(["claude", "usage", "--last-n", "3", "--nexus-only"]).ctx.nexusOnly, true);
+  });
+
   it("parses harness usage with plain summary flag", () => {
     const parsed = parseCli(["claude", "usage", "--last-n", "3", "--plain"]);
     assert.equal(parsed.kind, "harness");

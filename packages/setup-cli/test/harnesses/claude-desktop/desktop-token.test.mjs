@@ -115,7 +115,7 @@ test("repeat enable keeps the token; off revokes it and the next enable and key 
     const upstream = http.createServer((req, res) => { seen.push(req.headers.authorization); req.resume(); res.end("{}"); });
     await listen(upstream);
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: async () => currentKey,
     });
     await listen(shim);
@@ -219,7 +219,7 @@ test("an invalid repeat enable leaves the original profile and token authenticat
     const upstream = http.createServer((req, res) => { req.resume(); res.end("{}"); });
     await listen(upstream);
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: async () => key,
     });
     await listen(shim);
@@ -385,7 +385,7 @@ test("only a token-authenticated upstream 401 refreshes a cached key and retries
     await listen(upstream);
     const loader = createStoredGatewayKeyLoader({ home, now: () => 0, readKey: async () => { calls++; return stored; } });
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: loader,
     });
     await listen(shim);
@@ -424,7 +424,7 @@ test("unchanged-key upstream 401s recheck storage at most once per five minutes 
     await listen(upstream);
     const loader = createStoredGatewayKeyLoader({ home, now: () => time, readKey: async () => { calls++; return key; } });
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: loader,
     });
     await listen(shim);
@@ -576,7 +576,7 @@ test("shim exchanges either token header for the stored key, retains provider at
     await listen(upstream);
     let available = key;
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, modelMap: { models: { example: "auto" } }, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, modelMap: { models: { example: "auto" } }, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: async () => available,
       autoKeysLoader: async () => ({ anthropicKey: "sk-ant-example-key" }),
     });
@@ -624,7 +624,7 @@ test("a crash between credential writes is rejected until the next on or key ref
         const fingerprintPath = path.join(dataDir, "claude-desktop-key-fingerprint");
         const post = async (token) => {
           const shim = createShimServer({
-            upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+            upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
             gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: async () => key,
           });
           shims.push(shim);
@@ -688,7 +688,7 @@ test("an empty token file left by an interrupted first create is replaced on the
     const upstream = http.createServer((req, res) => { req.resume(); res.end("{}"); });
     await listen(upstream);
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: async () => key,
     });
     await listen(shim);
@@ -756,7 +756,7 @@ test("a Desktop token from before an account switch is refused until it is rotat
     const upstream = http.createServer((req, res) => { seen.push(req.headers.authorization); req.resume(); res.end("{}"); });
     await listen(upstream);
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: async () => currentKey,
       tokenFingerprintLoader: createTokenFingerprintLoader({ dataDir }),
     });
@@ -798,7 +798,7 @@ test("a Desktop token without its key fingerprint is refused", async () => {
     const upstream = http.createServer((req, res) => { forwarded++; req.resume(); res.end("{}"); });
     await listen(upstream);
     const shim = createShimServer({
-      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, catalogDir: home, log: () => {},
+      upstreamOrigin: `http://127.0.0.1:${upstream.address().port}`, log: () => {},
       gatewayKeyLoader: createGatewayKeyLoader({ dataDir }), storedGatewayKeyLoader: async () => key,
       tokenFingerprintLoader: createTokenFingerprintLoader({ dataDir }),
     });

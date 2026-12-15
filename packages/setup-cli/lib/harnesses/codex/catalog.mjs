@@ -367,7 +367,7 @@ const CODEX_OPENAI_FALLBACK_DEFAULT_EFFORT = "medium";
 // Effort tiers for a GPT row built without stock Codex's own row, in Codex's
 // wording. Every GPT model stock Codex lists accepts these; `max` and above
 // vary by model, so they come only from stock Codex's rows.
-export const CODEX_OPENAI_FALLBACK_LEVELS = Object.freeze([
+const CODEX_OPENAI_FALLBACK_LEVELS = Object.freeze([
   { effort: "low", description: "Fast responses with lighter reasoning" },
   { effort: "medium", description: "Balances speed and reasoning depth for everyday tasks" },
   { effort: "high", description: "Greater reasoning depth for complex problems" },
@@ -488,7 +488,7 @@ export function buildCodexOpenaiCatalogEntry(
  * Codex's FireRouter row. Requests name bare `firerouter`, so FireRouter picks
  * the closed model from Codex's sign-in.
  */
-export const CODEX_FIREROUTER_ROUTE = FIREROUTER_MODEL_ID;
+const CODEX_FIREROUTER_ROUTE = FIREROUTER_MODEL_ID;
 
 /**
  * Whether a catalog row is labelled "FireRouter" but sends another model ID,

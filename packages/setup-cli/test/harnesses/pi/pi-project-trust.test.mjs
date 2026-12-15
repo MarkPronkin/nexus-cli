@@ -1,27 +1,33 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { chmod, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { readGlobalConfig, writeGlobalConfig } from "../../../lib/config/global-config.mjs";
-import { piDataDir, refreshPiGatewayKey } from "../../../lib/harnesses/pi/core.mjs";
+import { assertPiProjectTrustForPaths, backupPath, disablePiFireworks, piDataDir, piNexusProviderStatus, refreshPiGatewayKey } from "../../../lib/harnesses/pi/core.mjs";
 import { piExtensionDir } from "../../../lib/harnesses/pi/nexus-extension.mjs";
 import { piPackageDir } from "../../../lib/harnesses/pi/pi-catalog.mjs";
 import {
   PI_PROJECT_TRUST_MIN_VERSION,
   installedPiVersion,
+  resolvedPiBinary,
   parsePiVersion,
   piPackageDirForBinary,
   piProjectTrustIssue,
   piSupportsProjectTrust,
 } from "../../../lib/harnesses/pi/pi-version.mjs";
+import { chatLanguageModelsPath, makeFireconnectSecretId } from "../../../lib/harnesses/vscode/core.mjs";
+import { deleteSecret, setSecret } from "../../../lib/keys/secret-store.mjs";
 import { syncBakedKeys } from "../../../lib/keys/sync.mjs";
 import { runHarnessForwardMigrations } from "../../../lib/system/forward-migrations.mjs";
-import { runFireconnect, seedOnCommandCatalog } from "../../helpers.mjs";
+import { runFireconnect, seedOnCommandCatalog, withIsolatedProfileEnv } from "../../helpers.mjs";
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../bin/nexus.mjs");
 const TEST_KEY = "fw_test_pi_project_trust_key_12345";
@@ -91,17 +97,790 @@ async function createPiPackageFixture(root, { scope = "@earendil-works", version
   return binDir;
 }
 
-function pathWithFixture(binDir) {
-  const nodeDir = path.dirname(process.execPath);
-  return binDir ? `${binDir}${path.delimiter}${nodeDir}` : nodeDir;
+/**
+ * The PATH entry every spec ends with: `node` plus a `pi` stub that has no
+ * package metadata. Node's own bin directory can hold a developer's real
+ * global `pi` (nvm), and when PATH has no `pi` the resolver falls back to
+ * system dirs such as /opt/homebrew/bin. The stub ends the search here, so a
+ * spec without a fixture Pi sees an unknown version, never the machine's Pi.
+ */
+function baseBinDir() {
+  const root = mkdtempSync(path.join(os.tmpdir(), "fc-pi-node-"));
+  process.once("exit", () => rmSync(root, { recursive: true, force: true }));
+  // Pi discovery reads package.json up to six levels above a binary; nest
+  // the stub deep enough that the walk never leaves this temp dir.
+  const dir = path.join(root, "a", "b", "c", "d", "e", "bin");
+  mkdirSync(dir, { recursive: true });
+  if (process.platform === "win32") {
+    // An unprivileged symlink to node.exe can fail, so node's own dir follows
+    // the stub dir instead. Stubs for each extension a PATHEXT may list come
+    // first, so a global `pi` next to node.exe is never the one found.
+    writeFileSync(path.join(dir, "pi.cmd"), "@exit /b 1\r\n");
+    writeFileSync(path.join(dir, "pi.exe"), "");
+    writeFileSync(path.join(dir, "pi.bat"), "@exit /b 1\r\n");
+    return `${dir}${path.delimiter}${path.dirname(process.execPath)}`;
+  }
+  symlinkSync(process.execPath, path.join(dir, "node"));
+  writeFileSync(path.join(dir, "pi"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  return dir;
 }
 
-async function loginHome(home) {
-  const res = await runFireconnect(["login", "--api-key", TEST_KEY], { HOME: home });
-  assert.equal(res.code, 0, res.stderr || res.stdout);
+/**
+ * A Pi 1.10.0 install as Pi's own installer lays it out under `home`. By
+ * default `~/.local/bin/pi` links to the launcher; with `script`, the launcher
+ * in `~/.pi/agent/bin` is the entrypoint itself, which is what the installer
+ * does when no user bin directory is on PATH.
+ */
+async function createManagedPiInstall(home, { script = false } = {}) {
+  const agent = path.join(home, ".pi", "agent");
+  const launcher = path.join(agent, "bin", "pi");
+  const binDir = script ? path.dirname(launcher) : path.join(home, ".local", "bin");
+  const bin = path.join(binDir, "pi");
+  const install = path.join(agent, "install");
+  const pointer = path.join(install, "current-version");
+  const manifest = path.join(install, "managed-install.json");
+  const release = path.join(install, "releases", "1.10.0");
+  const pkgDir = path.join(release, "node_modules", "@earendil-works", "pi-coding-agent");
+  const releaseBin = path.join(release, "node_modules", ".bin", "pi");
+  const executable = path.join(pkgDir, "dist", "cli.js");
+  for (const dir of [binDir, path.dirname(launcher), path.dirname(executable), path.dirname(releaseBin)]) {
+    await mkdir(dir, { recursive: true, mode: 0o755 });
+  }
+  const launcherSource = [
+    "#!/bin/sh",
+    "case \"$0\" in",
+    "  */*) pi_launcher=\"$0\" ;;",
+    "  *) pi_launcher=$(command -v \"$0\") || exit 127 ;;",
+    "esac",
+    "while [ -L \"$pi_launcher\" ]; do",
+    "  pi_link=$(readlink \"$pi_launcher\") || exit 1",
+    "  case \"$pi_link\" in",
+    "    /*) pi_launcher=\"$pi_link\" ;;",
+    "    *) pi_launcher=${pi_launcher%/*}/$pi_link ;;",
+    "  esac",
+    "done",
+    "pi_bin_dir=${pi_launcher%/*}",
+    "pi_agent_dir=${pi_bin_dir%/*}",
+    "pi_current_file=$pi_agent_dir/install/current-version",
+    "if ! IFS= read -r pi_current_version < \"$pi_current_file\"; then",
+    "  printf 'Could not read managed Pi version from %s.\\n' \"$pi_current_file\" >&2",
+    "  exit 1",
+    "fi",
+    "case \"$pi_current_version\" in",
+    "  \"\"|.|..|*[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-]*)",
+    "    printf 'Managed Pi version file is invalid: %s\\n' \"$pi_current_file\" >&2",
+    "    exit 1",
+    "    ;;",
+    "esac",
+    "pi_release_dir=$pi_agent_dir/install/releases/$pi_current_version",
+    "pi_release_bin=$pi_release_dir/node_modules/.bin/pi",
+    "if [ ! -x \"$pi_release_bin\" ]; then",
+    "  printf 'Managed Pi executable is missing: %s\\n' \"$pi_release_bin\" >&2",
+    "  exit 1",
+    "fi",
+    "PI_MANAGED_INSTALL_ROOT=$pi_agent_dir/install",
+    "export PI_MANAGED_INSTALL_ROOT",
+    "exec \"$pi_release_bin\" \"$@\"",
+    "",
+  ].join("\n");
+  await writeFile(launcher, launcherSource, { mode: 0o755 });
+  await writeFile(executable, "#!/bin/sh\nexit 91\n", { mode: 0o755 });
+  if (!script) await symlink(path.relative(binDir, launcher), bin);
+  await symlink(path.relative(path.dirname(releaseBin), executable), releaseBin);
+  await writeFile(path.join(release, "package.json"), JSON.stringify({ private: true }));
+  await writeFile(path.join(pkgDir, "package.json"), JSON.stringify({
+    name: "@earendil-works/pi-coding-agent", version: "1.10.0", bin: { pi: "dist/cli.js" },
+  }), { mode: 0o644 });
+  // The marker as Pi 1.10.0's install.sh writes it.
+  const metadata = {
+    kind: "pi-managed-install",
+    schemaVersion: 1,
+    layout: "releases-v1",
+    entrypoint: { type: script ? "script" : "symlink", path: bin },
+  };
+  await writeFile(manifest, `${JSON.stringify(metadata, null, 2)}\n`, { mode: 0o644 });
+  await writeFile(pointer, "1.10.0\n", { mode: 0o644 });
+  return { binDir, bin, agent, launcher, launcherSource, pointer, manifest, metadata, release, pkgDir, releaseBin };
+}
+
+const BASE_BIN_DIR = baseBinDir();
+
+function pathWithFixture(binDir) {
+  return binDir ? `${binDir}${path.delimiter}${BASE_BIN_DIR}` : BASE_BIN_DIR;
+}
+
+function runIsolatedForwardMigrations(home, binDir) {
+  const env = {
+    PATH: pathWithFixture(binDir),
+    XDG_CONFIG_DIRS: path.join(home, ".config"),
+    XDG_DATA_DIRS: path.join(home, ".local", "share"),
+    XDG_RUNTIME_DIR: path.join(home, ".run"),
+    XDG_STATE_HOME: path.join(home, ".local", "state"),
+    NEXUS_CACHE_DIR: path.join(home, ".cache", "nexus"),
+    CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
+    CODEX_HOME: path.join(home, ".codex"),
+    COPILOT_HOME: path.join(home, ".copilot"),
+    COPILOT_PROVIDERS_CONFIG: path.join(home, ".copilot", "providers.json"),
+    HERMES_HOME: path.join(home, ".hermes"),
+  };
+  return withIsolatedProfileEnv(home, async () => {
+    const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+    Object.assign(process.env, env);
+    try {
+      return await runHarnessForwardMigrations(home);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+}
+
+async function loginHome(home, keyEnv = {}) {
+  const server = createServer((req, res) => {
+    if (req.url === "/verifyApiKey") {
+      res.writeHead(200, {
+        "x-fireworks-developer-email": "test@example.com",
+        "x-fireworks-account-id": "acct-test",
+      });
+    } else {
+      res.writeHead(404);
+    }
+    res.end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const gateway = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await runFireconnect(["login", "--api-key", TEST_KEY], {
+      HOME: home,
+      NEXUS_GATEWAY_URL: gateway,
+      NEXUS_GATEWAY_GRPC_WEB_URL: `${gateway}/web/gateway.Gateway`,
+      ...keyEnv,
+    });
+    assert.equal(res.code, 0, res.stderr || res.stdout);
+  } finally {
+    server.close();
+  }
 }
 
 describe("Pi project-trust version gate", () => {
+  it("sees no Pi when PATH holds only an empty bin and the base stub", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "fc-pi-empty-bin-"));
+    try {
+      const emptyBin = path.join(root, "empty-bin");
+      await mkdir(emptyBin, { recursive: true });
+      const env = { HOME: root, PATH: pathWithFixture(emptyBin) };
+      // The stub is the `pi` found, so the search ends there: a Pi next to node,
+      // or in system dirs (root is the fixture, so none exist), never leaks in.
+      const stubDir = BASE_BIN_DIR.split(path.delimiter)[0];
+      assert.equal(path.dirname(resolvedPiBinary({ env, home: root, root, cwd: root })), stubDir);
+      assert.equal(installedPiVersion({ env, home: root, root, cwd: root }), "");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the active release of a Pi managed launcher without running it", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-managed-install-", async (parent) => {
+      const home = path.join(parent, "nested", "home");
+      const {
+        binDir, bin, agent, launcher, launcherSource, pointer, manifest, metadata, release, pkgDir, releaseBin,
+      } = await createManagedPiInstall(home);
+      const env = { HOME: home, PATH: binDir };
+      const version = () => installedPiVersion({ home, cwd: home, env });
+      assert.equal(version(), "1.10.0");
+      assert.equal(piPackageDir(env, { cwd: home }), realpathSync(pkgDir));
+      const fallbackEnv = { ...env, PATH: path.join(home, "empty-bin") };
+      assert.equal(installedPiVersion({ env: fallbackEnv, home, cwd: home, root: home }), "1.10.0");
+      assert.equal(piPackageDir(fallbackEnv, { cwd: home, root: home }), realpathSync(pkgDir));
+
+      const nodePathBlock = [
+        "# Node.js installed by the Pi installer is not added to shell profiles, so put",
+        "# it on PATH for pi's shebang and for child processes: npm in pi update and",
+        "# commands run through pi's bash tool.",
+        "pi_node_bin=${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin",
+        'if [ -x "$pi_node_bin/node" ]; then',
+        "  PATH=$pi_node_bin:$PATH",
+        "  export PATH",
+        "fi",
+        "",
+      ].join("\n");
+      await writeFile(launcher, launcherSource.replace("PI_MANAGED_INSTALL_ROOT=", nodePathBlock + "PI_MANAGED_INSTALL_ROOT="));
+      assert.equal(version(), "1.10.0");
+      assert.equal(piPackageDir(env, { cwd: home }), realpathSync(pkgDir));
+
+      await writeFile(launcher, launcherSource.replace('releases/$pi_current_version', 'releases/0.73.1'));
+      assert.equal(version(), "");
+      await writeFile(launcher, launcherSource);
+      await mkdir(path.join(agent, ".git"));
+      assert.equal(version(), "");
+      await rm(path.join(agent, ".git"), { recursive: true });
+      for (const marker of [".git", "package.json"]) {
+        const checkoutMarker = path.join(path.dirname(home), marker);
+        await writeFile(checkoutMarker, "");
+        assert.equal(version(), "");
+        assert.equal(piPackageDir(env, { cwd: home }), null);
+        await rm(checkoutMarker);
+      }
+      const ancestorManifest = path.join(parent, "package.json");
+      await writeFile(ancestorManifest, "{}");
+      assert.equal(version(), "");
+      assert.equal(piPackageDir(env, { cwd: home }), null);
+      assert.ok(piProjectTrustIssue({ env, home, cwd: parent }).includes(JSON.stringify(realpathSync(parent))));
+      await rm(ancestorManifest);
+      const homeManifest = path.join(home, "package.json");
+      await writeFile(homeManifest, "{}");
+      assert.equal(version(), "");
+      assert.equal(piPackageDir(env, { cwd: home }), null);
+      assert.match(piProjectTrustIssue({ env, home, cwd: parent }), /managed Pi.*project marker.*home/i);
+      await rm(homeManifest);
+
+      const binManifest = path.join(binDir, "package.json");
+      await writeFile(binManifest, "{}");
+      const previousPrefix = process.env.NPM_CONFIG_PREFIX;
+      process.env.NPM_CONFIG_PREFIX = binDir;
+      try {
+        assert.equal(installedPiVersion({ env, home, cwd: home, root: home }), "");
+        assert.equal(installedPiVersion({ env: { ...env, NPM_CONFIG_PREFIX: binDir }, home, cwd: home, root: home }), "1.10.0");
+      } finally {
+        if (previousPrefix === undefined) delete process.env.NPM_CONFIG_PREFIX;
+        else process.env.NPM_CONFIG_PREFIX = previousPrefix;
+      }
+      await rm(binManifest);
+      assert.equal(version(), "1.10.0");
+      const hopDir = path.join(binDir, "hop");
+      await mkdir(hopDir, { mode: 0o777 });
+      await chmod(hopDir, 0o777);
+      const hop = path.join(hopDir, "pi");
+      await symlink(path.relative(hopDir, launcher), hop);
+      await rm(bin);
+      await symlink(hop, bin);
+      assert.equal(version(), "");
+      await rm(bin);
+      await symlink(path.relative(binDir, launcher), bin);
+
+      await writeFile(pointer, "../releases/1.10.0\n");
+      assert.equal(version(), "");
+      await writeFile(pointer, "1.10.0\n");
+      await writeFile(manifest, JSON.stringify({ ...metadata, entrypoint: { ...metadata.entrypoint, path: launcher } }));
+      assert.equal(version(), "");
+      await writeFile(manifest, JSON.stringify(metadata));
+      await chmod(manifest, 0o666);
+      assert.equal(version(), "");
+      await chmod(manifest, 0o600);
+      await chmod(release, 0o775);
+      assert.equal(version(), "");
+      await chmod(release, 0o755);
+      await rm(releaseBin);
+      await symlink(launcher, releaseBin);
+      assert.equal(version(), "");
+    });
+  });
+
+  it("reads a Pi managed launcher that is its own entrypoint, only when it is on PATH", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-managed-script-", async (parent) => {
+      const home = path.join(parent, "nested", "home");
+      const { binDir, bin, launcher, launcherSource, manifest, metadata, pkgDir } = await createManagedPiInstall(home, { script: true });
+      assert.equal(bin, launcher);
+      const onPath = { HOME: home, PATH: binDir };
+      const version = () => installedPiVersion({ env: onPath, home, cwd: home, root: home });
+      assert.equal(version(), "1.10.0");
+      assert.equal(piPackageDir(onPath, { cwd: home, root: home }), realpathSync(pkgDir));
+      // Off PATH it isn't looked for: the shell's own `pi` could be another one.
+      assert.equal(installedPiVersion({ env: { HOME: home, PATH: path.join(home, "empty-bin") }, home, cwd: home, root: home }), "");
+
+      // A marker that records a link can't vouch for the launcher run directly, nor the reverse.
+      const write = (entrypoint) => writeFile(manifest, JSON.stringify({ ...metadata, entrypoint }));
+      await write({ type: "symlink", path: launcher });
+      assert.equal(version(), "");
+      const link = path.join(home, ".local", "bin", "pi");
+      await mkdir(path.dirname(link), { recursive: true, mode: 0o755 });
+      await symlink(path.relative(path.dirname(link), launcher), link);
+      // After an installer rerun the marker records a link; the launcher run directly
+      // is still the same install as long as that link leads to it.
+      await write({ type: "symlink", path: link });
+      assert.equal(version(), "1.10.0");
+      await chmod(path.dirname(link), 0o777);
+      assert.equal(version(), "");
+      await chmod(path.dirname(link), 0o755);
+      await rm(link);
+      await symlink(path.join(home, "other-pi"), link);
+      await writeFile(path.join(home, "other-pi"), launcherSource, { mode: 0o755 });
+      assert.equal(version(), "");
+      await rm(link);
+      await symlink(path.relative(path.dirname(link), launcher), link);
+      await write({ type: "script", path: link });
+      assert.equal(version(), "");
+      assert.equal(installedPiVersion({ env: { HOME: home, PATH: path.dirname(link) }, home, cwd: home }), "");
+      await rm(link);
+      await write(metadata.entrypoint);
+      assert.equal(version(), "1.10.0");
+
+      await writeFile(launcher, `${launcherSource}# edited\n`);
+      assert.equal(version(), "");
+      await writeFile(launcher, launcherSource);
+      await chmod(launcher, 0o775);
+      assert.equal(version(), "");
+      await chmod(launcher, 0o755);
+      await chmod(binDir, 0o777);
+      assert.equal(version(), "");
+      await chmod(binDir, 0o755);
+      assert.equal(version(), "1.10.0");
+    });
+  });
+
+  it("`nexus pi on` routes a Pi whose only launcher is ~/.pi/agent/bin/pi", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-managed-script-on-", async (parent) => {
+      const home = path.join(parent, "nested", "home");
+      await mkdir(home, { recursive: true, mode: 0o755 });
+      await loginHome(home);
+      const { binDir, manifest, metadata } = await createManagedPiInstall(home, { script: true });
+      const nodeOnly = path.join(parent, "node-bin");
+      await mkdir(nodeOnly);
+      await symlink(process.execPath, path.join(nodeOnly, "node"));
+      const env = { HOME: home, PATH: [binDir, nodeOnly].join(path.delimiter) };
+      // The trust check decides: without a marker for this layout, nothing is stored.
+      await writeFile(manifest, JSON.stringify({ ...metadata, entrypoint: { ...metadata.entrypoint, type: "npm" } }));
+      const refused = await runFireconnect(["pi", "on"], env);
+      assert.notEqual(refused.code, 0);
+      assert.match(refused.stderr + refused.stdout, /Could not determine the installed Pi version/);
+      assert.equal(existsSync(path.join(home, ".pi", "agent", "auth.json")), false);
+      await writeFile(manifest, JSON.stringify(metadata));
+      const on = await runFireconnect(["pi", "on"], env);
+      assert.equal(on.code, 0, on.stderr || on.stdout);
+      const auth = JSON.parse(await readFile(path.join(home, ".pi", "agent", "auth.json"), "utf8"));
+      assert.equal(auth.fireworks.key, TEST_KEY);
+      assert.equal((await readGlobalConfig(home)).harnesses.pi.enabled, true);
+    });
+  });
+
+  it("says to use a terminal, not to install another Pi, when Pi's own launcher is off PATH", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-managed-off-path-", async (home) => {
+      const launcher = path.join(home, ".pi", "agent", "bin", "pi");
+      await mkdir(path.dirname(launcher), { recursive: true });
+      const issue = (env) => piProjectTrustIssue({ env: { HOME: home, ...env }, home, cwd: home, root: home });
+      const offPath = { PATH: path.join(home, "empty-bin") };
+      assert.match(issue(offPath), /Install or upgrade Pi/);
+      await writeFile(launcher, "#!/bin/sh\n", { mode: 0o644 });
+      assert.match(issue(offPath), /Install or upgrade Pi/);
+      await chmod(launcher, 0o755);
+      assert.match(issue(offPath), /~\/\.pi\/agent\/bin, but that is not the `pi` Nexus finds/);
+      assert.match(issue(offPath), /Run `nexus pi on` from a terminal where `pi` works\./);
+      assert.doesNotMatch(issue(offPath), /npm install/);
+      // On PATH it is the Pi being checked, so the usual refusal stands.
+      assert.match(issue({ PATH: path.dirname(launcher) }), /Install or upgrade Pi/);
+      const linkDir = path.join(home, ".local", "bin");
+      await mkdir(linkDir, { recursive: true });
+      await symlink(launcher, path.join(linkDir, "pi"));
+      assert.match(issue({ PATH: linkDir }), /Install or upgrade Pi/);
+    });
+  });
+
+  it("preserves later Pi auth and settings edits when an upgrade revokes a legacy routing snapshot", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-legacy-trust-revoke-", async (home) => {
+      await loginHome(home);
+      const safeBin = await createPiPackageFixture(home);
+      const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+      const agent = path.join(home, ".pi", "agent");
+      const authPath = path.join(agent, "auth.json");
+      const settingsPath = path.join(agent, "settings.json");
+      const modelsPath = path.join(agent, "models.json");
+      await mkdir(agent, { recursive: true });
+      await writeFile(authPath, "{}");
+      const originalAllowlist = ["example-provider/example-model"];
+      await writeFile(settingsPath, JSON.stringify({ enabledModels: originalAllowlist }));
+      const originalModels = { providers: { fireworks: { baseUrl: "https://example.test", headers: { "X-Example": "example-value" } } } };
+      await writeFile(modelsPath, JSON.stringify(originalModels), { mode: 0o600 });
+      const on = await runFireconnect(["pi", "on"], { HOME: home, PATH: pathWithFixture(safeBin) });
+      assert.equal(on.code, 0, on.stderr);
+      for (const [file, kind] of [[authPath, "auth"], [settingsPath, "settings"], [modelsPath, "models"]]) {
+        const snapshot = backupPath(piDataDir(home), file, kind);
+        const { written, ...legacy } = JSON.parse(await readFile(snapshot, "utf8"));
+        assert.ok(written);
+        await writeFile(snapshot, JSON.stringify(legacy));
+      }
+      const oauth = { type: "oauth", access: "example-access" };
+      const auth = JSON.parse(await readFile(authPath, "utf8"));
+      await writeFile(authPath, JSON.stringify({ ...auth, openrouter: oauth }));
+      const settings = JSON.parse(await readFile(settingsPath, "utf8"));
+      await writeFile(settingsPath, JSON.stringify({ ...settings, enabledModels: ["fireworks/auto"], theme: "dark" }));
+      const models = JSON.parse(await readFile(modelsPath, "utf8"));
+      await writeFile(modelsPath, JSON.stringify({ ...models, example: true }));
+      await chmod(modelsPath, 0o644);
+
+      const notes = await runIsolatedForwardMigrations(home, oldBin);
+      assert.ok(notes.some((note) => note.startsWith("Pi routing removed:")));
+      assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), { openrouter: oauth });
+      assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), { enabledModels: originalAllowlist, theme: "dark" });
+      assert.deepEqual(JSON.parse(await readFile(modelsPath, "utf8")), {
+        providers: { fireworks: { baseUrl: "https://example.test" } },
+        example: true,
+      });
+      assert.equal((await stat(modelsPath)).mode & 0o777, 0o600);
+      assert.equal((await readGlobalConfig(home)).harnesses.pi.enabled, false);
+    });
+  });
+
+  for (const [key, expected] of [[TEST_KEY, undefined], ["fw_independent_pi_test_key", "fw_independent_pi_test_key"]]) {
+    it(`revokes legacy Pi routing and ${expected ? "preserves a replacement login" : "removes the stored Nexus key"}`, { skip: process.platform === "win32" }, async () => {
+      await withTempDir("pi-legacy-login-", async (home) => {
+        const keyEnv = { NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "a".repeat(64) };
+        await loginHome(home, keyEnv);
+        const safeBin = await createPiPackageFixture(home);
+        const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+        const authPath = path.join(home, ".pi", "agent", "auth.json");
+        await mkdir(path.dirname(authPath), { recursive: true });
+        await writeFile(authPath, JSON.stringify({ openrouter: { type: "oauth", access: "example-access" } }));
+        const on = await runFireconnect(["pi", "on"], { HOME: home, PATH: pathWithFixture(safeBin), ...keyEnv });
+        assert.equal(on.code, 0, on.stderr);
+        const snapshot = backupPath(piDataDir(home), authPath, "auth");
+        const { written, ...legacy } = JSON.parse(await readFile(snapshot, "utf8"));
+        assert.ok(written);
+        await writeFile(snapshot, JSON.stringify(legacy));
+        const auth = JSON.parse(await readFile(authPath, "utf8"));
+        await writeFile(authPath, JSON.stringify({ ...auth, fireworks: { type: "api_key", key } }));
+        const revoked = await runFireconnect(["pi", "on"], { HOME: home, PATH: pathWithFixture(oldBin), ...keyEnv });
+        assert.notEqual(revoked.code, 0);
+        const after = JSON.parse(await readFile(authPath, "utf8"));
+        assert.equal(after.fireworks?.key, expected);
+        assert.deepEqual(after.openrouter, auth.openrouter);
+        if (!expected) {
+          assert.match(revoked.stderr, /routing was removed/);
+          return;
+        }
+        const warning = /auth revocation is incomplete.*remove .* or rotate/i;
+        assert.match(revoked.stderr, warning);
+        assert.doesNotMatch(revoked.stderr, /routing was removed/);
+        const settingsPath = path.join(path.dirname(authPath), "settings.json");
+        const modelsPath = path.join(path.dirname(authPath), "models.json");
+        assert.notEqual(JSON.parse(await readFile(settingsPath, "utf8").catch(() => "{}")).defaultProvider, "fireworks");
+        assert.equal(JSON.parse(await readFile(modelsPath, "utf8").catch(() => "{}")).providers?.fireworks, undefined);
+        await assert.rejects(stat(piExtensionDir(settingsPath)), { code: "ENOENT" });
+        assert.ok((await readGlobalConfig(home)).harnesses.pi.enabled);
+
+        await withIsolatedProfileEnv(home, async () => {
+          const retryEnv = { ...keyEnv, PATH: pathWithFixture(oldBin) };
+          const previous = Object.fromEntries(Object.keys(retryEnv).map((name) => [name, process.env[name]]));
+          Object.assign(process.env, retryEnv);
+          try {
+            await setSecret(TEST_KEY, home);
+            const migrationNotes = await runIsolatedForwardMigrations(home, oldBin);
+            assert.ok(migrationNotes.some((note) => warning.test(note)), migrationNotes.join("\n"));
+            const synced = await syncBakedKeys(home, TEST_KEY);
+            assert.ok(synced.notes.some((note) => warning.test(note)), synced.notes.join("\n"));
+            assert.ok(synced.unconfirmed.some(({ label }) => label === "Pi"));
+            assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), after);
+            await writeFile(authPath, JSON.stringify({ openrouter: auth.openrouter }));
+            await assert.rejects(assertPiProjectTrustForPaths({ home, settingsPath, authPath }), {
+              code: "PI_PROJECT_TRUST_REVOKED",
+            });
+            await assert.rejects(stat(snapshot), { code: "ENOENT" });
+            assert.equal((await readGlobalConfig(home)).harnesses.pi.enabled, false);
+          } finally {
+            for (const [name, value] of Object.entries(previous)) {
+              if (value === undefined) delete process.env[name];
+              else process.env[name] = value;
+            }
+          }
+        });
+      });
+    });
+  }
+
+  it("revokes marked Pi auth with a retry marker and an unreadable key store", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("pi-trust-marked-retry-", async (home) => {
+      const keyEnv = { NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "a".repeat(64) };
+      await loginHome(home, keyEnv);
+      const safeBin = await createPiPackageFixture(home);
+      const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+      const on = await runFireconnect(["pi", "on"], { HOME: home, PATH: pathWithFixture(safeBin), ...keyEnv });
+      assert.equal(on.code, 0, on.stderr);
+      const authPath = path.join(home, ".pi", "agent", "auth.json");
+      const auth = JSON.parse(await readFile(authPath, "utf8"));
+      assert.equal(auth.fireworks.managedBy, "fireconnect");
+      const retryDir = path.join(piDataDir(home), "auth-revocation");
+      await mkdir(retryDir, { mode: 0o700 });
+      const marker = path.join(retryDir, createHash("sha256").update(authPath).digest("hex"));
+      await writeFile(marker, "", { mode: 0o600 });
+      await withIsolatedProfileEnv(home, async () => {
+        const previous = Object.fromEntries(Object.keys(keyEnv).map((name) => [name, process.env[name]]));
+        Object.assign(process.env, keyEnv);
+        try {
+          await setSecret(TEST_KEY, home);
+          process.env.KEYRING_FILE_MASTER_KEY = "b".repeat(64);
+          await assert.rejects(assertPiProjectTrustForPaths({
+            home,
+            authPath,
+            settingsPath: path.join(path.dirname(authPath), "settings.json"),
+            env: { ...process.env, PATH: pathWithFixture(oldBin) },
+          }), { code: "PI_PROJECT_TRUST_REVOKED" });
+          assert.equal(JSON.parse(await readFile(authPath, "utf8").catch(() => "{}")).fireworks, undefined);
+          await assert.rejects(stat(marker), { code: "ENOENT" });
+        } finally {
+          for (const [name, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+          }
+        }
+      });
+    });
+  });
+
+  it("clears legacy Pi ownership after successful trust revocation", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("pi-revoked-legacy-profile-", async (home) => {
+      await loginHome(home);
+      const safeBin = await createPiPackageFixture(home);
+      const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+      const settingsPath = path.join(home, ".pi", "agent", "settings.json");
+      const authPath = path.join(path.dirname(settingsPath), "auth.json");
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      const settings = JSON.stringify({ defaultProvider: "fireworks", defaultModel: "independent" });
+      await writeFile(settingsPath, settings);
+      const env = { HOME: home, PATH: pathWithFixture(safeBin) };
+      const on = await runFireconnect(["pi", "on"], env);
+      assert.equal(on.code, 0, on.stderr);
+      const legacyState = path.join(piDataDir(home), "state.json");
+      await writeFile(legacyState, "{}");
+      assert.ok((await readGlobalConfig(home)).harnesses.pi.profiles.previous);
+
+      await assert.rejects(() => assertPiProjectTrustForPaths({
+        home, settingsPath, authPath, env: { ...env, PATH: pathWithFixture(oldBin) },
+      }), { code: "PI_PROJECT_TRUST_REVOKED" });
+      assert.equal(await readFile(settingsPath, "utf8"), settings);
+      assert.equal(await piNexusProviderStatus({ home, settingsPath, authPath }), "default");
+      assert.equal((await readGlobalConfig(home)).harnesses.pi.profiles?.previous, undefined);
+      await assert.rejects(stat(legacyState), { code: "ENOENT" });
+    });
+  });
+
+  it("snapshots post-revocation edits when Pi trust is repaired before auth retry", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("pi-repaired-pending-auth-", async (home) => {
+      const keyEnv = { NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "a".repeat(64) };
+      await loginHome(home, keyEnv);
+      const safeBin = await createPiPackageFixture(home);
+      const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+      const agent = path.join(home, ".pi", "agent");
+      const settingsPath = path.join(agent, "settings.json");
+      const authPath = path.join(agent, "auth.json");
+      const modelsPath = path.join(agent, "models.json");
+      const env = { HOME: home, PATH: pathWithFixture(safeBin), ...keyEnv };
+      const on = await runFireconnect(["pi", "on"], env);
+      assert.equal(on.code, 0, on.stderr);
+      const authBackup = backupPath(piDataDir(home), authPath, "auth");
+      const { written, ...legacy } = JSON.parse(await readFile(authBackup, "utf8"));
+      assert.ok(written);
+      await writeFile(authBackup, JSON.stringify(legacy));
+      await writeFile(authPath, JSON.stringify({ fireworks: { type: "api_key", key: TEST_KEY } }));
+
+      await withIsolatedProfileEnv(home, async () => {
+        const previous = Object.fromEntries(Object.keys(keyEnv).map((key) => [key, process.env[key]]));
+        Object.assign(process.env, keyEnv);
+        try {
+          await setSecret(TEST_KEY, home);
+          process.env.KEYRING_FILE_MASTER_KEY = "b".repeat(64);
+          await assert.rejects(() => assertPiProjectTrustForPaths({
+            home, settingsPath, authPath, modelsPath, env: { ...process.env, PATH: pathWithFixture(oldBin) },
+          }), { code: "PI_PROJECT_TRUST_FAILED", message: /without making a copy/ });
+        } finally {
+          for (const [key, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+          }
+        }
+      });
+
+      const marker = path.join(piDataDir(home), "auth-revocation", createHash("sha256").update(authPath).digest("hex"));
+      assert.ok((await stat(marker)).isFile());
+      const edits = [
+        [settingsPath, JSON.stringify({ defaultProvider: "fireworks", theme: "new-theme" })],
+        [authPath, JSON.stringify({ openrouter: { type: "oauth", access: "new-login" } })],
+        [modelsPath, JSON.stringify({ providers: { custom: { models: [] } } })],
+      ];
+      for (const [file, raw] of edits) await writeFile(file, raw);
+      const onAgain = await runFireconnect(["pi", "on"], env);
+      assert.equal(onAgain.code, 0, onAgain.stderr);
+      const off = await runFireconnect(["pi", "off"], env);
+      assert.equal(off.code, 0, off.stderr);
+      for (const [file, raw] of edits) {
+        assert.equal(await readFile(file, "utf8").catch((error) => error.code), raw);
+      }
+      await assert.rejects(stat(marker), { code: "ENOENT" });
+    });
+  });
+
+  it("revokes an unchanged, verified Nexus key from Azure Pi auth", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("pi-azure-legacy-nexus-key-", async (home) => {
+      const keyEnv = { NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "a".repeat(64) };
+      await loginHome(home, keyEnv);
+      await writeGlobalConfig(home, { azure: { apiKey: AZURE_KEY, baseUrl: AZURE_ENDPOINT } });
+      const safeBin = await createPiPackageFixture(home);
+      const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+      const authPath = path.join(home, ".pi", "agent", "auth.json");
+      await mkdir(path.dirname(authPath), { recursive: true });
+      const independentAuth = { openrouter: { type: "oauth", access: "example-access" } };
+      const original = JSON.stringify({ ...independentAuth, fireworks: { type: "api_key", key: TEST_KEY } });
+      await writeFile(authPath, original);
+      const on = await runFireconnect(["pi", "on", "--azure"], { HOME: home, PATH: pathWithFixture(safeBin), ...keyEnv });
+      assert.equal(on.code, 0, on.stderr);
+      const snapshot = JSON.parse(await readFile(backupPath(piDataDir(home), authPath, "auth"), "utf8"));
+      assert.equal(snapshot.written, undefined);
+      assert.equal(snapshot.snapshot.raw, await readFile(authPath, "utf8"));
+
+      const revoked = await runFireconnect(["pi", "on", "--azure"], { HOME: home, PATH: pathWithFixture(oldBin), ...keyEnv });
+      assert.notEqual(revoked.code, 0);
+      assert.match(revoked.stderr, /routing was removed/);
+      assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), independentAuth);
+    });
+  });
+
+  it("revokes unchanged saved Fireworks OAuth from Azure Pi auth", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("pi-azure-saved-oauth-", async (home) => {
+      await loginHome(home);
+      await writeGlobalConfig(home, { azure: { apiKey: AZURE_KEY, baseUrl: AZURE_ENDPOINT } });
+      const safeBin = await createPiPackageFixture(home);
+      const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+      const settingsPath = path.join(home, ".pi", "agent", "settings.json");
+      const authPath = path.join(path.dirname(settingsPath), "auth.json");
+      const userAuth = { openrouter: { type: "oauth", access: "example-other-access" } };
+      const original = JSON.stringify({ ...userAuth, fireworks: { type: "oauth", access: "example-fireworks-access" } });
+      await mkdir(path.dirname(authPath), { recursive: true });
+      await writeFile(authPath, original);
+      const on = await runFireconnect(["pi", "on", "--azure"], { HOME: home, PATH: pathWithFixture(safeBin) });
+      assert.equal(on.code, 0, on.stderr);
+      const active = backupPath(piDataDir(home), authPath, "auth");
+      const snapshot = JSON.parse(await readFile(active, "utf8"));
+      assert.equal(snapshot.written, undefined);
+      assert.equal(snapshot.snapshot.raw, await readFile(authPath, "utf8"));
+
+      await assert.rejects(assertPiProjectTrustForPaths({
+        home, settingsPath, authPath, env: { ...process.env, PATH: pathWithFixture(oldBin) },
+      }), { code: "PI_PROJECT_TRUST_REVOKED" });
+      assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), userAuth);
+      await assert.rejects(stat(active), { code: "ENOENT" });
+      const archive = path.join(piDataDir(home), "revoked", path.basename(active));
+      const redacted = JSON.parse(await readFile(archive, "utf8"));
+      assert.deepEqual(JSON.parse(redacted.snapshot.raw), userAuth);
+    });
+  });
+
+  it("removes the unverified Pi key without storing a copy and keeps revocation pending", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("pi-legacy-unreadable-key-", async (home) => {
+      const keyEnv = { NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "a".repeat(64) };
+      await loginHome(home, keyEnv);
+      const safeBin = await createPiPackageFixture(home);
+      const oldBin = await createPiPackageFixture(home, { version: "0.73.1" });
+      const authPath = path.join(home, ".pi", "agent", "auth.json");
+      const settingsPath = path.join(home, ".pi", "agent", "settings.json");
+      const modelsPath = path.join(home, ".pi", "agent", "models.json");
+      const env = { HOME: home, PATH: pathWithFixture(safeBin), ...keyEnv };
+      const on = await runFireconnect(["pi", "on"], env);
+      assert.equal(on.code, 0, on.stderr);
+      await writeGlobalConfig(home, { azure: { apiKey: AZURE_KEY, baseUrl: AZURE_ENDPOINT } });
+      const azureOn = await runFireconnect(["pi", "on", "--azure"], env);
+      assert.equal(azureOn.code, 0, azureOn.stderr);
+      const authBackup = backupPath(piDataDir(home), authPath, "auth");
+      const settingsBackup = backupPath(piDataDir(home), settingsPath, "settings");
+      const { written, ...legacy } = JSON.parse(await readFile(authBackup, "utf8"));
+      assert.ok(written);
+      await writeFile(authBackup, JSON.stringify({
+        ...legacy,
+        snapshot: { existed: true, raw: JSON.stringify({ fireworks: { type: "api_key", key: "example-saved-key" } }) },
+      }));
+      const otherAuth = { openrouter: { type: "oauth", access: "example-access" } };
+      const unmarked = { type: "api_key", key: TEST_KEY };
+      await writeFile(authPath, JSON.stringify({ ...otherAuth, fireworks: unmarked }));
+
+      await withIsolatedProfileEnv(home, async () => {
+        const previous = Object.fromEntries(Object.keys(keyEnv).map((name) => [name, process.env[name]]));
+        Object.assign(process.env, keyEnv);
+        try {
+          await setSecret(TEST_KEY, home);
+          const revoke = () => assertPiProjectTrustForPaths({
+            home, settingsPath, authPath, env: { ...process.env, PATH: pathWithFixture(oldBin) },
+          });
+          process.env.KEYRING_FILE_MASTER_KEY = "b".repeat(64);
+          const retryDir = path.join(piDataDir(home), "auth-revocation");
+          const markerName = createHash("sha256").update(authPath).digest("hex");
+          const marker = path.join(retryDir, markerName);
+          await writeFile(retryDir, "");
+          const notes = await runIsolatedForwardMigrations(home, oldBin);
+          assert.ok(notes.some((note) => /Pi trust check failed:.*could not remove the unverified credential/i.test(note)), notes.join("\n"));
+          assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), { ...otherAuth, fireworks: unmarked });
+          assert.equal(JSON.parse(await readFile(modelsPath, "utf8").catch(() => "{}")).providers?.["fireworks-azure"], undefined);
+          assert.notEqual(JSON.parse(await readFile(settingsPath, "utf8").catch(() => "{}")).defaultProvider, "fireworks-azure");
+          await assert.rejects(stat(piExtensionDir(settingsPath)), { code: "ENOENT" });
+          await rm(retryDir);
+
+          await assert.rejects(revoke, { code: "PI_PROJECT_TRUST_FAILED", message: /could not verify.*Fireworks.*without making a copy.*re-enter/i });
+          assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), otherAuth);
+          assert.deepEqual(await readdir(retryDir), [markerName]);
+          assert.equal((await stat(marker)).mode & 0o777, 0o600);
+          assert.match(await readFile(marker, "utf8"), /^[0-9a-f]{64}$/);
+          await assert.rejects(readdir(path.join(piDataDir(home), "auth-quarantine")), { code: "ENOENT" });
+          assert.deepEqual(JSON.parse(await readFile(authBackup, "utf8")), {
+            ...legacy, credentialRedacted: true, snapshot: { existed: true, raw: "{}" },
+          });
+          assert.ok(await readFile(settingsBackup, "utf8"));
+          const pending = (await readGlobalConfig(home)).harnesses.pi;
+          assert.equal(pending.enabled, true);
+          assert.ok(pending.profiles.previous);
+          assert.ok(pending.profiles.managedAzurePaths.includes(modelsPath));
+          const movedRetryDir = `${retryDir}-moved`;
+          await rename(retryDir, movedRetryDir);
+          await symlink(movedRetryDir, retryDir);
+          try {
+            await assert.rejects(revoke, (error) => {
+              assert.equal(error.code, "PI_PROJECT_TRUST_FAILED");
+              assert.match(error.message, /could not save Pi auth retry progress/i);
+              assert.doesNotMatch(error.message, /could not clean up Pi recovery snapshots/i);
+              return true;
+            });
+          } finally {
+            await rm(retryDir);
+            await rename(movedRetryDir, retryDir);
+          }
+          await assert.rejects(revoke, { code: "PI_PROJECT_TRUST_FAILED", message: /could not verify.*Fireworks/i });
+          const previousPath = process.env.PATH;
+          try {
+            process.env.PATH = pathWithFixture(oldBin);
+            const result = await syncBakedKeys(home, "fw_test_rotated_key");
+            assert.ok(result.notes.some((note) => /Pi trust check failed:.*could not verify.*Fireworks/i.test(note)), result.notes.join("\n"));
+          } finally {
+            process.env.PATH = previousPath;
+          }
+
+          process.env.KEYRING_FILE_MASTER_KEY = keyEnv.KEYRING_FILE_MASTER_KEY;
+          await deleteSecret(home);
+          await assert.rejects(revoke, { code: "PI_PROJECT_TRUST_REVOKED" });
+          assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), otherAuth);
+          await assert.rejects(readFile(authBackup, "utf8"), { code: "ENOENT" });
+          await assert.rejects(readFile(marker, "utf8"), { code: "ENOENT" });
+
+          await writeFile(authPath, JSON.stringify({ ...otherAuth, fireworks: unmarked }));
+          const azureAgain = await runFireconnect(["pi", "on", "--azure"], env);
+          assert.equal(azureAgain.code, 0, azureAgain.stderr);
+          await assert.rejects(revoke, {
+            code: "PI_PROJECT_TRUST_FAILED", message: /without making a copy.*retry to confirm removal/i,
+          });
+          assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), otherAuth);
+          assert.equal(JSON.parse(await readFile(modelsPath, "utf8").catch(() => "{}")).providers?.["fireworks-azure"], undefined);
+          assert.notEqual(JSON.parse(await readFile(settingsPath, "utf8").catch(() => "{}")).defaultProvider, "fireworks-azure");
+          assert.match(await readFile(marker, "utf8"), /^[0-9a-f]{64}$/);
+          await assert.rejects(revoke, { code: "PI_PROJECT_TRUST_REVOKED" });
+          assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), otherAuth);
+          await assert.rejects(readFile(marker, "utf8"), { code: "ENOENT" });
+        } finally {
+          for (const [name, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+          }
+        }
+      });
+    });
+  });
+
   it("parses semver versions and gates at 0.79.0+", () => {
     assert.equal(parsePiVersion("1.8.0"), "1.8.0");
     assert.equal(parsePiVersion("v0.79.0-rc.1\n"), "0.79.0-rc.1");
@@ -116,6 +895,74 @@ describe("Pi project-trust version gate", () => {
     assert.equal(piSupportsProjectTrust(PI_PROJECT_TRUST_MIN_VERSION), true);
     assert.equal(piSupportsProjectTrust("0.79.1"), true);
     assert.equal(piSupportsProjectTrust("1.8.0"), true);
+  });
+
+  it("does not migrate VS Code settings under an ambient config root", { skip: !["linux", "win32"].includes(process.platform) }, async () => {
+    await withTempDir("nexus-pi-migration-config-", async (home) => {
+      const key = process.platform === "win32" ? "APPDATA" : "XDG_CONFIG_HOME";
+      const previous = process.env[key];
+      const ambient = path.join(home, "ambient");
+      process.env[key] = ambient;
+      try {
+        const file = chatLanguageModelsPath({ home });
+        assert.ok(file.startsWith(ambient + path.sep));
+        const original = JSON.stringify([{ apiType: "responses", apiKey: `\${input:${makeFireconnectSecretId()}}` }]);
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, original);
+        const notes = await runIsolatedForwardMigrations(home, await createPiPackageFixture(home));
+        assert.equal(process.env[key], ambient);
+        assert.equal(await readFile(file, "utf8"), original);
+        assert.ok(!notes.some((note) => note.includes("VS Code's Fireworks provider")));
+      } finally {
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+      }
+    });
+  });
+
+  it("recovers legacy allowlists without overriding the selected model or losing later additions", async () => {
+    const original = ["anthropic/original"];
+    const added = "openai/added";
+    for (const [live, expected] of [
+      [{ defaultProvider: "openai", defaultModel: "chosen", enabledModels: ["fireworks/auto"] },
+        { defaultProvider: "openai", defaultModel: "chosen", enabledModels: [...original, "openai/chosen"] }],
+      [{ defaultProvider: "openai", defaultModel: "chosen", enabledModels: [added] },
+        { defaultProvider: "openai", defaultModel: "chosen", enabledModels: [added] }],
+      [{ defaultProvider: "fireworks", enabledModels: ["fireworks/auto", added] },
+        { enabledModels: [...original, added] }],
+      [{ defaultProvider: "fireworks-azure" }, { enabledModels: original }],
+    ]) {
+      await withTempDir("nexus-pi-legacy-allowlist-", async (home) => {
+        const settingsPath = path.join(home, "settings.json");
+        const authPath = path.join(home, "auth.json");
+        const modelsPath = path.join(home, "models.json");
+        await writeFile(settingsPath, JSON.stringify(live));
+        await writeFile(backupPath(home, settingsPath, "settings"), JSON.stringify({
+          snapshot: { existed: true, raw: JSON.stringify({ enabledModels: original }) },
+        }));
+        await disablePiFireworks({ settingsPath, authPath, modelsPath, dataDir: home, home, mergeLegacySnapshot: true });
+        assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), expected);
+      });
+    }
+  });
+
+  it("removes files created solely for legacy routing when revoking", async () => {
+    await withTempDir("nexus-pi-legacy-absent-", async (home) => {
+      const settingsPath = path.join(home, "settings.json");
+      const authPath = path.join(home, "auth.json");
+      const modelsPath = path.join(home, "models.json");
+      const entries = [
+        [settingsPath, "settings", { defaultProvider: "fireworks", defaultModel: "auto" }],
+        [authPath, "auth", { fireworks: { type: "api_key", key: TEST_KEY, managedBy: "fireconnect" } }],
+        [modelsPath, "models", { providers: { fireworks: { models: [] } } }],
+      ];
+      for (const [file, kind, value] of entries) {
+        await writeFile(file, JSON.stringify(value));
+        await writeFile(backupPath(home, file, kind), JSON.stringify({ snapshot: { existed: false } }));
+      }
+      await disablePiFireworks({ settingsPath, authPath, modelsPath, dataDir: home, home, mergeLegacySnapshot: true });
+      for (const [file] of entries) await assert.rejects(readFile(file), { code: "ENOENT" });
+    });
   });
 
   it("reads installed Pi version from the winning PATH binary's package metadata only and never executes binaries", { skip: process.platform === "win32" }, async () => {
@@ -135,8 +982,11 @@ describe("Pi project-trust version gate", () => {
       await mkdir(path.join(root, "new-bin"), { recursive: true });
       await symlink(path.join(agent, "dist/cli.js"), path.join(root, "new-bin/pi"));
 
-      assert.equal(installedPiVersion({ env: { PATH: path.join(root, "new-bin") }, home: root, root }), "1.8.0");
-      assert.equal(piPackageDir({ PATH: path.join(root, "new-bin") }), realpathSync(agent));
+      // cwd stays in the fixture (beside the install) so the project-local check never walks the checkout.
+      const workCwd = path.join(root, "work");
+      await mkdir(workCwd);
+      assert.equal(installedPiVersion({ env: { PATH: path.join(root, "new-bin") }, home: root, root, cwd: workCwd }), "1.8.0");
+      assert.equal(piPackageDir({ HOME: root, PATH: path.join(root, "new-bin") }, { cwd: workCwd, root }), realpathSync(agent));
 
       // A script inside the package that is NOT the declared `bin.pi` entrypoint must fail closed.
       await writeFile(path.join(agent, "dist/other.js"), "#!/bin/sh\nexit 1\n");
@@ -365,7 +1215,7 @@ describe("Pi project-trust version gate", () => {
       await chmod(path.join(projectDir, "pi"), 0o755);
 
       const modelsPath = path.join(home, ".pi/agent/models.json");
-      const nodeDir = path.dirname(process.execPath);
+      const nodeDir = BASE_BIN_DIR;
 
       // Relative `./pi` before an absolute 1.8.0 Pi must fail closed without writing models.json.
       const relRes = await runIsolatedCliWithoutNexusTest(["pi", "on", "--azure"], {
@@ -978,6 +1828,69 @@ describe("Pi project-trust version gate", () => {
     });
   });
 
+  for (const { trustedAtSync, azure } of [
+    { trustedAtSync: false, azure: false },
+    { trustedAtSync: true, azure: false },
+    { trustedAtSync: true, azure: true },
+  ]) {
+    it(`revokes hashless Pi auth when trust fails ${trustedAtSync ? "after" : "during"} key sync (${azure ? "Azure" : "Fireworks"})`, { skip: process.platform === "win32" }, async () => {
+      await withTempDir("pi-sync-retiring-key-", async (home) => {
+        const keyEnv = { NEXUS_SECRET_STORE: "", NEXUS_KEY_STORAGE: "file", KEYRING_FILE_MASTER_KEY: "a".repeat(64) };
+        await loginHome(home, keyEnv);
+        const safeBin = await createPiPackageFixture(home);
+        const unsafeBin = await createPiPackageFixture(home, { version: "0.73.1" });
+        const authPath = path.join(home, ".pi", "agent", "auth.json");
+        const userAuth = { openrouter: { type: "oauth", access: "example-access" } };
+        const args = ["pi", "on"];
+        if (azure) {
+          args.push("--azure");
+          await writeGlobalConfig(home, { azure: { apiKey: AZURE_KEY, baseUrl: AZURE_ENDPOINT } });
+        }
+        const on = await runFireconnect(args, { HOME: home, PATH: pathWithFixture(safeBin), ...keyEnv });
+        assert.equal(on.code, 0, on.stderr);
+        const backup = backupPath(piDataDir(home), authPath, "auth");
+        const { written, ...legacy } = JSON.parse(await readFile(backup, "utf8"));
+        if (azure) {
+          assert.equal(written, undefined);
+        } else {
+          assert.ok(written);
+          await writeFile(backup, JSON.stringify(legacy));
+        }
+        await writeFile(authPath, JSON.stringify({ ...userAuth, fireworks: { type: "api_key", key: TEST_KEY } }));
+
+        await withIsolatedProfileEnv(home, async () => {
+          const syncEnv = { ...keyEnv, PATH: pathWithFixture(trustedAtSync ? safeBin : unsafeBin) };
+          const previous = Object.fromEntries(Object.keys(syncEnv).map((key) => [key, process.env[key]]));
+          Object.assign(process.env, syncEnv);
+          try {
+            const rotated = "fw_test_rotated_key_12345";
+            await setSecret(rotated, home);
+            const result = await syncBakedKeys(home, rotated, { previousKey: TEST_KEY });
+            if (trustedAtSync) {
+              const syncedAuth = JSON.parse(await readFile(authPath, "utf8"));
+              await assert.rejects(assertPiProjectTrustForPaths({
+                home,
+                authPath,
+                settingsPath: path.join(path.dirname(authPath), "settings.json"),
+                env: { ...process.env, PATH: pathWithFixture(unsafeBin) },
+              }), { code: "PI_PROJECT_TRUST_REVOKED" });
+              assert.deepEqual(syncedAuth, { ...userAuth, fireworks: { type: "api_key", key: rotated } });
+              assert.deepEqual(result.unconfirmed, []);
+            } else {
+              assert.ok(result.notes.some((note) => note.startsWith("Pi routing removed:")), result.notes.join("\n"));
+            }
+            assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")), userAuth);
+          } finally {
+            for (const [key, value] of Object.entries(previous)) {
+              if (value === undefined) delete process.env[key];
+              else process.env[key] = value;
+            }
+          }
+        });
+      });
+    });
+  }
+
   it("omits revoked Pi from syncBakedKeys unconfirmed and clears harnesses.pi.enabled", { skip: process.platform === "win32" }, async () => {
     await withTempDir("fc-pi-sync-revoke-clean-", async (home) => {
       await loginHome(home);
@@ -1063,7 +1976,7 @@ describe("Pi project-trust version gate", () => {
     });
   });
 
-  it("restores pre-existing user fireworks and fireworks-azure providers on trust-failure revocation", { skip: process.platform === "win32" }, async () => {
+  it("restores pre-existing provider settings without their saved credentials on trust-failure revocation", { skip: process.platform === "win32" }, async () => {
     await withTempDir("fc-pi-restore-user-providers-", async (home) => {
       await loginHome(home);
       const newBin = await createPiPackageFixture(home, { version: "1.8.0" });
@@ -1082,11 +1995,74 @@ describe("Pi project-trust version gate", () => {
       const onOk = await runFireconnect(["pi", "on"], { HOME: home, PATH: pathWithFixture(newBin) });
       assert.equal(onOk.code, 0, onOk.stderr);
 
+      await writeFile(modelsPath, JSON.stringify(preExisting, null, 2));
       const onUnsafe = await runFireconnect(["pi", "on"], { HOME: home, PATH: pathWithFixture(oldBin) });
       assert.notEqual(onUnsafe.code, 0);
 
       const restored = JSON.parse(await readFile(modelsPath, "utf8"));
-      assert.deepEqual(restored, preExisting);
+      const { apiKey: _savedKey, ...azureSettings } = preExisting.providers["fireworks-azure"];
+      assert.deepEqual(restored, { providers: { ...preExisting.providers, "fireworks-azure": azureSettings } });
+      const active = backupPath(piDataDir(home), modelsPath, "models");
+      await assert.rejects(readFile(active, "utf8"), { code: "ENOENT" });
+      const snapshot = JSON.parse(await readFile(path.join(path.dirname(active), "revoked", path.basename(active)), "utf8"));
+      assert.deepEqual(JSON.parse(snapshot.snapshot.raw), restored);
+
+      const edited = { ...restored, providers: { ...restored.providers, openai: { models: [{ id: "example-new" }] } } };
+      const editedRaw = JSON.stringify(edited);
+      await writeFile(modelsPath, editedRaw);
+      const onAgain = await runFireconnect(["pi", "on"], { HOME: home, PATH: pathWithFixture(newBin) });
+      assert.equal(onAgain.code, 0, onAgain.stderr);
+      const off = await runFireconnect(["pi", "off"], { HOME: home, PATH: pathWithFixture(newBin) });
+      assert.equal(off.code, 0, off.stderr);
+      assert.equal(await readFile(modelsPath, "utf8"), editedRaw);
+    });
+  });
+
+  for (const [reason, version, trust, expectedIssue] of [
+    ["project trust changes to always", "1.8.0", "always", /defaultProjectTrust/],
+    ["the installed Pi version is unsupported", "0.73.1", "ask", /Pi 0\.73\.1 automatically runs/],
+    ["the installed Pi version is unknown", null, "ask", /Could not determine the installed Pi version/],
+  ]) it(`withholds saved Fireworks credentials and redacts recovery when ${reason}`, { skip: process.platform === "win32" }, async () => {
+    await withTempDir("pi-unsafe-trust-recovery-", async (home) => {
+      await loginHome(home);
+      const bin = await createPiPackageFixture(home);
+      const env = { HOME: home, PATH: pathWithFixture(bin) };
+      const agent = path.join(home, ".pi", "agent");
+      const authPath = path.join(agent, "auth.json");
+      const settingsPath = path.join(agent, "settings.json");
+      const modelsPath = path.join(agent, "models.json");
+      const savedAuth = { fireworks: { type: "api_key", key: "fw_before_nexus" }, anthropic: { type: "api_key", key: "example-other" } };
+      const savedModels = { providers: { fireworks: { apiKey: "fw_before_nexus", headers: { "X-Example": "example-secret" }, models: [] } } };
+      await mkdir(agent, { recursive: true });
+      await writeFile(authPath, JSON.stringify(savedAuth));
+      await writeFile(modelsPath, JSON.stringify(savedModels));
+      await writeFile(settingsPath, JSON.stringify({ defaultProjectTrust: "ask" }));
+      const on = await runFireconnect(["pi", "on"], env);
+      assert.equal(on.code, 0, on.stderr);
+      const settings = JSON.parse(await readFile(settingsPath, "utf8"));
+      await writeFile(settingsPath, JSON.stringify({ ...settings, defaultProjectTrust: trust }));
+      const unsafeBin = version === "1.8.0" ? bin : version
+        ? await createPiPackageFixture(home, { scope: "@mariozechner", version })
+        : null;
+      const revoked = await runFireconnect(["pi", "on"], { ...env, PATH: pathWithFixture(unsafeBin) });
+      assert.notEqual(revoked.code, 0);
+      assert.match(revoked.stderr, expectedIssue);
+      assert.match(revoked.stderr, /routing was removed/);
+      const auth = JSON.parse(await readFile(authPath, "utf8"));
+      assert.deepEqual(auth, { anthropic: savedAuth.anthropic });
+      const models = JSON.parse(await readFile(modelsPath, "utf8"));
+      assert.equal(models.providers?.fireworks?.apiKey, undefined);
+      assert.equal(JSON.parse(await readFile(settingsPath, "utf8")).defaultProjectTrust, trust);
+      assert.match(revoked.stderr, /credentials.*recovery/i);
+      for (const [file, kind, redacted] of [
+        [authPath, "auth", { anthropic: savedAuth.anthropic }],
+        [modelsPath, "models", { providers: { fireworks: { models: [] } } }],
+      ]) {
+        const active = backupPath(piDataDir(home), file, kind);
+        await assert.rejects(readFile(active, "utf8"), { code: "ENOENT" });
+        const snapshot = JSON.parse(await readFile(path.join(path.dirname(active), "revoked", path.basename(active)), "utf8"));
+        assert.deepEqual(JSON.parse(snapshot.snapshot.raw), redacted);
+      }
     });
   });
 
@@ -1209,15 +2185,7 @@ describe("Pi project-trust version gate", () => {
       );
       assert.equal(onOk.code, 0, onOk.stderr);
 
-      const { runHarnessForwardMigrations } = await import("../../../lib/system/forward-migrations.mjs");
-      const prevPath = process.env.PATH;
-      process.env.PATH = oldBin;
-      let notes;
-      try {
-        notes = await runHarnessForwardMigrations(home);
-      } finally {
-        process.env.PATH = prevPath;
-      }
+      const notes = await runIsolatedForwardMigrations(home, oldBin);
       assert.ok(notes.some((note) => note.startsWith("Pi routing removed:")), `expected Pi routing removed note, got: ${JSON.stringify(notes)}`);
       await assert.rejects(readFile(customModels, "utf8"), { code: "ENOENT" });
     });
@@ -1749,13 +2717,8 @@ describe("Pi project-trust version gate", () => {
       await writeFile(customSettings, JSON.stringify(customCfg2, null, 2));
       await writeGlobalConfig(home, {});
 
-      process.env.PATH = pathWithFixture(newBin);
-      try {
-        const migNotes = await runHarnessForwardMigrations(home);
-        assert.ok(migNotes.some((n) => n.includes("Pi routing") && n.includes("removed")), `expected Pi routing removed note, got: ${JSON.stringify(migNotes)}`);
-      } finally {
-        process.env.PATH = prevPath;
-      }
+      const migNotes = await runIsolatedForwardMigrations(home, newBin);
+      assert.ok(migNotes.some((n) => n.includes("Pi routing") && n.includes("removed")), `expected Pi routing removed note, got: ${JSON.stringify(migNotes)}`);
       const modelsAfterMig = await readFile(customModels, "utf8").then((raw) => JSON.parse(raw)).catch(() => ({}));
       assert.equal(modelsAfterMig?.providers?.["fireworks-azure"], undefined);
     });
@@ -1869,6 +2832,13 @@ describe("Pi project-trust version gate", () => {
       assert.equal(azModelsAfter?.providers?.["fireworks-azure"], undefined);
       const azAuthAfter = JSON.parse(await readFile(azAuth, "utf8"));
       assert.equal(azAuthAfter.fireworks?.key, "fw_user_own_key");
+      await writeFile(azAuth, "{}");
+      process.env.PATH = pathWithFixture(oldBin);
+      try {
+        await syncBakedKeys(home, "fw_rotated_unsafe_123456");
+      } finally {
+        process.env.PATH = prevPath;
+      }
 
       // C13(2): First-time `nexus pi on --settings-path` against unsafe Pi must NOT delete pre-existing user auth.fireworks.
       const firstDir = path.join(home, "first-time-custom");
@@ -2054,7 +3024,7 @@ describe("Pi project-trust version gate", () => {
     });
   });
 
-  it("retains custom-path ownership, restores pre-existing user credentials, and removes original snapshots when --data-dir changes on retry (C17)", { skip: process.platform === "win32" }, async () => {
+  it("retains custom-path ownership and redacts recovery snapshots when --data-dir changes on retry (C17)", { skip: process.platform === "win32" }, async () => {
     await withTempDir("pi-trust-datadir-change-", async (home) => {
       await loginHome(home);
       const safeBin = await createPiPackageFixture(home, { version: "1.8.0" });
@@ -2065,7 +3035,6 @@ describe("Pi project-trust version gate", () => {
       const customModels = path.join(customDir, "models.json");
       const altDataDir = path.join(home, "alt-data-dir");
       await mkdir(customDir, { recursive: true });
-      // Pre-existing user-owned Fireworks auth + models entry that must be restored (not clobbered).
       await writeFile(customAuth, JSON.stringify({ fireworks: { type: "api_key", key: "fw_user_original_key" } }));
       await writeFile(customModels, JSON.stringify({
         providers: {
@@ -2085,12 +3054,17 @@ describe("Pi project-trust version gate", () => {
       );
       assert.notEqual(retry.code, 0);
       const authAfter = await readFile(customAuth, "utf8").then((raw) => JSON.parse(raw)).catch(() => ({}));
-      assert.equal(authAfter.fireworks?.key, "fw_user_original_key");
+      assert.equal(authAfter.fireworks, undefined);
       const modelsAfter = await readFile(customModels, "utf8").then((raw) => JSON.parse(raw)).catch(() => ({}));
       assert.equal(modelsAfter.providers?.fireworks?.baseUrl, "https://user-custom.example/v1");
-      const origBackups = (await readdir(path.join(home, ".nexus", "pi")).catch(() => []))
-        .filter((name) => /-backup\./.test(name));
-      assert.deepEqual(origBackups, []);
+      assert.equal(modelsAfter.providers?.fireworks?.apiKey, undefined);
+      const originalDir = piDataDir(home);
+      const authBackup = JSON.parse(await readFile(path.join(originalDir, "revoked", path.basename(backupPath(originalDir, customAuth, "auth"))), "utf8"));
+      assert.equal(JSON.parse(authBackup.snapshot.raw).fireworks, undefined);
+      const modelsBackup = JSON.parse(await readFile(path.join(originalDir, "revoked", path.basename(backupPath(originalDir, customModels, "models"))), "utf8"));
+      assert.equal(JSON.parse(modelsBackup.snapshot.raw).providers?.fireworks?.apiKey, undefined);
+      assert.equal(JSON.parse(modelsBackup.snapshot.raw).providers?.fireworks?.baseUrl, "https://user-custom.example/v1");
+      await assert.rejects(readFile(backupPath(originalDir, customSettings, "settings"), "utf8"), { code: "ENOENT" });
     });
   });
 
@@ -2134,7 +3108,7 @@ describe("Pi project-trust version gate", () => {
     });
   });
 
-  it("preserves pre-existing user auth/models restored in Pass 1 during same-directory sibling revocation (C19)", { skip: process.platform === "win32" }, async () => {
+  it("preserves shared user settings and redacts recovery during same-directory sibling revocation (C19)", { skip: process.platform === "win32" }, async () => {
     await withTempDir("pi-trust-c19-same-dir-", async (home) => {
       await loginHome(home);
       const safeBin = await createPiPackageFixture(home, { version: "1.8.0" });
@@ -2172,7 +3146,8 @@ describe("Pi project-trust version gate", () => {
       assert.match(retry.stderr, /project trust|0\.79\.0|0\.73\.1/i);
 
       const authAfter = JSON.parse(await readFile(sharedAuth, "utf8"));
-      assert.equal(authAfter.fireworks?.key, "fw_user_same_dir_key");
+      assert.equal(authAfter.fireworks, undefined);
+      await assert.rejects(readFile(backupPath(piDataDir(home), sharedAuth, "auth"), "utf8"), { code: "ENOENT" });
       const modelsAfter = JSON.parse(await readFile(sharedModels, "utf8"));
       assert.equal(modelsAfter.providers?.fireworks?.baseUrl, "https://user-same-dir.example/v1");
       const canonicalSettingsAfter = JSON.parse(await readFile(canonicalSettings, "utf8"));

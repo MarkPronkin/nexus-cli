@@ -70,7 +70,7 @@ function asPlainObject(value) {
 }
 
 /** Resolve DeepSeek Harness home: `$DSH_HOME`, else `~/.dsh`. */
-export function deepseekHomePath(home) {
+function deepseekHomePath(home) {
   const fromEnv = process.env.DSH_HOME?.trim();
   return fromEnv || path.join(home, DEEPSEEK_HOME_RELATIVE_DIR);
 }
@@ -302,7 +302,7 @@ function parseYamlMapping(raw, label) {
   return /** @type {Record<string, unknown>} */ (data);
 }
 
-export function parseDeepseekSettings(raw) {
+function parseDeepseekSettings(raw) {
   return parseYamlMapping(raw, "settings.yaml");
 }
 
@@ -766,7 +766,7 @@ export function patchDeepseekFireworksSettings(settings, { modelId, modelName, m
   return next;
 }
 
-export function stripDeepseekFireworksSettings(settings) {
+function stripDeepseekFireworksSettings(settings) {
   const next = { ...settings };
   const originalLlm = asPlainObject(settings[DEEPSEEK_LLM_PI_AI_NS]);
   if (originalLlm) {
@@ -872,7 +872,7 @@ async function lstatIfPresent(file, options) {
  * @param {string} settingsPath
  * @returns {Promise<string[]>}
  */
-export async function listDeepseekProfileDirs(settingsPath, { requireRoot = true, strict = false } = {}) {
+async function listDeepseekProfileDirs(settingsPath, { requireRoot = true, strict = false } = {}) {
   assertNotDeepseekUncPath(settingsPath);
   const profilesDir = deepseekProfilesDir(settingsPath);
   if (process.platform === "win32") await assertUnlinkedDeepseekWindowsDirectories(path.dirname(profilesDir));
@@ -1172,7 +1172,7 @@ function retainDeepseekPatchEntry({ config: _config, ...entry }, config) {
  * @param {unknown[]} entries
  * @returns {{ provider: "fireworks" | null, model: string | null }}
  */
-export function deepseekProfilePatchFireworksState(entries) {
+function deepseekProfilePatchFireworksState(entries) {
   for (const rawEntry of entries) {
     const entry = asPlainObject(rawEntry);
     if (!entry || !isProfilePatchEntry(entry, DEEPSEEK_LLM_PI_AI_ENTRY_ID, DEEPSEEK_LLM_PI_AI_PLUGIN)) {
@@ -1956,7 +1956,7 @@ export async function deepseekNeedsKeySync(paths) {
 
 const UNVERIFIED_PROVIDER_HEADERS = "a legacy Fireworks route with saved provider keys";
 
-export async function deepseekLegacyNeedsRecovery(settingsPath, credentialsPath) {
+async function deepseekLegacyNeedsRecovery(settingsPath, credentialsPath) {
   return Boolean(await unverifiedLegacyDeepseekReason(settingsPath, credentialsPath));
 }
 
@@ -2009,7 +2009,7 @@ export async function deepseekNeedsRestore({ settingsPath, profile = deepseekNex
   return await deepseekScopedNeedsRestore(settingsPath, profile) || deepseekLegacyNeedsRecovery(settingsPath, credentialsPath);
 }
 
-export async function deepseekScopedNeedsRestore(settingsPath, profile = deepseekNexusProfile(settingsPath)) {
+async function deepseekScopedNeedsRestore(settingsPath, profile = deepseekNexusProfile(settingsPath)) {
   if (await mayExist(profile.ownerPath) || await mayExist(profile.credentialsPath)
     || await hasInterruptedDeepseekProfileWrite(profile, [profile.credentialsPath, profile.patchPath]).catch(() => true)) return true;
   if (await mayExist(profile.patchPath)) {

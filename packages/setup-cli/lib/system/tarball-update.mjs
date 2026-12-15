@@ -15,7 +15,7 @@ export const TARBALL_URL =
 
 // main's package.json, read only when NEXUS_TARBALL_URL or an injected
 // downloader replaces the release lookup below.
-export const REMOTE_VERSION_URL =
+const REMOTE_VERSION_URL =
   "https://raw.githubusercontent.com/fw-ai-external/nexus-cli/main/packages/setup-cli/package.json";
 
 // Redirects to /releases/tag/v<version> of the newest published Release
@@ -34,7 +34,7 @@ function isCommitSha(value) {
  * The newest public Release's tag ("v1.2.3"), or "" on any failure, including
  * a repo with no Release (GitHub then redirects to /releases).
  */
-export async function fetchLatestReleaseTag({ fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+async function fetchLatestReleaseTag({ fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
   try {
     const res = await fetchImpl(LATEST_RELEASE_URL, {
       method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(timeoutMs),
@@ -87,8 +87,8 @@ export async function fetchPinnedRelease({ fetchImpl = fetch, timeoutMs = 10_000
 
 const HEADER_SIZE = 512;
 export const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
-export const MAX_EXPANDED_BYTES = 128 * 1024 * 1024;
-export const MAX_TAR_ENTRIES = 20_000;
+const MAX_EXPANDED_BYTES = 128 * 1024 * 1024;
+const MAX_TAR_ENTRIES = 20_000;
 const MAX_METADATA_BYTES = 64 * 1024;
 const inflate = promisify(gunzip);
 

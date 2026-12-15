@@ -17,6 +17,8 @@ import {
   readClaudeUsages,
   usageReportFromText,
 } from "../../../../lib/harnesses/claude/usage/report.mjs";
+import { canonicalOpenAiModelId, providerListPricing, splitCloudCopy } from "../../../../lib/demo/list-pricing.mjs";
+import { BILLING_LABELS } from "../../../../lib/harnesses/claude/usage/cost.mjs";
 import { mockServerlessModel, runFireconnect, withTempHome, withTempHomeEnv } from "../../../helpers.mjs";
 import {
   NEXUS_BILLING_URL,
@@ -25,7 +27,7 @@ import {
 } from "../../../../lib/fireworks/credit-standing.mjs";
 import { deletePersistedCatalogCache } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { writeMintedKeyState } from "../../../../lib/keys/mint-api-key.mjs";
-import { deletePersistedListPriceCache } from "../../../../lib/pricing/list-price-cache.mjs";
+import { clearListPriceCache, deletePersistedListPriceCache, setListPriceCacheRates } from "../../../../lib/pricing/list-price-cache.mjs";
 
 function jsonl(entries) {
   return `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
@@ -634,6 +636,208 @@ describe("claude usage", () => {
     const expected = (100 * 4 + 1_000_000 * 0.2 + 500 * 20) / 1_000_000;
     assert.equal(row.cost, expected);
     assert.equal(row.rates.label, "Claude Opus 5.5");
+  });
+
+  it("prices Bedrock and Foundry copies at their direct model's list row", () => {
+    const usage = {
+      input_tokens: 1_000_000,
+      cache_read_input_tokens: 1_000_000,
+      cache_creation: {
+        ephemeral_5m_input_tokens: 1_000_000,
+        ephemeral_1h_input_tokens: 1_000_000,
+      },
+      output_tokens: 1_000_000,
+    };
+    const direct = computeClaudeUsageCost("claude-opus-5-5", usage);
+    assert.equal(direct.cost, 4 + 0.2 + 5 + 8 + 20);
+    for (const [model, label] of [
+      ["claude-opus-5-5-bedrock", "Claude Opus 5.5 (Bedrock)"],
+      ["claude-opus-5-5-foundry", "Claude Opus 5.5 (Foundry)"],
+      ["claude-opus-5-5-bedrock[1m]", "Claude Opus 5.5 (Bedrock)"],
+    ]) {
+      const row = computeClaudeUsageCost(model, usage);
+      assert.equal(row.priced, true, model);
+      assert.equal(row.fireworks, false, model);
+      assert.equal(row.estimated, false, model);
+      assert.equal(row.rates.label, label, model);
+      assert.deepEqual(
+        {
+          input: row.rates.inputPerMillion,
+          output: row.rates.outputPerMillion,
+          read: row.rates.cacheReadPerMillion,
+          write5m: row.rates.cacheWrite5mPerMillion,
+          write1h: row.rates.cacheWrite1hPerMillion,
+        },
+        { input: 4, output: 20, read: 0.2, write5m: 5, write1h: 8 },
+        model,
+      );
+      assert.equal(row.cost, direct.cost, model);
+    }
+    assert.equal(computeClaudeUsageCost("claude-opus-5-bedrock", usage).rates.label, "Claude Opus 5 (Bedrock)");
+    // Lookup layer only: `priceFor` gates on `isAnthropicModelId`, which rejects
+    // router-prefixed ids, so these stay unpriced end-to-end (as does the direct
+    // `firerouter/claude-opus-5-5`); transcripts carry the bare id.
+    for (const [modelId, label] of [
+      ["firerouter/claude-opus-5-5-bedrock", "Claude Opus 5.5 (Bedrock)"],
+      ["firerouter/claude-opus-5-5-foundry[1m]", "Claude Opus 5.5 (Foundry)"],
+    ]) {
+      const rate = providerListPricing({ provider: "anthropic", modelId });
+      assert.equal(rate.estimated, false, modelId);
+      assert.equal(rate.label, label, modelId);
+      assert.equal(rate.inputPerMillion, 4, modelId);
+      // Pins the end-to-end gate the comment above describes.
+      const priced = computeClaudeUsageCost(modelId, usage);
+      assert.equal(priced.priced, false, modelId);
+      assert.equal(priced.cost, null, modelId);
+    }
+  });
+
+  it("prices OpenAI Bedrock and Foundry copies at their direct model's list row", () => {
+    // Under the 272K long-context threshold, so the short tier applies.
+    const usage = { input_tokens: 100_000, output_tokens: 100_000 };
+    for (const [model, direct, label] of [
+      ["gpt-6-sol-bedrock", "gpt-6-sol", "GPT-6 Sol (Bedrock)"],
+      ["gpt-6-sol-foundry", "gpt-6-sol", "GPT-6 Sol (Foundry)"],
+      ["gpt-5.6-sol-bedrock", "gpt-5.6-sol", "GPT-5.6 Sol (Bedrock)"],
+      ["gpt-6-astra-bedrock", "gpt-6-astra", "GPT-6 Astra (Bedrock)"],
+      ["firerouter/gpt-6-astra-bedrock", "gpt-6-astra", "GPT-6 Astra (Bedrock)"],
+    ]) {
+      const row = computeClaudeUsageCost(model, usage);
+      assert.equal(row.priced, true, model);
+      assert.equal(row.fireworks, false, model);
+      assert.equal(row.rates.label, label, model);
+      assert.equal(row.cost, computeClaudeUsageCost(direct, usage).cost, model);
+    }
+  });
+
+  /** Single-session report in the shape the formatters take. */
+  const withGrand = (report) => ({ ...report, subagents: [], grandRequests: report.requests, grandTotals: report.totals });
+
+  it("never resolves Object.prototype members as rate rows", () => {
+    const usage = { input_tokens: 1_000_000, output_tokens: 1_000_000 };
+    for (const base of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"]) {
+      for (const suffix of ["", "-bedrock", "-foundry", "[1m]", "-bedrock[1m]"]) {
+        const model = `${base}${suffix}`;
+        const row = computeClaudeUsageCost(model, usage);
+        assert.equal(row.cost, null, model);
+        assert.equal(row.priced, false, model);
+        assert.equal(row.rates, null, model);
+      }
+    }
+    for (const provider of ["anthropic", "openai"]) {
+      for (const modelId of ["constructor-bedrock", "firerouter/__proto__-foundry"]) {
+        assert.equal(providerListPricing({ provider, modelId }).estimated, true, `${provider} ${modelId}`);
+      }
+    }
+  });
+
+  it("keeps a report with a prototype-named model free of NaN totals", () => {
+    const text = jsonl([
+      {
+        type: "assistant",
+        message: { id: "msg_a", model: "claude-opus-5-5", usage: { input_tokens: 1_000_000, output_tokens: 0 } },
+      },
+      {
+        type: "assistant",
+        message: { id: "msg_b", model: "constructor-bedrock", usage: { input_tokens: 1_000, output_tokens: 10 } },
+      },
+    ]);
+    const report = withGrand(usageReportFromText("/tmp/session.jsonl", text));
+    const bad = report.rows.find((row) => row.model === "constructor-bedrock");
+    assert.equal(bad.cost, null);
+    assert.ok(report.totals.cost === null || Number.isFinite(report.totals.cost), String(report.totals.cost));
+    assert.ok(!formatClaudeUsageReport(report, { plain: true, verbose: true }).includes("NaN"));
+  });
+
+  it("lists a Bedrock copy as its own model row in the report", () => {
+    const text = jsonl([
+      {
+        type: "assistant",
+        message: { id: "msg_a", model: "claude-opus-5-5", usage: { input_tokens: 1_000_000, output_tokens: 0 } },
+      },
+      {
+        type: "assistant",
+        message: { id: "msg_b", model: "claude-opus-5-5-bedrock", usage: { input_tokens: 1_000_000, output_tokens: 0 } },
+      },
+    ]);
+    const report = withGrand(usageReportFromText("/tmp/session.jsonl", text));
+    assert.deepEqual(report.rows.map((row) => row.displayModel), ["claude-opus-5-5", "claude-opus-5-5-bedrock"]);
+    assert.deepEqual(report.rows.map((row) => row.rates.label), ["Claude Opus 5.5", "Claude Opus 5.5 (Bedrock)"]);
+    const plain = formatClaudeUsageReport(report, { plain: true, verbose: true });
+    assert.match(plain, /claude-opus-5-5-bedrock/);
+    assert.equal(report.totals.cost, 8);
+  });
+
+  it("prices and counts a cloud copy when the cached label cannot convert to text", () => {
+    try {
+      setListPriceCacheRates({
+        anthropic: { "claude-opus-5-5": { input: 4, output: 20, label: { toString: null } } },
+      });
+      const report = usageReportFromText("/tmp/session.jsonl", jsonl([{
+        type: "assistant",
+        message: {
+          id: "msg_copy",
+          model: "claude-opus-5-5-bedrock",
+          usage: { input_tokens: 1_000_000, output_tokens: 0 },
+        },
+      }]));
+      assert.equal(report.requests, 1);
+      assert.equal(report.totals.cost, 4);
+      assert.equal(report.rows[0].rates.label, "claude-opus-5-5 (Bedrock)");
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("only strips the exact -bedrock / -foundry suffixes", () => {
+    for (const model of [
+      "claude-opus-5-5-bedrockx",
+      "claude-opus-5-5-xbedrock",
+      "claude-opus-5-5-bedrock-v2",
+      "claude-opus-5-5_bedrock",
+      "bedrock",
+      "-bedrock",
+      "foundry",
+      "claude-example-model-bedrock",
+      "claude-example-model-foundry",
+      "gpt-99-future-bedrock",
+      "gpt-5.6-helios-bedrock",
+      "o3-mini-bedrock",
+    ]) {
+      const row = computeClaudeUsageCost(model, { input_tokens: 1_000_000 });
+      assert.equal(row.cost, null, model);
+      assert.equal(row.priced, false, model);
+      assert.equal(row.rates, null, model);
+    }
+  });
+
+  it("counts a Bedrock copy as provider-billed in the report's billing split", () => {
+    const text = jsonl([
+      {
+        type: "assistant",
+        message: {
+          id: "msg_fw",
+          model: "accounts/fireworks/models/glm-5p2",
+          usage: { input_tokens: 1_000_000, output_tokens: 0 },
+        },
+      },
+      {
+        type: "assistant",
+        message: {
+          id: "msg_bedrock",
+          model: "claude-opus-5-5-bedrock",
+          usage: { input_tokens: 1_000_000, output_tokens: 100_000 },
+        },
+      },
+    ]);
+    const report = usageReportFromText("/tmp/session.jsonl", text);
+    const bedrock = report.rows.find((row) => row.model === "claude-opus-5-5-bedrock");
+    assert.equal(bedrock.cost, 4 + 2);
+    assert.equal(bedrock.fireworks, false);
+    assert.equal(report.billingTotals.provider.cost, 6);
+    assert.equal(report.billingTotals.provider.input, 1_000_000);
+    assert.ok(report.billingTotals.fireworks.cost > 0);
+    assert.equal(report.billingTotals.combined.cost, report.billingTotals.fireworks.cost + 6);
   });
 
   it("computes Anthropic cache write, cache read, geo, batch, and web-search costs", () => {
@@ -1351,6 +1555,159 @@ describe("claude usage", () => {
       });
     } finally {
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("splits session and grand totals by billing owner, subagents included", async () => {
+    await withTempHome("usage-billing-split", async (home) => {
+      const projectDir = path.join(home, ".claude", "projects", "repo");
+      const mixed = "11111111-1111-4111-9111-111111111111";
+      const providerOnly = "22222222-2222-4222-9222-222222222222";
+      await mkdir(path.join(projectDir, mixed, "subagents"), { recursive: true });
+      await writeFile(path.join(projectDir, `${mixed}.jsonl`), jsonl([
+        { type: "user", message: { role: "user", content: "mixed session" } },
+        {
+          type: "assistant",
+          message: {
+            id: "msg_fw",
+            model: "accounts/fireworks/models/glm-5p2",
+            usage: { input_tokens: 120_000, output_tokens: 9_000 },
+          },
+        },
+        {
+          type: "assistant",
+          message: { id: "msg_provider", model: "claude-opus-4-8", usage: { input_tokens: 30_000, output_tokens: 4_000 } },
+        },
+      ]));
+      await writeFile(path.join(projectDir, mixed, "subagents", "agent-alpha.jsonl"), jsonl([
+        {
+          type: "assistant",
+          message: { id: "msg_sub", model: "claude-opus-4-8", usage: { input_tokens: 10_000, output_tokens: 1_000 } },
+        },
+      ]));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await writeFile(path.join(projectDir, `${providerOnly}.jsonl`), jsonl([
+        { type: "user", message: { role: "user", content: "provider session" } },
+        {
+          type: "assistant",
+          message: { id: "msg_only", model: "claude-opus-4-8", usage: { input_tokens: 50_000, output_tokens: 2_000 } },
+        },
+      ]));
+
+      const group = await readClaudeUsages({ home, lastN: 2 });
+      const close = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} vs ${expected}`);
+      const [newest, oldest] = group.sessions;
+
+      // Existing fields are unchanged; the split is additive.
+      close(group.billingTotals.combined.cost, group.grandTotals.cost);
+      assert.deepEqual(group.billingTotals.combined, group.grandTotals);
+      assert.deepEqual(oldest.billingTotals.combined, oldest.grandTotals);
+
+      assert.equal(newest.billingTotals.fireworks.cost, 0);
+      close(newest.billingTotals.provider.cost, newest.grandTotals.cost);
+
+      const fireworksRow = oldest.rows.find((row) => row.fireworks);
+      close(oldest.billingTotals.fireworks.cost, fireworksRow.cost);
+      assert.equal(oldest.billingTotals.fireworks.input, 120_000);
+      // The subagent's provider-billed call lands on the provider side.
+      assert.equal(oldest.billingTotals.provider.input, 40_000);
+      close(
+        oldest.billingTotals.fireworks.cost + oldest.billingTotals.provider.cost,
+        oldest.grandTotals.cost,
+      );
+
+      close(group.billingTotals.fireworks.cost, fireworksRow.cost);
+      assert.equal(group.billingTotals.provider.input, 90_000);
+      close(group.billingTotals.fireworks.cost + group.billingTotals.provider.cost, group.grandTotals.cost);
+
+      const env = { HOME: home, NEXUS_CREDIT_STATUS: "0" };
+      const json = await runFireconnect(["claude", "usage", "--last-n", "2", "--json"], env);
+      assert.equal(json.code, 0, json.stderr);
+      const parsed = JSON.parse(json.stdout);
+      assert.deepEqual(Object.keys(parsed.billingTotals), ["fireworks", "provider", "combined"]);
+      assert.deepEqual(parsed.billingTotals.combined, parsed.grandTotals);
+      assert.equal(parsed.sessions.length, 2);
+      assert.equal(parsed.sessions[1].billingTotals.fireworks.input, 120_000);
+
+      const fw = fireworksRow.cost.toFixed(4);
+      const provider = group.billingTotals.provider.cost.toFixed(4);
+      const combined = group.grandTotals.cost.toFixed(4);
+      const plain = await runFireconnect(["claude", "usage", "--last-n", "2", "--plain"], env);
+      assert.equal(plain.code, 0, plain.stderr);
+      const tail = plain.stdout.slice(plain.stdout.indexOf("Session totals for last 2 sessions:"));
+      assert.ok(tail.includes(`${BILLING_LABELS.fireworks}: $${fw} (120,000 input`), tail);
+      assert.ok(tail.includes(`${BILLING_LABELS.provider}: $${provider} (90,000 input`), tail);
+      assert.ok(tail.includes(`${BILLING_LABELS.combined}: $${combined} (210,000 input`), tail);
+
+      const table = await runFireconnect(["claude", "usage", "--last-n", "2"], { ...env, COLUMNS: "80" });
+      assert.equal(table.code, 0, table.stderr);
+      const summary = table.stdout.slice(table.stdout.indexOf("nexus usage · last 2 sessions"));
+      assert.ok(summary.includes(`${BILLING_LABELS.fireworks}  ${BILLING_LABELS.provider}  ${BILLING_LABELS.combined}\n`), summary);
+      assert.match(summary, new RegExp(`\\n\\$${fw.replace(".", "\\.")}\\s+\\$${provider.replace(".", "\\.")}\\s+\\$${combined.replace(".", "\\.")}\\n`));
+    });
+  });
+
+  it("reports an unpriced call under neither billing owner", async () => {
+    await withTempHome("usage-billing-unpriced", async (home) => {
+      const projectDir = path.join(home, ".claude", "projects", "repo");
+      await mkdir(projectDir, { recursive: true });
+      await writeFile(path.join(projectDir, "33333333-3333-4333-9333-333333333333.jsonl"), jsonl([
+        {
+          type: "assistant",
+          message: {
+            id: "msg_fw",
+            model: "accounts/fireworks/models/glm-5p2",
+            usage: { input_tokens: 1_000, output_tokens: 100 },
+          },
+        },
+        {
+          type: "assistant",
+          message: { id: "msg_unknown", model: "example-unlisted-model", usage: { input_tokens: 500, output_tokens: 50 } },
+        },
+      ]));
+
+      const report = await readClaudeUsage({ home });
+      assert.equal(report.unpriced, 1);
+      assert.ok(report.billingTotals.fireworks.cost > 0);
+      assert.equal(report.billingTotals.fireworks.input, 1_000);
+      assert.equal(report.billingTotals.provider.cost, 0);
+      assert.equal(report.billingTotals.provider.input, 0);
+      assert.equal(report.billingTotals.combined.cost, null);
+      assert.equal(report.grandTotals.cost, null);
+
+      const plain = formatClaudeUsageReport(report, { plain: true });
+      assert.match(plain, /Combined: n\/a \(1,500 input/);
+    });
+  });
+});
+
+describe("cloud copy suffix helpers and label hygiene", () => {
+  it("splits only the exact cloud-copy suffixes", () => {
+    assert.deepEqual(splitCloudCopy("gpt-6-sol-foundry"), { base: "gpt-6-sol", copy: "Foundry", suffix: "-foundry" });
+    assert.equal(splitCloudCopy("GPT-6-SOL-BEDROCK").copy, "Bedrock");
+    for (const id of ["a-bedrock2", "a-foundry-v2", "a-byok"]) {
+      assert.equal(splitCloudCopy(id).copy, null, id);
+    }
+  });
+
+  it("keeps the copy suffix on the canonical OpenAI id", () => {
+    assert.equal(canonicalOpenAiModelId("gpt-6-sol-foundry"), "gpt-6-sol-foundry");
+    assert.equal(canonicalOpenAiModelId("firerouter/gpt-6-sol-bedrock"), "gpt-6-sol-bedrock");
+    assert.equal(canonicalOpenAiModelId("gpt-6-sol-foundry2"), null);
+  });
+
+  it("strips control characters from cached rate labels, direct and copy", () => {
+    try {
+      setListPriceCacheRates({
+        anthropic: { "claude-opus-5-5": { input: 4, output: 20, label: "Opus \u001b[2J5.5\u0007\u009b" } },
+      });
+      for (const modelId of ["claude-opus-5-5", "claude-opus-5-5-bedrock", "claude-opus-5-5-foundry"]) {
+        const { label } = providerListPricing({ provider: "anthropic", modelId });
+        assert.doesNotMatch(label, /[\u0000-\u001f\u007f-\u009f]/, modelId);
+        assert.match(label, /^Opus 5\.5/, modelId);
+      }
+    } finally {
+      clearListPriceCache();
     }
   });
 });

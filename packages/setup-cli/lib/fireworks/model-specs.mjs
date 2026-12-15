@@ -58,6 +58,11 @@ export const FIREWORKS_MODEL_SPECS = {
     pricing: { input: 1.20, cachedInput: 0.024, output: 4.80, tier: "ultrafast" },
     capabilities: { contextWindow: 1_048_576, maxOutputTokens: 384_000, vision: true, toolCalling: true },
   },
+  "deepseek-v4p1-flash-1214-us": {
+    label: "DeepSeek V4.1 Flash 1214 (US)",
+    pricing: { input: 0.1875, cachedInput: 0.00375, output: 0.75 },
+    capabilities: { contextWindow: 1_048_576, maxOutputTokens: 384_000, vision: true, toolCalling: true },
+  },
   "glm-5p3": {
     label: "GLM 5.3",
     pricing: { input: 1.40, cachedInput: 0.26, output: 4.40 },

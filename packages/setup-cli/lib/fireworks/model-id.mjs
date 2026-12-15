@@ -29,12 +29,12 @@ export const FIREROUTER_MODEL_ID = "firerouter";
 // writer translates this sentinel into "omit the pin" rather than a model id.
 export const CLAUDE_NATIVE_MODEL_ID = "claude-default";
 /** User-facing label for an unpinned Claude Code slot (native Anthropic default). */
-export const CLAUDE_NATIVE_SLOT_LABEL = "Claude default";
+const CLAUDE_NATIVE_SLOT_LABEL = "Claude default";
 /** CLI slot value meaning "use Claude's native Anthropic default for this slot". */
 export const CLAUDE_NATIVE_SLOT_ALIAS = "native";
 export const FIREROUTER_ROUTER_ID =
   "accounts/fireworks/routers/firerouter";
-export const DEFAULT_MAIN_MODEL = AUTO_MODEL_ID;
+const DEFAULT_MAIN_MODEL = AUTO_MODEL_ID;
 
 export function resolveDefaultMainModel() {
   return DEFAULT_MAIN_MODEL;

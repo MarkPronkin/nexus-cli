@@ -162,6 +162,7 @@ describe("runHarnessForwardMigrations", () => {
         "[model_providers.fireworks-ai]",
         'base_url = "https://api.fireworks.ai/inference/v1"',
         'experimental_bearer_token = "fw_test_key"',
+        'http_headers = { "HTTP-Referer" = "nexus/unknown" }',
         "",
       ].join("\n"), { mode: 0o600 });
 
@@ -186,6 +187,7 @@ describe("runHarnessForwardMigrations", () => {
         "[model_providers.fireworks-ai]",
         'base_url = "https://api.fireworks.ai/inference/v1"',
         'experimental_bearer_token = "fw_test_key"',
+        'http_headers = { "HTTP-Referer" = "nexus/unknown" }',
       ].join("\n");
       await writeFile(configPath, original, { mode: 0o600 });
 
@@ -217,6 +219,7 @@ describe("runHarnessForwardMigrations", () => {
         "[model_providers.fireworks-ai]",
         'base_url = "https://api.fireworks.ai/inference/v1"',
         'experimental_bearer_token = "fw_test_key"',
+        'http_headers = { "HTTP-Referer" = "nexus/unknown" }',
       ].join("\n");
       const catalogPath = codexCatalogPath(home);
 
@@ -1081,7 +1084,7 @@ describe("runHarnessForwardMigrations", () => {
         await mkdir(path.dirname(customConfigPath), { recursive: true });
         await writeFile(
           defaultConfigPath,
-          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nrequires_openai_auth = true\nhttp_headers = { "X-Fireworks-Api-Key" = "fw_test_key" }\n',
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nrequires_openai_auth = true\nhttp_headers = { "X-Fireworks-Api-Key" = "fw_test_key", "HTTP-Referer" = "nexus/unknown" }\n',
         );
         await writeFile(customConfigPath, 'model = "gpt-5"\n');
         await writeJson(codexHooksPathFor(defaultConfigPath), {
@@ -1154,7 +1157,7 @@ describe("runHarnessForwardMigrations", () => {
         await mkdir(dataDir, { recursive: true });
         await writeFile(
           defaultConfigPath,
-          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\nhttp_headers = { "HTTP-Referer" = "nexus/unknown" }\n',
         );
         await writeFile(hooksPath, "{}\n");
         await writeFile(backupPath, "{ not valid json");
@@ -1257,7 +1260,7 @@ describe("runHarnessForwardMigrations", () => {
         await writeFile(defaultConfigPath, 'model = "gpt-5"\n');
         await writeFile(
           customConfigPath,
-          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\nhttp_headers = { "HTTP-Referer" = "nexus/unknown" }\n',
         );
 
         const notes = await runHarnessForwardMigrations(home);
@@ -1328,7 +1331,7 @@ describe("runHarnessForwardMigrations", () => {
         }
         await writeFile(
           defaultConfigPath,
-          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+          'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\nhttp_headers = { "HTTP-Referer" = "nexus/unknown" }\n',
         );
         await writeGlobalConfig(home, {
           harnesses: {
@@ -1379,7 +1382,7 @@ describe("runHarnessForwardMigrations", () => {
           await mkdir(path.dirname(defaultConfigPath), { recursive: true });
           await writeFile(
             defaultConfigPath,
-            'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\n',
+            'model_provider = "fireworks-ai"\nmodel = "nexus/auto"\n[model_providers.fireworks-ai]\nbase_url = "https://api.fireworks.ai/inference/v1"\nexperimental_bearer_token = "fw_test_key"\nhttp_headers = { "HTTP-Referer" = "nexus/unknown" }\n',
           );
           await chmod(defaultConfigPath, 0o000);
           try {

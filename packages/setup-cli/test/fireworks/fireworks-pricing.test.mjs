@@ -129,6 +129,12 @@ describe("fireworks-pricing", () => {
     assert.equal(deepseekUs?.input, 0.45);
     assert.equal(deepseekUs?.output, 1.80);
 
+    const deepseek1214Us = lookupFireworksPricing("deepseek-v4p1-flash-1214-us");
+    assert.equal(deepseek1214Us?.slug, "deepseek-v4p1-flash-1214-us");
+    assert.equal(deepseek1214Us?.input, 0.1875);
+    assert.equal(deepseek1214Us?.cachedInput, 0.00375);
+    assert.equal(deepseek1214Us?.output, 0.75);
+
     const glmFlashUs = lookupFireworksPricing("glm-5p3-flash-us");
     assert.equal(glmFlashUs?.slug, "glm-5p3-flash-us");
     assert.equal(glmFlashUs?.input, 0.225);

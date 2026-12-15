@@ -162,7 +162,7 @@ function isServedRoute(route, entries) {
  * doesn't list goes to `auto`.
  * @param {Array<{ shortId?: string }>} entries
  */
-export function servedFamilies(entries) {
+function servedFamilies(entries) {
   return Object.fromEntries(Object.entries(DEFAULT_MODEL_MAP.families)
     .map(([family, route]) => [family, isServedRoute(route, entries) ? route : AUTO_MODEL_ID]));
 }

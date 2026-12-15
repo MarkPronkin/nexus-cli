@@ -7,16 +7,25 @@ const KEY = `(?:"(?:[^"\\\\]|\\\\.)*"|'[^']*'|[A-Za-z0-9_-]+)`;
 const INLINE_FEATURES = new RegExp(`^(\\s*${KEY}\\s*=\\s*\\{)`);
 
 // Parse complete statements so table-like text in multiline strings stays data.
-export function statements(raw) {
+export function statements(raw, { recoverAssignment } = {}) {
+  let header = "";
   const result = [];
   let pending = "";
   for (const line of raw.match(/[^\n]*(?:\n|$)/g).filter(Boolean)) {
     pending += line;
     try {
       const doc = parseToml(pending);
-      result.push({ raw: pending, doc, header: pending.trimStart().startsWith("[") });
+      const isHeader = pending.trimStart().startsWith("[");
+      if (isHeader) header = pending.trim();
+      result.push({ raw: pending, doc, header: isHeader });
       pending = "";
-    } catch {
+    } catch (error) {
+      // Only recover complete single-line assignments at a statement
+      // boundary. Never reinterpret lines inside a multiline string.
+      if (pending === line && recoverAssignment?.(header, line.trim(), error)) {
+        result.push({ raw: line, doc: { root: {}, tables: {} }, header: false });
+        pending = "";
+      }
       // A multiline value is not a complete TOML statement yet.
     }
   }

@@ -7,7 +7,9 @@ import process from "node:process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { parse } from "smol-toml";
+import { fireworksInferenceUrl } from "../../../lib/fireworks/residency.mjs";
 import {
+  CODEX_FIREWORKS_BASE_URL,
   CODEX_PROVIDER_TABLE,
   codexAuthKeyMode,
   codexConfigPath,
@@ -1016,6 +1018,13 @@ describe("Codex key export: CLI", () => {
     const offline = await runFireconnect(["codex", "on"], env);
     assert.equal(offline.code, 0, offline.stderr);
     assert.ok(!(await readFile(codexConfigPath(home), "utf8")).includes(KEY), "offline: still keyless");
+    // A change of Fireworks region must not put the literal key back on disk either.
+    const regional = moved.replace(CODEX_FIREWORKS_BASE_URL, fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, "US"));
+    assert.ok(regional !== moved);
+    await writeFile(codexConfigPath(home), regional);
+    const reon = await runFireconnect(["codex", "on"], env);
+    assert.equal(reon.code, 0, reon.stderr);
+    assert.ok(codexNexusKeyExport(providerTable(await readFile(codexConfigPath(home), "utf8"))));
     const refused = await runFireconnect(["codex", "on"], { ...env, NEXUS_TEST_CODEX_GATEWAY_KEY_EXPORT: "0" });
     assert.equal(refused.code, 0, refused.stderr);
     assert.ok((await readFile(codexConfigPath(home), "utf8")).includes(KEY), "refused: the literal header is back");

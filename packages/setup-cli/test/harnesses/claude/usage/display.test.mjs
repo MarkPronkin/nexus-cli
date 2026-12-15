@@ -8,6 +8,7 @@ import {
   hasClaudeUsageRows,
   runClaudeUsageInteractiveDisplay,
 } from "../../../../lib/harnesses/claude/usage/display.mjs";
+import { BILLING_LABELS } from "../../../../lib/harnesses/claude/usage/cost.mjs";
 import { formatUsageCost } from "../../../../lib/harnesses/claude/usage/format.mjs";
 import { renderFooter } from "../../../../lib/harnesses/claude/usage/meter-render.mjs";
 import { applyMeterStyle } from "../../../../lib/harnesses/claude/usage/meter-style.mjs";
@@ -841,5 +842,71 @@ describe("claude usage display", () => {
     assert.ok(withoutWindow && withWindow);
     // The banner reduces the visible request-table budget by its exact height.
     assert.ok(Number(withWindow[1]) < Number(withoutWindow[1]), `${withWindow[0]} vs ${withoutWindow[0]}`);
+  });
+
+  it("renders the billing-owner split under the hero, and nothing for a report without one", () => {
+    const report = {
+      path: "/tmp/12345678-1234-4234-9234-123456789abc.jsonl",
+      requests: 2,
+      rows: [
+        { model: "accounts/fireworks/models/glm-5p2", displayModel: "glm-5p2", input: 1_000, output: 3_000, cacheRead: 0, cost: 0.07, fireworks: true },
+        { model: "claude-opus-4-8", displayModel: "claude-opus-4-8", input: 2, output: 4, cacheRead: 0, cost: 0.09, fireworks: false },
+      ],
+      totals: { input: 1_002, output: 3_004, cacheRead: 0, cost: 0.16 },
+      grandTotals: { input: 1_002, output: 3_004, cacheRead: 0, cost: 0.16 },
+      grandRequests: 2,
+      subagents: [],
+      estimated: false,
+    };
+    const billingTotals = {
+      fireworks: { input: 1_000, output: 3_000, cacheRead: 0, cost: 0.07 },
+      provider: { input: 2, output: 4, cacheRead: 0, cost: 0.09 },
+      combined: { input: 1_002, output: 3_004, cacheRead: 0, cost: 0.16 },
+    };
+
+    const without = formatClaudeUsageSummaryDisplay(report, { stream: { isTTY: false } });
+    for (const label of Object.values(BILLING_LABELS)) {
+      assert.ok(!without.includes(label), label);
+    }
+
+    // Width is pinned: an inherited COLUMNS must not pick the layout.
+    const text = formatClaudeUsageSummaryDisplay({ ...report, billingTotals }, { stream: { isTTY: false, columns: 80 } });
+    const lines = text.split("\n");
+    const at = lines.findIndex((line) => line.startsWith(BILLING_LABELS.fireworks));
+    assert.ok(at > lines.findIndex((line) => line.includes("TOTAL SPEND")));
+    // Two rows of columns, so a one-session snapshot still fits 24 rows.
+    assert.equal(lines[at], "Fireworks-billed  Billed by your provider (BYOK, Bedrock)  Combined");
+    assert.equal(lines[at + 1], "$0.0700           $0.0900                                  $0.1600");
+
+    const unknown = formatClaudeUsageSummaryDisplay({
+      ...report,
+      billingTotals: { ...billingTotals, combined: { ...billingTotals.combined, cost: null } },
+    }, { stream: { isTTY: false, columns: 80 } });
+    assert.match(unknown, /\n\$0\.0700\s+\$0\.0900\s+n\/a\n/);
+
+    // Narrow pane: one line per owner, and a label that leaves the amount no
+    // room hands it the next line instead of clipping it.
+    const group = { ...report, billingTotals };
+    const narrow = formatClaudeUsageInteractiveFrame(group, {}, { stream: { isTTY: false, columns: 44, rows: 60 } }).split("\n");
+    const row = narrow.findIndex((line) => line.startsWith(BILLING_LABELS.fireworks));
+    assert.deepEqual(narrow.slice(row, row + 4), [
+      `Fireworks-billed${" ".repeat(21)}$0.0700`,
+      "Billed by your provider (BYOK, Bedrock)",
+      `${" ".repeat(37)}$0.0900`,
+      `Combined${" ".repeat(29)}$0.1600`,
+    ]);
+
+    // An amount too long for its column stacks rather than losing digits.
+    const large = formatClaudeUsageInteractiveFrame({
+      ...group,
+      billingTotals: { ...billingTotals, combined: { ...billingTotals.combined, cost: 1000 } },
+    }, {}, { stream: { isTTY: false, columns: 68, rows: 60 } }).split("\n");
+    assert.ok(large.includes(`Combined${" ".repeat(50)}$1000.0000`), large.join("\n"));
+    assert.ok(large.includes(`Billed by your provider (BYOK, Bedrock)${" ".repeat(22)}$0.0900`));
+
+    // 80x24 leaves 23 rows: the session row and key hints must still be in them.
+    const frame = formatClaudeUsageInteractiveFrame(group, {}, { stream: { isTTY: false, columns: 80, rows: 24 } }).split("\n");
+    assert.ok(frame.length <= 23, `frame is ${frame.length} rows`);
+    assert.match(frame.at(-1), /q quit$/);
   });
 });

@@ -53,15 +53,12 @@ function statOrNull(file) {
 }
 
 /**
- * Top-level entries this CLI writes into `~/.nexus`. Writers such as the
- * catalog and price caches run before `migrateLegacyDataDir` (the rename is
- * retried on every CLI start), and helpers that never run the migration at
- * all — the Claude status line and its price-refresh runner, the Claude
- * Desktop shim daemon, the installer — write others, so any of these can be
- * the only thing in a fresh `~/.nexus` when the migration first looks at it.
- * They have to count as ownership here, or the migration judges the CLI's own
- * writes foreign and every later upgrade fails telling the user another
- * program owns the directory. Add an entry here whenever a new
+ * Top-level entries this CLI writes into `~/.nexus`. Some writers run before
+ * `migrateLegacyDataDir` (the catalog and price caches) or never run it (the
+ * Claude status line, the Desktop shim daemon, the installer), so any of
+ * these can be the only thing in a fresh `~/.nexus` when the migration first
+ * looks. They must count as ownership, or the migration judges the CLI's own
+ * writes foreign and every later upgrade fails. Add an entry whenever a new
  * writer targets `~/.nexus` by name. Account-suffixed `.secret-memory-*`
  * files are matched by prefix in `isNexusDataDir`.
  */
@@ -452,10 +449,9 @@ export function migrateLegacyDataDir(home, { platform = process.platform, rename
 }
 
 /**
- * True when the rename would report "foreign" — `~/.fireconnect` still holds
- * this CLI's data and `~/.nexus` holds another program's files — without
- * moving anything. Lets upgrade/finalize stop before they touch either
- * directory instead of discovering it after the new code is already on disk.
+ * True when the rename would report "foreign" (`~/.fireconnect` still holds
+ * this CLI's data and `~/.nexus` holds another program's files), without
+ * moving anything, so upgrade/finalize can stop before touching either.
  * @param {string} home
  */
 export function hasForeignDataDir(home) {

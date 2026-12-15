@@ -93,12 +93,13 @@ export function formatClaudeUsageSessionChoice(entry, now = Date.now(), opts = {
  * Load top-level Claude sessions modified within `withinDays`, with usage.
  * Empty lookback / empty project is an empty list (picker owns that policy).
  *
- * @param {{ home: string, withinDays?: number, now?: number }} opts
+ * @param {{ home: string, withinDays?: number, now?: number, nexusOnly?: boolean }} opts
  */
 export async function listRecentClaudeUsageSessions({
   home,
   withinDays = CLAUDE_USAGE_PICKER_DAYS,
   now = Date.now(),
+  nexusOnly = false,
 } = {}) {
   let paths;
   try {
@@ -106,6 +107,7 @@ export async function listRecentClaudeUsageSessions({
       home,
       withinDays,
       lastN: PICKER_SESSION_CAP,
+      nexusOnly,
     });
   } catch (error) {
     // Finder throws when ~/.claude has no session logs at all; the picker
@@ -139,6 +141,7 @@ export async function listRecentClaudeUsageSessions({
  *   listSessions?: typeof listRecentClaudeUsageSessions,
  *   harnessName?: string,
  *   logDir?: string,
+ *   nexusOnly?: boolean,
  * }} opts
  * @returns {Promise<string | null>} absolute session log path, or null if cancelled
  */
@@ -152,8 +155,9 @@ export async function promptClaudeUsageSession({
   listSessions = listRecentClaudeUsageSessions,
   harnessName = "Claude Code",
   logDir = path.join(home, ".claude"),
+  nexusOnly = false,
 } = {}) {
-  const sessions = await listSessions({ home, withinDays, now });
+  const sessions = await listSessions({ home, withinDays, now, ...(nexusOnly ? { nexusOnly } : {}) });
   if (sessions.length === 0) {
     throw new Error(
       `No ${harnessName} sessions in the last ${withinDays} day${withinDays === 1 ? "" : "s"} under ${logDir}`,

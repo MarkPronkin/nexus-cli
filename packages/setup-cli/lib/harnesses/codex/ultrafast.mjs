@@ -187,7 +187,7 @@ export async function applyCachedBoostToPet(petDir, apiKey, { cacheFile, env = p
 }
 
 /** How long `nexus login` waits for the new account's boost before moving on. */
-export const LOGIN_BOOST_TIMEOUT_MS = 3_000;
+const LOGIN_BOOST_TIMEOUT_MS = 3_000;
 
 /**
  * After `nexus login` puts a new key into Codex's config: set the pet for the

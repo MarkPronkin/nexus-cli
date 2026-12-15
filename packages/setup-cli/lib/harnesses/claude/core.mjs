@@ -167,7 +167,7 @@ export const CLAUDE_CODE_BEHAVIOR_ENV = {
   CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP: "1",
 };
 
-export const DEFAULT_FIREWORKS_PRESET = {
+const DEFAULT_FIREWORKS_PRESET = {
   ...CLAUDE_CODE_BEHAVIOR_ENV,
 };
 
@@ -729,7 +729,7 @@ export function modelEnvFromMapping(mapping) {
   return merged;
 }
 
-export function mergeModelsIntoEnv(env, mapping) {
+function mergeModelsIntoEnv(env, mapping) {
   return withoutLegacyAnthropicMainEnv({
     ...env,
     ...modelEnvFromMapping(mapping),

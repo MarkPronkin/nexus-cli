@@ -21,6 +21,8 @@ import {
   formatUsageCachePct,
   roundCachePct,
 } from "../../../../lib/harnesses/claude/usage/format.mjs";
+import { clearListPriceCache, setListPriceCacheRates } from "../../../../lib/pricing/list-price-cache.mjs";
+import { badgeName, labelFor } from "../../../../lib/harnesses/claude/usage/meter-model.mjs";
 import {
   COST_COL,
   MODEL_COL,
@@ -726,6 +728,235 @@ describe("model badge column", () => {
   });
 });
 
+
+describe("cloud copies in the footer", () => {
+  it("groups a Bedrock or Foundry copy under its own labelled row", async () => {
+    const call = (id, model) => ({
+      type: "assistant",
+      message: { id, model, usage: { input_tokens: 100_000, output_tokens: 0 } },
+    });
+    for (const [direct, copy, directLabel, copyLabel] of [
+      ["claude-opus-5-5", "claude-opus-5-5-bedrock", "Opus 5.5", "Opus 5.5 (Bedrock)"],
+      ["gpt-6-sol", "gpt-6-sol-foundry", "GPT-6 Sol", "GPT-6 Sol (Foundry)"],
+    ]) {
+      const frame = await render([
+        { type: "user", message: { content: "go" } },
+        call("m1", direct),
+        call("m2", copy),
+        call("m3", copy),
+      ]);
+      const lines = plainLines(frame);
+      const footer = (label) => lines.filter((l) => l.includes(`● ${label}`) && (label.includes("(") || !l.includes("(")));
+      assert.equal(footer(directLabel).length, 1, frame);
+      assert.equal(footer(copyLabel).length, 1, frame);
+      assert.ok(Math.abs(totalCost(frame) - (direct.startsWith("gpt") ? 0.6 : 1.2)) < 1e-9, frame);
+    }
+  });
+
+  it("keeps direct and copy costs separate when the cached name ends in the copy's cloud", async () => {
+    try {
+      for (const name of ["GPT-6 Sol (Bedrock)", "GPT-6 Sol Extended Reasoning Preview (Foundry) (Bedrock)"]) {
+        setListPriceCacheRates({
+          openai: { "gpt-6-sol": { input: 2, output: 8, label: name } },
+        });
+        const frame = await render([
+          { type: "user", message: { content: "go" } },
+          ...["gpt-6-sol", "gpt-6-sol-bedrock", "gpt-6-sol-bedrock"].map((model, i) => ({
+            type: "assistant",
+            message: { id: `m${i}`, model, usage: { input_tokens: 100_000, output_tokens: 0 } },
+          })),
+        ]);
+        const rows = plainLines(frame).filter((line) => line.includes("● GPT-6 Sol"));
+        assert.equal(rows.length, 2, frame);
+        assert.doesNotMatch(rows[0], /\(Bedrock\)|\(Foundry\)/, frame);
+        assert.match(rows[0], /\$0\.2000/, frame);
+        assert.match(rows[1], /\(Bedrock\).*\$0\.4000/, frame);
+        assert.equal(totalCost(frame), 0.6);
+      }
+    } finally {
+      clearListPriceCache();
+    }
+  });
+});
+
+describe("cloud names in the footer", () => {
+  const ask = (model) => [
+    { type: "user", message: { content: "go" } },
+    { type: "assistant", message: { id: "m1", model, usage: { input_tokens: 100_000, output_tokens: 0 } } },
+  ];
+
+  it("ignores negative transcript counters in a wide cloud-copy spend bar", async () => {
+    const entries = ask("claude-opus-5-5");
+    entries.push({
+      type: "assistant",
+      message: { id: "m2", model: "claude-opus-5-5-bedrock", usage: { input_tokens: -99_999 } },
+    });
+    const frame = await render(entries, { columns: 130 });
+    const rows = plainLines(frame);
+    assert.ok(rows.some((line) => /● Opus 5\.5 .*█.*\$0\.4000/.test(line)), frame);
+    assert.ok(rows.some((line) => /● Opus 5\.5 \(Bedrock\).*0%\s+\$0$/.test(line)), frame);
+    assert.equal(totalCost(frame), 0.4);
+  });
+
+  it("keeps the cloud unclipped when the cached name has its own qualifier or is very long", async () => {
+    for (const [name, expected] of [
+      ["GPT-6 Sol (Latest)", "GPT-6 Sol (Bedrock)"],
+      ["GPT-6 Sol Extended Reasoning Preview Edition", "(Bedrock)"],
+    ]) {
+      try {
+        setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: name } } });
+        const frame = await render(ask("gpt-6-sol-bedrock"));
+        const row = plainLines(frame).find((l) => l.includes("●") && l.includes("(Bedrock)"));
+        assert.ok(row, frame);
+        assert.ok(row.includes(expected), row);
+        assert.ok(!/\(B…|\(Bed…/.test(row), row);
+      } finally {
+        clearListPriceCache();
+      }
+    }
+  });
+
+  it("keeps a multiline cached label on one footer row", async () => {
+    try {
+      setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: "GPT-6\nSol\r\t" } } });
+      const frame = await render(ask("gpt-6-sol-bedrock"));
+      assert.ok(plainLines(frame).some((l) => l.includes("● GPT-6 Sol (Bedrock)")), frame);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+});
+
+describe("hostile cached labels", () => {
+  const ask = (model) => [
+    { type: "user", message: { content: "go" } },
+    { type: "assistant", message: { id: "m1", model, usage: { input_tokens: 100_000, output_tokens: 0 } } },
+  ];
+
+  it("renders quickly for a label of 100k unmatched openers, with or without a cloud qualifier", async () => {
+    for (const name of ["GPT-6 Sol " + "(".repeat(100_000), "GPT-6 Sol " + "(".repeat(100_000) + " (Bedrock)"]) {
+      try {
+        setListPriceCacheRates({ openai: { "gpt-6-sol": { input: 2, output: 8, label: name } } });
+        for (const model of ["gpt-6-sol", "gpt-6-sol-bedrock"]) {
+          const start = performance.now();
+          const frame = await render(ask(model));
+          assert.ok(performance.now() - start < 2_000, "render should not stall");
+          assert.match(frame, /GPT-6 Sol/, frame);
+          const label = labelFor(model, {});
+          const t0 = performance.now();
+          badgeName(label);
+          labelFor(model, {});
+          assert.ok(performance.now() - t0 < 200);
+          assert.ok(label.length <= 140, `label length ${label.length}`);
+        }
+      } finally {
+        clearListPriceCache();
+      }
+    }
+  });
+
+  it("uses the Claude ID, not the cached label, to identify the cloud copy", async () => {
+    for (const cloud of ["Bedrock", "Foundry"]) {
+      try {
+        setListPriceCacheRates({
+          anthropic: { "claude-opus-5-5": { input: 4, output: 20, label: `Claude Opus 5.5 (${cloud})` } },
+        });
+        const copy = `claude-opus-5-5-${cloud.toLowerCase()}`;
+        const frame = await render([
+          { type: "user", message: { content: "go" } },
+          ...["claude-opus-5-5", copy, copy].map((model, i) => ({
+            type: "assistant",
+            message: { id: `m${i}`, model, usage: { input_tokens: 100_000, output_tokens: 0 } },
+          })),
+        ]);
+        const rows = plainLines(frame).filter((line) => line.includes("● Opus 5.5"));
+        assert.equal(rows.length, 2, frame);
+        assert.match(rows[0], /● Opus 5\.5\s+\d.*\$0\.4000/, frame);
+        assert.ok(rows[1].includes(`Opus 5.5 (${cloud})`) && rows[1].includes("$0.8000"), frame);
+        assert.equal(totalCost(frame), 1.2);
+      } finally {
+        clearListPriceCache();
+      }
+    }
+  });
+
+  it("keeps direct and cloud-copy spend apart when the cached Claude name sanitizes to nothing", async () => {
+    try {
+      setListPriceCacheRates({ anthropic: { "claude-opus-5-5": { input: 5, output: 25, label: "\u001b[2J\u0007" } } });
+      const call = (id, model) => ({
+        type: "assistant",
+        message: { id, model, usage: { input_tokens: 100_000, output_tokens: 0 } },
+      });
+      const frame = await render([
+        { type: "user", message: { content: "go" } },
+        call("m1", "claude-opus-5-5"),
+        call("m2", "claude-opus-5-5-bedrock"),
+        call("m3", "claude-opus-5-5-bedrock"),
+      ]);
+      const rows = plainLines(frame).filter((l) => l.includes("● Opus 5.5"));
+      assert.equal(rows.length, 2, frame);
+      const direct = rows.find((l) => !l.includes("(Bedrock)"));
+      const copy = rows.find((l) => l.includes("(Bedrock)"));
+      assert.match(direct, /\$0\.5000/, direct);
+      assert.match(copy, /\$1\.0000/, copy);
+      assert.equal(labelFor("claude-opus-5-5-bedrock", {}), "Opus 5.5 (Bedrock)");
+    } finally {
+      clearListPriceCache();
+    }
+  });
+});
+
+describe("meter labels stay safe", () => {
+  it("keeps the version when the snapshot date precedes the copy suffix", () => {
+    for (const [id, label] of [
+      ["claude-sonnet-5-20250901-bedrock", "Sonnet 5 (Bedrock)"],
+      ["claude-sonnet-5-20250901-foundry", "Sonnet 5 (Foundry)"],
+      ["claude-sonnet-5-20250901-bedrock[1m]", "Sonnet 5 (Bedrock)"],
+    ]) {
+      assert.equal(labelFor(id, {}), label, id);
+    }
+  });
+
+  it("never prints control characters from a cached label in the footer", async () => {
+    try {
+      setListPriceCacheRates({
+        openai: { "gpt-6-sol": { input: 2, output: 8, label: "GPT-6 \u001b[2JSol\u0007" } },
+      });
+      for (const model of ["gpt-6-sol", "gpt-6-sol-bedrock"]) {
+        const frame = await render([
+          { type: "user", message: { content: "go" } },
+          { type: "assistant", message: { id: "m1", model, usage: { input_tokens: 100_000, output_tokens: 0 } } },
+        ]);
+        assert.ok(!frame.includes("[2J") && !frame.includes("\u0007"), JSON.stringify(frame));
+        assert.match(frame, /GPT-6 Sol/, frame);
+      }
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("does not throw on a non-string cached label, and still tallies the call", async () => {
+    try {
+      setListPriceCacheRates({
+        anthropic: { "claude-opus-5-5": { label: 42 } },
+      });
+      assert.doesNotThrow(() => labelFor("claude-opus-5-5", {}));
+      assert.equal(labelFor("claude-opus-5-5", {}), "Opus 5.5");
+      assert.equal(typeof labelFor("claude-opus-5-5-bedrock", {}), "string");
+      assert.doesNotThrow(() => badgeName(labelFor("claude-opus-5-5", {})));
+      const frame = await render([
+        { type: "user", message: { content: "go" } },
+        {
+          type: "assistant",
+          message: { id: "m1", model: "claude-opus-5-5", usage: { input_tokens: 100_000, output_tokens: 0 } },
+        },
+      ]);
+      assert.ok(totalCost(frame) > 0, frame);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+});
 
 describe("cache% never claims a perfect hit it didn't get", () => {
   it("shows 99%, not 100%, when fresh tokens were still billed", () => {

@@ -23,7 +23,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -37,6 +37,7 @@ import {
 import { reloadServerlessCatalogSnapshot } from "../../fireworks/serverless-catalog-cache.mjs";
 import { reloadListPriceRates } from "../../pricing/list-price-cache.mjs";
 import { isHttpsOrLoopbackHttp, isLoopbackHostname } from "../../system/loopback.mjs";
+import { SESSION_ID_RE, hasNexusSessionRecord, isSessionRecordExpired, sessionRecordDir, sessionRecordPath } from "./session-records.mjs";
 
 const RUNNER_ENTRY = fileURLToPath(new URL("../../../bin/claude-price-refresh.mjs", import.meta.url));
 const CREDIT_RUNNER_ENTRY = fileURLToPath(new URL("../../../bin/claude-credit-refresh.mjs", import.meta.url));
@@ -190,12 +191,88 @@ function pruneMarkers(dir) {
   for (const name of names) {
     const file = path.join(dir, name);
     try {
-      if (now - statSync(file).mtimeMs > MARKER_TTL_MS) {
+      const info = statSync(file);
+      // The session-record directory lives here and keeps its own retention.
+      if (info.isFile() && now - info.mtimeMs > MARKER_TTL_MS) {
         rmSync(file, { force: true });
       }
     } catch {
       // Best-effort: a leftover marker only costs a stat per turn.
     }
+  }
+}
+
+/** Entries one prune looks at, so a large store cannot delay the status line. */
+export const SESSION_RECORD_PRUNE_LIMIT = 256;
+
+function pruneSessionRecords(dir, now) {
+  let handle;
+  try {
+    handle = opendirSync(dir);
+  } catch {
+    return;
+  }
+  try {
+    for (let seen = 0; seen < SESSION_RECORD_PRUNE_LIMIT; seen += 1) {
+      const entry = handle.readSync();
+      if (!entry) break;
+      const file = path.join(dir, entry.name);
+      try {
+        const info = lstatSync(file);
+        // Only files this module names: anything else in the store is not ours.
+        if (SESSION_ID_RE.test(entry.name) && info.isFile() && isSessionRecordExpired(now - info.mtimeMs)) {
+          rmSync(file, { force: true });
+        }
+      } catch {
+        // Best-effort: readers ignore an expired record that only keeps an old session classified.
+      }
+    }
+  } catch {
+    // Best-effort: the next new session prunes again.
+  } finally {
+    try {
+      handle.closeSync();
+    } catch {
+      // Already closed.
+    }
+  }
+}
+
+/**
+ * Record that this session ran while Nexus routing was on, for
+ * `nexus claude usage --nexus-only`. No network. A turn of a recorded session
+ * costs one stat. A new session checks that the store is a private directory
+ * of ours (never a link to somewhere else), creates the record, and prunes a
+ * bounded number of old ones. Never throws, so a read-only or unsafe `~/.nexus`
+ * leaves the status line intact and the session simply unrecorded.
+ * `NEXUS_SESSION_RECORDS=0` turns it off; specs must opt in with `=1`.
+ *
+ * @param {{ home?: string, transcriptPath?: string, env?: NodeJS.ProcessEnv, now?: number }} [options]
+ * @returns {boolean} True when this call created the record.
+ */
+export function recordNexusSession({ home = "", transcriptPath = "", env = process.env, now = Date.now() } = {}) {
+  try {
+    const optIn = env?.NEXUS_SESSION_RECORDS;
+    if (optIn === "0" || (env?.NEXUS_TEST === "1" && optIn !== "1")) {
+      return false;
+    }
+    const file = sessionRecordPath(home, sessionIdFromTranscript(transcriptPath));
+    if (!file) {
+      return false;
+    }
+    if (hasNexusSessionRecord(home, path.basename(file), now)) {
+      return false;
+    }
+    ensurePrivateDirSync(path.join(home, ".nexus"));
+    ensurePrivateDirSync(markerDir(home));
+    ensurePrivateDirSync(sessionRecordDir(home));
+    // An expired record of a resumed session is replaced, not kept.
+    rmSync(file, { force: true });
+    writeFileSync(file, String(now), { flag: "wx", mode: 0o600 });
+    pruneSessionRecords(sessionRecordDir(home), now);
+    return true;
+  } catch {
+    return false;
   }
 }
 

@@ -37,11 +37,11 @@ describe("codex off --config-path and the shared catalog", () => {
     });
   });
 
-  it("still removes a catalog nothing references", async () => {
+  it("leaves an unreferenced catalog alone when the config was never connected", async () => {
     await withTempHome("codex-unshared-catalog-", async (home) => {
       const { catalogPath, otherConfig } = await setup(home, "model = \"gpt-5\"\n");
       await disableCodexFireworks({ configPath: otherConfig, dataDir: path.join(home, ".nexus", "codex"), catalogPath });
-      assert.equal(existsSync(catalogPath), false);
+      assert.equal(await readFile(catalogPath, "utf8"), '{"models":[]}\n');
     });
   });
 

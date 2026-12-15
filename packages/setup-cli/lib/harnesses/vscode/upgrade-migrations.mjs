@@ -25,10 +25,8 @@ import {
  * direct Fireworks routing used the Responses wire. No-ops (returns `false`)
  * when there is no nexus provider, when it is already chat-completions
  * (Azure included), or when VS Code is running (its exit rewrite would
- * discard the edit). The secret store is untouched — the `apiKey` reference
+ * discard the edit). The secret store is untouched: the `apiKey` reference
  * and the `state.vscdb` row stay as they are.
- *
- * `isRunning` is injectable so the guard is unit-testable without a real IDE.
  * @param {string} home
  * @param {{ vscodePath?: string, isRunning?: () => boolean }} [options]
  * @returns {Promise<boolean>} whether the file was rewritten
@@ -102,10 +100,9 @@ export async function migrateVscodeFirerouterOnUpgrade(home, {
  * recorded for the harness says nothing about each file, and each file is
  * checked row by row), and every `--vscode-path` a past `on` recorded.
  *
- * Each profile includes the flags `nexus vscode` needs to rewrite it:
- * no flags for the detected default profile, `--vscode-path` for
- * the other standard profile, and the recorded override set (`--data-dir`
- * included) for a custom path.
+ * Each profile carries the flags `nexus vscode` needs to rewrite it: none
+ * for the detected default, `--vscode-path` for the other standard profile,
+ * and the recorded overrides (`--data-dir` included) for a custom path.
  * @param {string} home
  * @returns {Promise<Array<{ path: string, overrides: Record<string, string> }>>}
  */
@@ -176,11 +173,10 @@ export function planThinkingBackfill(arr) {
 export const MAX_UPGRADE_PROFILE_BYTES = 4 * 1024 * 1024;
 
 /**
- * Read one profile for the upgrade without ever blocking or loading an
- * unbounded file. A symlink is followed and its target is what gets written
- * back, so a linked profile stays linked. Returns `null` for a missing file;
- * refuses (throws) anything that isn't a regular file (a FIFO would block
- * `open` until a writer appears) or is over {@link MAX_UPGRADE_PROFILE_BYTES}.
+ * Read one profile for the upgrade. A symlink is followed and its target is
+ * what gets written back, so a linked profile stays linked. `null` for a
+ * missing file; throws for anything that isn't a regular file (a FIFO would
+ * block `open`) or is over {@link MAX_UPGRADE_PROFILE_BYTES}.
  * @param {string} jsonPath
  * @returns {Promise<{ target: string, arr: unknown[] } | null>}
  */
@@ -254,7 +250,6 @@ export function migrateVscodeReasoningEffortOnUpgrade(home, options = {}) {
 
 /**
  * Apply `plan` to every path {@link vscodeUpgradeProfiles} lists.
- *
  * Each profile stands alone: one that can't be read or written is reported
  * in `failed`, one whose provider must stay on Responses in
  * `stillResponses`, and neither stops the others. Nothing is written while

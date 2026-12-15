@@ -71,7 +71,7 @@ function backupDir(home) {
 // re-export so existing callers keep working.
 import { modelNotAvailableMessage } from "../../fireworks/model-access.mjs";
 import {
-  DEFAULT_MODEL_MAP, PICKER_MODELS, firstPartyDir, isCustomModelOffered, serverlessLineup, servedStaticLineup, thirdPartyDir,
+  PICKER_MODELS, firstPartyDir, isCustomModelOffered, serverlessLineup, servedStaticLineup, thirdPartyDir,
 } from "./lineup.mjs";
 import { recordedHarnessResidency, resolveHarnessResidency } from "../../fireworks/residency.mjs";
 export { DEFAULT_MODEL_MAP, PICKER_MODELS, firstPartyDir, serverlessLineup, thirdPartyDir } from "./lineup.mjs";
@@ -383,7 +383,7 @@ function oauthClientsPath(home) {
 }
 
 /** Durable OAuth clients (survive off/on profile restore). name -> oauth block. */
-export async function readOauthClients(home) {
+async function readOauthClients(home) {
   return (await readJson(oauthClientsPath(home))) ?? {};
 }
 
@@ -1008,7 +1008,7 @@ async function sanitizeAppliedId(lib, shimUrl) {
  * the profile parser rejects catalogUrl as unrecognized). Points the model
  * catalog fetch at the shim's byte-for-byte mirror.
  */
-async function applyDeviceCatalogConfig(home, shimUrl) {
+async function applyDeviceCatalogConfig(home) {
   const configPath = path.join(thirdPartyDir(home), "claude_desktop_config.json");
   const config = (await readJson(configPath)) ?? {};
   // No model catalog: with it enabled, the app fills picker entries with the
@@ -1229,7 +1229,7 @@ async function restoreProfileLibrary(lib, backup, { profileId, meta, readdirFn =
   }
 }
 
-async function backupConfigLibrary(home, log, { shimUrl } = {}) {
+async function backupConfigLibrary(home, { shimUrl } = {}) {
   const lib = configLibraryDir(home);
   try { await stat(lib); } catch { return null; }
   const dest = path.join(backupDir(home), `configLibrary-${Date.now()}-${randomUUID()}`);
@@ -1411,7 +1411,7 @@ async function enableProfileLaneSteps(home, {
   const backup = appliedIsOurs || (priorState && !priorState.enabled)
     ? (priorState?.backup ?? null)
     : existing
-      ? await backupConfigLibrary(home, log, { shimUrl })
+      ? await backupConfigLibrary(home, { shimUrl })
       : null;
 
   // Recapture only when there is no prior snapshot — a repeat on would
@@ -1462,7 +1462,7 @@ async function enableProfileLaneSteps(home, {
   await writeFileAtomic(path.join(lib, "_meta.json"), JSON.stringify({ appliedId: profileId, entries }, null, 2), { mode: 0o600 });
   await rememberWrittenProfile(home, profileId);
 
-  await applyDeviceCatalogConfig(home, shimUrl);
+  await applyDeviceCatalogConfig(home);
 
   const migrated = await migrateSkillsPlugin(home, { log });
   if (migrated) log(`Copied ${migrated} skills/plugin file(s) into the 3p deployment.`);

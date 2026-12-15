@@ -38,9 +38,9 @@ import {
 } from "../harnesses/cursor/core.mjs";
 import { applyCursorWrites, isCursorRunning } from "../harnesses/cursor/sqlite.mjs";
 import {
-  codexCatalogPath,
+  codexActiveCatalogPath,
   codexConfigPath,
-  fireconnectManagedVariant,
+  nexusOwnsCodexFireworks,
 } from "../harnesses/codex/core.mjs";
 import { parseToml } from "../harnesses/codex/toml.mjs";
 import {
@@ -182,7 +182,7 @@ async function ensureCodexAuto(home, { isRunning = isChatGptRunning } = {}) {
     return false;
   }
   const doc = parseToml(snapshot.raw);
-  if (fireconnectManagedVariant(doc) !== "fireworks") {
+  if (!nexusOwnsCodexFireworks(doc, { configPath: resolvedConfigPath, home })) {
     return false;
   }
   const ref = typeof doc.root.model_catalog_json === "string" ? doc.root.model_catalog_json.trim() : "";
@@ -193,7 +193,11 @@ async function ensureCodexAuto(home, { isRunning = isChatGptRunning } = {}) {
     // networked `on` rebuilds the full catalog.
     return false;
   }
-  const resolvedCatalogPath = resolveCodexCatalogPath(home, ref);
+  // Only a picker Nexus names itself: never follow a path copied into the TOML.
+  const resolvedCatalogPath = codexActiveCatalogPath(home, resolvedConfigPath, doc, "");
+  if (!resolvedCatalogPath) {
+    return false;
+  }
   const catalog = await readJsonIfExists(resolvedCatalogPath);
   if (!Array.isArray(catalog.models)) {
     return false;
@@ -205,17 +209,6 @@ async function ensureCodexAuto(home, { isRunning = isChatGptRunning } = {}) {
   await mkdir(path.dirname(resolvedCatalogPath), { recursive: true, mode: 0o700 });
   await writeJson(resolvedCatalogPath, { ...catalog, models: nextRows }, { mode: 0o600 });
   return true;
-}
-
-/** Catalog file for a managed Codex config: its `model_catalog_json` ref, else the default path. */
-function resolveCodexCatalogPath(home, ref) {
-  if (ref.startsWith("~/")) {
-    return path.join(home, ref.slice("~/".length));
-  }
-  if (path.isAbsolute(ref)) {
-    return ref;
-  }
-  return codexCatalogPath(home);
 }
 
 async function ensureCursorAuto(home, { isRunning = isCursorRunning } = {}) {

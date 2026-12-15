@@ -794,6 +794,54 @@ exec /bin/sleep 15
     });
   });
 
+  it("trusts the standalone installer's link only into its own releases folder", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHome("codex-standalone-", async (home) => {
+      const link = path.join(home, ".local", "bin", "codex");
+      const standalone = path.join(home, ".codex", "packages", "standalone");
+      const release = path.join(standalone, "releases", "0.172.0-example");
+      const target = path.join(release, "bin", "codex");
+      const outside = path.join(standalone, "other", "bin", "codex");
+      for (const file of [target, outside]) {
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
+        await writeFile(file, "", { mode: 0o755 });
+      }
+      await mkdir(path.dirname(link), { recursive: true, mode: 0o755 });
+      await symlink(release, path.join(standalone, "current"));
+      const calls = [];
+      const probe = () => readStockCatalog({
+        ...noHostCodex(home),
+        run: async (_args, _home, executable) => {
+          calls.push(executable);
+          return [{ slug: "gpt-example-standalone" }];
+        },
+      });
+      const userInfo = t.mock.method(os, "userInfo", () => ({ homedir: home }));
+      const cliVersion = () => installedCodexVersion({
+        env: {}, command: link, resolverOptions: noHostCodex(home).resolverOptions, version: async () => "0.172.0",
+      });
+      try {
+        await symlink(path.join(standalone, "current", "bin", "codex"), link);
+        assert.deepEqual(await probe(), [{ slug: "gpt-example-standalone" }]);
+        assert.deepEqual(calls, [await realpath(target)]);
+        assert.equal(await cliVersion(), "0.172.0", "the key export's version check finds the linked Codex");
+
+        await chmod(target, 0o775);
+        calls.length = 0;
+        assert.deepEqual(await probe(), []);
+        assert.equal(await cliVersion(), "");
+        await chmod(target, 0o755);
+
+        await rm(link);
+        await symlink(outside, link);
+        assert.deepEqual(await probe(), []);
+        assert.deepEqual(calls, []);
+        assert.equal(await cliVersion(), "");
+      } finally {
+        userInfo.mock.restore();
+      }
+    });
+  });
+
   it("does not probe a home-local Codex symlink even to a non-writable executable", { skip: process.platform === "win32" }, async () => {
     await withTempHome("codex-local-symlink-", async (home) => {
       const bin = path.join(home, ".local", "bin", "codex");

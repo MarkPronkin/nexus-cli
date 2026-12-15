@@ -78,7 +78,7 @@ const MASK = "•";
  * }} args
  * @returns {Promise<{ key: string, skipped: boolean }>}
  */
-export async function promptMaskedKey({ validate, label, framing, stdin = process.stdin, stdout = process.stdout } = {}) {
+async function promptMaskedKey({ validate, label, framing, stdin = process.stdin, stdout = process.stdout } = {}) {
   if (!stdin.isTTY) {
     return { key: "", skipped: true };
   }

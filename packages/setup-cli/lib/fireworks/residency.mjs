@@ -94,9 +94,8 @@ function storeAccountResidency(apiKey, residency) {
  * read the policy) or names a region Nexus has no endpoint for (see
  * accountUnsupportedResidency), so callers can keep a cached answer. Pass
  * `accountId` when the key was already verified, to skip a second check.
- * Never throws.
- * `NEXUS_RESIDENCY_LOOKUP=0` turns the lookup off (always null).
- * `NEXUS_TEST_RESIDENCY` answers for specs, which stay offline
+ * Never throws. `NEXUS_RESIDENCY_LOOKUP=0` turns the lookup off (always
+ * null). `NEXUS_TEST_RESIDENCY` answers for specs, which stay offline
  * ("UNAVAILABLE" for a failed lookup).
  * @param {string} apiKey
  * @param {{ timeoutMs?: number, accountId?: string }} [options]
@@ -138,10 +137,9 @@ export async function fetchAccountResidency(apiKey, { timeoutMs = RESIDENCY_FETC
 /**
  * Look up apiKey's account residency, store it, and make it the one inference
  * URLs use in this process. A failed lookup uses the last stored answer for
- * this key. With neither, answers null (unknown) and leaves the process on
- * each harness's recorded residency (see activeAccountResidency), so an
- * unreadable policy never moves a harness off the endpoint it was set up for.
- * Never throws.
+ * this key; with neither, answers null (unknown) and leaves each harness on
+ * its recorded residency (see activeAccountResidency), so an unreadable
+ * policy never moves a harness off its endpoint. Never throws.
  * @param {string} apiKey
  * @param {{ accountId?: string }} [options] see fetchAccountResidency
  * @returns {Promise<Residency | null>}
@@ -151,8 +149,7 @@ export async function refreshAccountResidency(apiKey, { accountId } = {}) {
   // Turned off: unknown, so nothing (not even a cached answer) moves a harness.
   if (process.env.NEXUS_RESIDENCY_LOOKUP === "0") return null;
   const fetched = await fetchAccountResidency(apiKey, { accountId });
-  // A region Nexus can't set up is unknown, and a cached answer must not
-  // stand in for it.
+  // A region Nexus can't set up is unknown; a cached answer must not stand in.
   if (unsupportedResidency) return null;
   if (fetched !== null) {
     storeAccountResidency(apiKey, fetched);
@@ -164,10 +161,7 @@ export async function refreshAccountResidency(apiKey, { accountId } = {}) {
   return cached;
 }
 
-/**
- * The residency the last lookup read that Nexus has no endpoint for (e.g.
- * "EUROPE"), or "".
- */
+/** The residency the last lookup read that Nexus has no endpoint for, or "". */
 export function accountUnsupportedResidency() {
   return unsupportedResidency;
 }
@@ -183,9 +177,8 @@ export function unsupportedResidencyNote(residency) {
  * the one inference URLs use; when it can't be read, keep the residency the
  * harness was set up for. Returns the harness-state patch to save after the
  * config is written (empty when unknown, so the recorded value stays).
- * `onNote` gets one line when the user should know why the endpoint is what
- * it is: a region Nexus can't set up, or an unreadable residency that leaves
- * the global endpoint.
+ * `onNote` gets one line for a region Nexus can't set up, or an unreadable
+ * residency that leaves the global endpoint.
  * @param {string} apiKey
  * @param {string} harnessId
  * @param {string} [home]

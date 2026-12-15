@@ -1,8 +1,8 @@
-import { ensurePrivateParent } from "../../io/private-files.mjs";
+import { ensurePrivateParent, readPrivateFileIfExists } from "../../io/private-files.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { readRawSnapshotIfExists, writeRawSnapshot } from "../../io/raw-snapshot.mjs";
-import { createHash } from "node:crypto";
-import { mkdir, unlink } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import {
@@ -14,17 +14,21 @@ import {
 } from "../../fireworks/model-id.mjs";
 import { isFirerouterModelPattern } from "../../fireworks/model-specs.mjs";
 import { isModelInCatalog } from "../../fireworks/model-access.mjs";
-import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { writeJson } from "../../io/json.mjs";
 import {
   isFireworksShapedKey,
   MISSING_FIREWORKS_API_KEY_MESSAGE,
 } from "../../keys/key-type.mjs";
 import { readRawIfExists } from "../opencode/core.mjs";
-import { parseToml } from "./toml.mjs";
+import { parseToml, tomlString } from "./toml.mjs";
+import { statements } from "./feature-patch.mjs";
 import {
+  duplicateProviderHeaders,
+  isDuplicateProviderHeadersLine,
   patchCodexProviderAuthRaw,
   patchFireconnectRoutingRaw,
   repairDuplicateCodexHttpHeadersRaw,
+  restoreCodexRoutingRaw,
   stripFireconnectRoutingRaw,
 } from "./toml-patch.mjs";
 import {
@@ -52,7 +56,7 @@ import {
   getServerlessCatalogSnapshot,
 } from "../../fireworks/serverless-catalog-cache.mjs";
 import { AZURE_API_KEY_ENV } from "../../fireworks/azure-core.mjs";
-import { mergeFireconnectTelemetryHeaders } from "../../telemetry/request-headers.mjs";
+import { buildFireconnectTelemetryHeaders, hasFireconnectAttributionHeader, mergeFireconnectTelemetryHeaders } from "../../telemetry/request-headers.mjs";
 import {
   ANTHROPIC_BYOK_HEADER,
   NEXUS_PROVIDERS_HEADER,
@@ -63,6 +67,7 @@ import {
 import { activeAccountResidency, fireworksInferenceUrl, isFireworksInferenceUrl } from "../../fireworks/residency.mjs";
 import { canInstallCodexPet, codexPetDir, installCodexPet, removeCodexPet, selectsCodexPet } from "./pet-patch.mjs";
 import {
+  CODEX_CONFIG_MAX_BYTES,
   codexHooksPathFor,
   codexRateHookInstallWarning,
   installCodexRateHookWithStatus,
@@ -71,9 +76,10 @@ import {
   removeCustomCodexRateHooks,
 } from "./rate-hook.mjs";
 import { applyCachedBoostToPet, codexUltrafastCacheWarning } from "./ultrafast.mjs";
+import { readSmallRegularTextNoFollow } from "../../ratings/hook-auth.mjs";
 import { hasCodexUltrafast } from "./ultrafast-patch.mjs";
-import { codexNexusKeyExport, codexUsesKeyExport } from "./key-export.mjs";
-import { FIREWORKS_API_KEY_KEYCHAIN_REF } from "../../config/global-config.mjs";
+import { codexNexusKeyExport, codexUsesKeyExport, isNexusCodexKeyExportArgv } from "./key-export.mjs";
+import { FIREWORKS_API_KEY_KEYCHAIN_REF, readGlobalConfig } from "../../config/global-config.mjs";
 export { printCodexRestartHint } from "../../cli/messages.mjs";
 export { codexUsesKeyExport };
 
@@ -90,7 +96,7 @@ export const CODEX_PROVIDER_TABLE = `model_providers.${CODEX_FIREWORKS_PROVIDER_
 // `status` reports it and `off`/`uninstall` restore the pre-Nexus config.
 export const CODEX_AZURE_PROVIDER_ID = "fireworks-azure";
 export const CODEX_AZURE_PROVIDER_TABLE = `model_providers.${CODEX_AZURE_PROVIDER_ID}`;
-export const CODEX_AZURE_API_KEY_ENV_REF = `{env:${AZURE_API_KEY_ENV}}`;
+const CODEX_AZURE_API_KEY_ENV_REF = `{env:${AZURE_API_KEY_ENV}}`;
 // In ChatGPT-login mode, Codex signs in with ChatGPT and sends that login as
 // Authorization, so the Fireworks key moves to this header. FireRouter can use
 // the ChatGPT login for GPT turns.
@@ -113,8 +119,40 @@ export function codexDataDir(home, dataDir = "") {
   return dataDir || path.join(home, CODEX_DATA_RELATIVE_DIR);
 }
 
-export function codexCatalogPath(home, catalogPath = "") {
-  return catalogPath || path.join(home, CODEX_CATALOG_RELATIVE_PATH);
+export function codexCatalogPath(home, catalogPath = "", configPath = "") {
+  if (catalogPath) return catalogPath;
+  if (!configPath || path.resolve(configPath) === path.resolve(codexConfigPath(home))) {
+    return path.join(home, CODEX_CATALOG_RELATIVE_PATH);
+  }
+  return codexPrivateCatalogPath(configPath);
+}
+
+// Two named configs may even live in the same directory.
+export function codexPrivateCatalogPath(configPath) {
+  return path.resolve(path.dirname(configPath), `fireworks-model-catalog.${configTag(configPath)}.json`);
+}
+
+// Only recognize the two paths we can derive ourselves. Status and updates
+// must never follow a catalog path copied from an arbitrary TOML file.
+export function codexActiveCatalogPath(home, configPath, doc, fallback = codexCatalogPath(home, "", configPath)) {
+  const ref = doc.root.model_catalog_json;
+  if (ref === CODEX_CATALOG_TOML_REF) return codexCatalogPath(home);
+  const isolated = codexPrivateCatalogPath(configPath);
+  return ref === isolated ? isolated : fallback;
+}
+
+function catalogForBackup(home, configPath, catalogPath, backup) {
+  if (!backup.snapshot || !catalogPath) return catalogPath;
+  if (backup.catalogPath === "") return "";
+  if (backup.catalogPath === codexPrivateCatalogPath(configPath)) return backup.catalogPath;
+  if (home && backup.catalogPath === path.resolve(codexCatalogPath(home))) return backup.catalogPath;
+  return catalogPath;
+}
+
+function codexCatalogRef(home, catalogPath) {
+  return home && catalogPath && path.resolve(catalogPath) !== path.resolve(codexCatalogPath(home))
+    ? path.resolve(catalogPath)
+    : CODEX_CATALOG_TOML_REF;
 }
 
 /** A short tag for one Codex config, so files for several `CODEX_HOME`s don't collide. */
@@ -124,6 +162,23 @@ function configTag(configPath) {
 
 export function codexBackupPath(dataDir, configPath) {
   return path.join(dataDir, `config-backup.${configTag(configPath)}.json`);
+}
+
+// Use the same checks at discovery and when actually reading the snapshot.
+// Include the full path below HOME for default and nested custom data dirs.
+export function readCodexBackup(backupPath, home) {
+  const dataDir = path.dirname(path.resolve(backupPath));
+  const relative = home && path.relative(home, dataDir);
+  const root = home && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== ".." ? home : dataDir;
+  const raw = readPrivateFileIfExists(backupPath, { root });
+  if (raw === null) return null;
+  try {
+    const backup = JSON.parse(raw);
+    if (backup && typeof backup === "object" && !Array.isArray(backup)) return backup;
+  } catch {
+    // Do not expose JSON content in parse errors.
+  }
+  throw new Error(`Invalid Codex backup at ${backupPath}.`);
 }
 
 /**
@@ -176,8 +231,8 @@ function readCodexConfigDoc(configPath, raw) {
         // Fall through to removing every Nexus table.
       }
     }
-    const stripped = stripFireconnectRoutingRaw(raw, { stripRootRouting: true });
     try {
+      const stripped = stripFireconnectRoutingRaw(raw, { stripRootRouting: true });
       return { raw: stripped, doc: readTomlDoc(stripped), repair: "stripped" };
     } catch {
       throw new Error(`${configPath} is not valid TOML: ${error.message}. Fix that line, then re-run this command.`);
@@ -266,6 +321,97 @@ export async function codexConfigUsesKeyExport(configPath) {
  */
 export function codexChatgptLoginTable(table) {
   return Boolean(codexChatgptLoginFireworksKey(table)) || codexUsesKeyExport(table);
+}
+
+// A provider ID alone cannot establish that its headers belong to Fireworks.
+export function codexGatewayTable(doc, destination = "") {
+  const table = doc.tables[CODEX_PROVIDER_TABLE];
+  if (!isFireworksInferenceUrl(table?.base_url, CODEX_FIREWORKS_BASE_URL)) return undefined;
+  if (destination && table.base_url !== destination) return undefined;
+  return table;
+}
+
+// Reading a legacy provider and owning it are different decisions. A user can
+// configure the same inference URL, env_key or bearer without ever running Nexus.
+function ownsCodexGateway(doc) {
+  const table = codexGatewayTable(doc);
+  if (!table) return false;
+  if (codexUsesKeyExport(table) || hasFireconnectAttributionHeader(table.http_headers)) return true;
+  const nexusFooter = doc.tables.tui?.status_line_provider?.server === "fireworks-nexus"
+    && doc.tables["mcp_servers.fireworks-nexus"];
+  return Boolean(isManagedProviderTable(table) && (doc.root.model_catalog_json === CODEX_CATALOG_TOML_REF || nexusFooter));
+}
+
+// A URL edit cannot make an existing Nexus credential safe to leave behind.
+// Recognize the installation separately from the stricter header reuse check.
+function disconnectCodexGateway(doc, hasBackup = false) {
+  const provider = doc.tables[CODEX_PROVIDER_TABLE];
+  return ownsCodexGateway(doc) || Boolean(provider && (
+    codexNexusKeyExport(provider)
+    || (codexChatgptLoginTable(provider) && hasFireconnectAttributionHeader(provider.http_headers))
+    || (hasBackup && codexGatewayTable(doc) && codexChatgptLoginTable(provider))
+  ));
+}
+
+export function ownsCodexRouting(doc) {
+  return fireconnectManagedVariant(doc) === "azure"
+    || (doc.root.model_provider === CODEX_FIREWORKS_PROVIDER_ID && ownsCodexGateway(doc));
+}
+
+/**
+ * Whether the Fireworks routing in the Codex config at `configPath` is
+ * Nexus's: Nexus holds a backup of that config, or the config carries
+ * Nexus's own markers (ownsCodexRouting). A personal `fireworks-ai` provider
+ * with the same URL and key style has neither, so key sync, upgrades and
+ * the auto picker leave it alone. Only Nexus writes the backup file, so one
+ * that exists but cannot be read still counts. Never throws.
+ * @param {{ root: Record<string, unknown>, tables: Record<string, Record<string, unknown>> }} doc
+ * @param {{ configPath: string, dataDir?: string, home?: string }} paths
+ */
+export function nexusOwnsCodexFireworks(doc, paths) {
+  return fireconnectManagedVariant(doc) === "fireworks" && (ownsCodexRouting(doc) || hasCodexBackup(paths));
+}
+
+/**
+ * Whether Nexus holds a backup of the Codex config at `configPath`. Only
+ * Nexus writes that file, so one that exists but cannot be read counts.
+ * Never throws.
+ * @param {{ configPath: string, dataDir?: string, home?: string }} paths
+ */
+export function hasCodexBackup({ configPath, dataDir = "", home = "" }) {
+  if (!configPath || (!dataDir && !home)) return false;
+  try {
+    return readCodexBackup(codexBackupPath(codexDataDir(home, dataDir), configPath), home)?.snapshot !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * {@link nexusOwnsCodexFireworks} for a config.toml that only parses once
+ * Nexus's tables are removed (a "stripped" repair), so its markers are gone
+ * from the parsed result: Nexus's backup, or Nexus's attribution header or
+ * key-export command in any one statement of the raw file. Statements, not
+ * lines, so an example inside a multiline string stays data. Never throws.
+ * @param {string} raw the file as read, before the repair
+ * @param {{ configPath: string, dataDir?: string, home?: string }} paths
+ */
+export function nexusOwnsUnparsedCodexConfig(raw, paths) {
+  if (hasCodexBackup(paths)) return true;
+  // The same headers line the stripped repair skips: read its pairs instead.
+  const skipped = [];
+  const recoverAssignment = (header, line, error) => (
+    isDuplicateProviderHeadersLine(header, line, error) && skipped.push(line) > 0
+  );
+  try {
+    return statements(String(raw ?? ""), { recoverAssignment }).some(({ doc }) => (
+      [doc.root, ...Object.values(doc.tables)].some((value) => (
+        hasFireconnectAttributionHeader(value) || isNexusCodexKeyExportArgv(value)
+      ))
+    )) || skipped.some((line) => hasFireconnectAttributionHeader(duplicateProviderHeaders(line)));
+  } catch {
+    return false;
+  }
 }
 
 function isManagedProviderTable(table) {
@@ -417,10 +563,7 @@ export function codexProviderStatus(doc) {
   if (variant) {
     return variant;
   }
-  if (doc.tables[CODEX_PROVIDER_TABLE]
-    || doc.tables[CODEX_AZURE_PROVIDER_TABLE]
-    || doc.root.model_provider === CODEX_FIREWORKS_PROVIDER_ID
-    || doc.root.model_provider === CODEX_AZURE_PROVIDER_ID) {
+  if (doc.root.model_provider && doc.root.model_provider !== "openai") {
     return "custom";
   }
   return "default";
@@ -448,37 +591,46 @@ function backupContainsManagedRouting(backup) {
   return backup.snapshot !== undefined
     && backup.snapshot.existed
     && backup.snapshot.raw.trim()
-    && fireconnectManaged(readTomlDoc(backup.snapshot.raw));
+    && ownsCodexRouting(readTomlDoc(backup.snapshot.raw));
 }
 
-export function snapshotReferencesFireworksCatalog(raw) {
-  if (!raw.trim()) {
-    return false;
-  }
+export function snapshotReferencesFireworksCatalog(raw, catalogRef = CODEX_CATALOG_TOML_REF) {
+  if (!raw.trim()) return false;
   const ref = readTomlDoc(raw).root.model_catalog_json;
-  return typeof ref === "string" && ref.trim() === CODEX_CATALOG_TOML_REF;
+  if (typeof ref !== "string") return false;
+  return ref.trim() === catalogRef || (ref === CODEX_CATALOG_TOML_REF
+    && path.isAbsolute(catalogRef) && catalogRef.endsWith(path.sep + path.normalize(CODEX_CATALOG_RELATIVE_PATH)));
 }
 
-/**
- * Whether the default Codex config beside this catalog still references it.
- * @param {string} catalogPath
- * @param {string} configPath the config being turned off
- * @returns {Promise<boolean>}
- */
-async function catalogReferencedByOtherConfig(catalogPath, configPath) {
+// Include custom configs written before per-config pickers. Never try to
+// read a pipe, or remove the file when a peer config cannot be checked.
+async function catalogReferencedByOtherConfig(catalogPath, configPath, home) {
   if (!catalogPath || !configPath) return false;
-  const defaultConfig = path.join(path.dirname(catalogPath), "config.toml");
-  if (path.resolve(configPath) === path.resolve(defaultConfig)) return false;
+  const shared = !home || path.resolve(catalogPath) === path.resolve(codexCatalogPath(home));
   try {
-    const sibling = await readRawIfExists(defaultConfig);
-    return sibling.existed && snapshotReferencesFireworksCatalog(sibling.raw);
+    let configs = [path.join(path.dirname(catalogPath), "config.toml")];
+    if (home) {
+      const { connectedConfigFiles } = await import("../../keys/sync.mjs");
+      const { harnesses } = await readGlobalConfig(home);
+      configs = await connectedConfigFiles(home, "codex", harnesses.codex?.customPaths);
+    }
+    for (const peer of configs) {
+      if (path.resolve(peer) === path.resolve(configPath)) continue;
+      const file = await readSmallRegularTextNoFollow(peer, CODEX_CONFIG_MAX_BYTES);
+      if (file.status === "missing") continue;
+      if (file.status !== "ok") return true;
+      const ref = readTomlDoc(file.content).root.model_catalog_json;
+      if (shared && ref === CODEX_CATALOG_TOML_REF) return true;
+      if (typeof ref === "string" && path.resolve(path.dirname(peer), ref) === path.resolve(catalogPath)) return true;
+    }
+    return false;
   } catch {
     return true;
   }
 }
 
-async function unlinkCatalogIfExists(catalogPath, configPath = "") {
-  if (!catalogPath || await catalogReferencedByOtherConfig(catalogPath, configPath)) {
+async function unlinkCatalogIfExists(catalogPath, configPath, home) {
+  if (!catalogPath || await catalogReferencedByOtherConfig(catalogPath, configPath, home)) {
     return;
   }
   try {
@@ -490,12 +642,51 @@ async function unlinkCatalogIfExists(catalogPath, configPath = "") {
   }
 }
 
-/**
- * @param {{ snapshot: import("../../io/raw-snapshot.mjs").RawSnapshot, catalogSnapshot?: import("../../io/raw-snapshot.mjs").RawSnapshot, catalogPath?: string }} backup
- * @param {string} configPath
- * @param {string} backupPath
- */
-async function restoreConfigFromBackup(backup, configPath, backupPath, catalogPath = "") {
+// A legacy peer may still depend on the exact bytes of the live picker.
+// Keep the user's original beside it, reconnecting their own config to
+// the recovered copy without rewriting the peer or consuming its backup.
+async function prepareCatalogRestore(catalogPath, saved, backup, configPath, home) {
+  if (!saved || !catalogPath) return;
+  if (!await catalogReferencedByOtherConfig(catalogPath, configPath, home)) {
+    // Keep the active picker intact if the config write fails.
+    return () => saved.existed ? writeRawSnapshot(catalogPath, saved)
+      : unlinkCatalogIfExists(catalogPath, configPath, home);
+  }
+  if (!saved.existed) return;
+  const recovered = path.resolve(path.dirname(catalogPath), `recovered-model-catalog.${randomUUID()}.json`);
+  await mkdir(path.dirname(recovered), { recursive: true });
+  await writeFile(recovered, saved.raw, { flag: "wx", mode: 0o600 });
+  const original = backup.snapshot;
+  const ref = readTomlDoc(original.raw).root.model_catalog_json;
+  if ((ref === CODEX_CATALOG_TOML_REF && (!home || path.resolve(catalogPath) === path.resolve(codexCatalogPath(home))))
+    || (typeof ref === "string" && path.resolve(path.dirname(configPath), ref) === path.resolve(catalogPath))) {
+    const parts = statements(original.raw);
+    for (const part of parts) {
+      if (part.header) break;
+      if (Object.hasOwn(part.doc.root, "model_catalog_json")) {
+        part.raw = `model_catalog_json = ${tomlString(recovered)}\n`;
+        break;
+      }
+    }
+    const raw = parts.map((part) => part.raw).join("");
+    if (readTomlDoc(raw).root.model_catalog_json !== recovered) {
+      throw new Error("Couldn't reconnect the original Codex model catalog. The backup has been retained.");
+    }
+    backup.snapshot = { ...original, raw };
+  }
+  console.warn(`Another Codex profile may still use the shared picker. Restored the original model catalog to ${JSON.stringify(recovered)}.`);
+}
+
+async function restoreConfigFromBackup(backup, configPath, backupPath, catalogPath, home) {
+  if (backup.catalogSnapshot && catalogPath && backup.catalogPath !== path.resolve(catalogPath)) {
+    throw new Error(
+      `Codex backup was taken for catalog ${backup.catalogPath}, not ${catalogPath}; refusing to restore.`,
+    );
+  }
+  const restoreShared = home && catalogPath === codexPrivateCatalogPath(configPath)
+    ? await prepareCatalogRestore(codexCatalogPath(home), backup.sharedCatalogSnapshot, backup, configPath, home)
+    : undefined;
+  const restorePicker = await prepareCatalogRestore(catalogPath, backup.catalogSnapshot, backup, configPath, home);
   if (backup.snapshot.existed) {
     await writeRawSnapshot(configPath, backup.snapshot);
   } else {
@@ -507,29 +698,26 @@ async function restoreConfigFromBackup(backup, configPath, backupPath, catalogPa
       }
     }
   }
-  if (backup.catalogSnapshot && catalogPath && !await catalogReferencedByOtherConfig(catalogPath, configPath)) {
-    if (backup.catalogPath !== path.resolve(catalogPath)) {
-      throw new Error(
-        `Codex backup was taken for catalog ${backup.catalogPath}, not ${catalogPath}; refusing to restore.`,
-      );
-    }
-    if (backup.catalogSnapshot.existed) {
-      await writeRawSnapshot(catalogPath, backup.catalogSnapshot);
-    } else {
-      await unlink(catalogPath).catch((error) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-    }
-  }
+  await restoreShared?.();
+  await restorePicker?.();
   await unlink(backupPath);
 }
 
 /**
  * @param {string} configPath
  * @param {string} raw
+ * @param {ReturnType<typeof readTomlDoc>} doc
+ * @param {boolean} repaired
+ * @param {string} catalogPath
  */
-async function stripManagedRoutingFromConfig(configPath, raw) {
-  const stripped = stripFireconnectRoutingRaw(raw, { stripRootRouting: true });
+async function stripManagedRoutingFromConfig(configPath, raw, doc, repaired, catalogPath) {
+  const stripped = repaired ? stripFireconnectRoutingRaw(raw, { stripRootRouting: true })
+    : restoreCodexRoutingRaw("", raw, {
+      catalogPath,
+      gatewayOwned: disconnectCodexGateway(doc),
+      backupFree: true,
+      azureOwned: fireconnectManagedVariant(doc) === "azure",
+    });
   if (stripped !== raw) {
     await writeCodexConfig(configPath, stripped);
     return true;
@@ -602,11 +790,16 @@ export function codexGatewayBaseUrl() {
   return fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, activeAccountResidency("codex"));
 }
 
-async function readCodexSelection({ configPath, catalogPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget }) {
+async function readCodexSelection({ home, configPath, catalogPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget }) {
   const original = await readRawSnapshotIfExists(configPath);
   const { raw: currentRaw, doc } = readCodexConfigDoc(configPath, original.raw);
   const snapshot = { ...original, raw: currentRaw };
-  const referencesManagedCatalog = catalogPath && snapshotReferencesFireworksCatalog(snapshot.raw);
+  // A live picker can predate per-profile catalogs. Only follow the two
+  // paths derived from the home and profile, even if the backup is gone.
+  if (home && catalogPath && (fireconnectManaged(doc) || disconnectCodexGateway(doc))) {
+    catalogPath = codexActiveCatalogPath(home, configPath, doc, catalogPath);
+  }
+  const referencesManagedCatalog = catalogPath && snapshotReferencesFireworksCatalog(snapshot.raw, codexCatalogRef(home, catalogPath));
   const { exists: hasManagedCatalogFile, catalog: managedCatalog, unreadable: managedCatalogUnreadable } = referencesManagedCatalog
     ? await readManagedCodexCatalog(catalogPath).catch((error) => {
       if (fireconnectManaged(doc) && ["EACCES", "EPERM", "EISDIR", "ENOTDIR"].includes(error.code)) {
@@ -648,7 +841,7 @@ async function readCodexSelection({ configPath, catalogPath, catalogAvailable, c
   if (exclusionReason) {
     throw new Error(exclusionReason);
   }
-  return { doc, snapshot, originalRaw: original.raw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog, managedModels,
+  return { doc, snapshot, sourceCatalogPath: catalogPath, originalRaw: original.raw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog, managedModels,
     managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection };
 }
 
@@ -666,13 +859,12 @@ export async function enableCodexFireworks({
   home = "",
   apiKey,
   effectiveApiKey = "",
-  apiKeyFromFlag = false,
   modelId,
   catalogPath = "",
   catalog = null,
   catalogSnapshot = null,
   catalogAvailable = false,
-  telemetryHeaders = {},
+  telemetryHeaders = buildFireconnectTelemetryHeaders("codex"),
   anthropicKey = "",
   ultrafast = null,
   keyExport = null,
@@ -689,16 +881,30 @@ export async function enableCodexFireworks({
 
   // Explicit selections can be rejected before waiting for Codex to quit.
   // Do not reuse that preflight state: Codex can save settings as it exits.
-  const selectionOptions = { configPath, catalogPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget };
-  if (beforeWrite && modelId) await readCodexSelection(selectionOptions);
+  const backupPath = codexBackupPath(dataDir, configPath);
+  const selectionOptions = { home, configPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget };
+  if (beforeWrite && modelId) {
+    const picker = catalogForBackup(home, configPath, catalogPath, readCodexBackup(backupPath, home) ?? {});
+    await readCodexSelection({ ...selectionOptions, catalogPath: picker });
+  }
   await beforeWrite?.();
-  const { doc, snapshot, originalRaw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog, managedModels,
-    managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection } = await readCodexSelection(selectionOptions);
+  const existingBackup = readCodexBackup(backupPath, home) ?? {};
+  const { doc, snapshot, sourceCatalogPath, originalRaw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog,
+    managedModels, managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection } = await readCodexSelection({
+    ...selectionOptions, catalogPath: catalogForBackup(home, configPath, catalogPath, existingBackup),
+  });
+  // Read an old shared picker for model continuity, but never rebuild it
+  // in place while another profile uses it. Leave the peer's config alone.
+  const isolate = home && sourceCatalogPath && path.resolve(sourceCatalogPath) === path.resolve(codexCatalogPath(home))
+    && await catalogReferencedByOtherConfig(sourceCatalogPath, configPath, home);
+  catalogPath = isolate ? codexPrivateCatalogPath(configPath) : sourceCatalogPath;
+  const catalogRef = codexCatalogRef(home, catalogPath);
   if (resolveConfigOptions) {
     ({ anthropicKey, ultrafast, keyExport } = await resolveConfigOptions(doc, snapshot.raw));
   }
 
-  const providerTable = doc.tables[CODEX_PROVIDER_TABLE] ?? {};
+  const baseUrl = codexGatewayBaseUrl();
+  const providerTable = codexGatewayTable(doc, baseUrl) ?? {};
   // Codex's own sign-in pays for GPT turns, so an OpenAI key never rides
   // along. An Anthropic key (saved with `nexus auto`, or already in this
   // table) does, for Claude turns.
@@ -716,7 +922,7 @@ export async function enableCodexFireworks({
   };
   const routing = {
     providerId: CODEX_FIREWORKS_PROVIDER_ID,
-    baseUrl: codexGatewayBaseUrl(),
+    baseUrl,
     modelId: codexModelSlug(storedModel),
     apiKey: resolvedEffective,
     literalAuth: true,
@@ -727,9 +933,11 @@ export async function enableCodexFireworks({
       ? withoutHeaders(httpHeaders, [CODEX_CHATGPT_FIREWORKS_KEY_HEADER])
       : withChatgptLoginFireworksKey(httpHeaders, resolvedEffective),
     keyExport,
+    // Either way Nexus supplies the key header, so an env copy of it would
+    // send a second, possibly stale, key.
     envHttpHeaders: withoutHeaders(
       providerTable.env_http_headers,
-      keyExport ? [...CODEX_REBUILT_HEADERS, CODEX_CHATGPT_FIREWORKS_KEY_HEADER] : CODEX_REBUILT_HEADERS,
+      [...CODEX_REBUILT_HEADERS, CODEX_CHATGPT_FIREWORKS_KEY_HEADER],
     ),
     pet: canInstallCodexPet(configPath),
   };
@@ -742,26 +950,47 @@ export async function enableCodexFireworks({
   // nothing behind for `off` to restore.
   assertCodexConfigWritable(
     configPath,
-    patchFireconnectRoutingRaw(snapshot.raw, { ...routing, catalogPath: CODEX_CATALOG_TOML_REF }),
+    patchFireconnectRoutingRaw(snapshot.raw, { ...routing, catalogPath: catalogRef }),
   );
-  const backupPath = codexBackupPath(dataDir, configPath);
-  const hasBackup = (await readJsonIfExists(backupPath)).snapshot !== undefined;
+  const hasBackup = existingBackup.snapshot !== undefined;
   // Only snapshot pre-Fireconnect config. If routing is already active but the
   // backup file is gone, the original cannot be recovered — re-on must not
   // snapshot the Fireworks config or off would restore routing.
-  const shouldSnapshot = !hasBackup && !fireconnectManaged(doc);
+  const shouldSnapshot = !hasBackup && !ownsCodexRouting(doc);
 
   if (shouldSnapshot) {
-    const catalogSnapshot = catalogPath
+    // When the backup is gone after a manual switch, the dormant picker
+    // belongs to the routing we strip from the new snapshot. Preserve an
+    // unrelated file at the destination, including an isolation target.
+    const stripDormant = disconnectCodexGateway(doc);
+    const dormantPicker = stripDormant && referencesManagedCatalog && !isolate;
+    const catalogSnapshot = catalogPath && !dormantPicker
       ? await readRawSnapshotIfExists(catalogPath)
       : { existed: false, raw: "" };
     ensurePrivateParent(backupPath);
     await writeJson(backupPath, {
       configPath: path.resolve(configPath),
-      snapshot,
+      // A user can switch providers while Nexus is on and lose the backup.
+      // Keep their new selection without snapshotting a dormant key or picker.
+      lastWrittenModel: routing.modelId,
+      snapshot: stripDormant
+        ? { ...snapshot, raw: restoreCodexRoutingRaw("", snapshot.raw, { gatewayOwned: true, catalogPath }) }
+        : snapshot,
       catalogPath: catalogPath ? path.resolve(catalogPath) : "",
       catalogSnapshot,
     }, { mode: 0o600 });
+  }
+
+  // Match the last pin written by Nexus. A model the user picked along
+  // with a new provider takes precedence when disconnecting.
+  if (hasBackup && (isolate || existingBackup.lastWrittenModel !== routing.modelId)) {
+    assertBackupMatchesConfig(existingBackup, configPath, backupPath);
+    if (isolate) {
+      existingBackup.sharedCatalogSnapshot = existingBackup.catalogSnapshot;
+      existingBackup.catalogPath = catalogPath;
+      existingBackup.catalogSnapshot = await readRawSnapshotIfExists(catalogPath);
+    }
+    await writeJson(backupPath, { ...existingBackup, lastWrittenModel: routing.modelId }, { mode: 0o600 });
   }
 
   // FireRouter rows only survive when the selection itself is a FireRouter
@@ -805,7 +1034,7 @@ export async function enableCodexFireworks({
       catalogToWrite = nextCatalog;
     }
     if (codexCatalogContainsModel(nextCatalog, storedModel)) {
-      effectiveCatalogPath = CODEX_CATALOG_TOML_REF;
+      effectiveCatalogPath = catalogRef;
       catalogWritten = true;
     }
     catalogModelsWritten = nextCatalog.models.map((entry) => entry.slug).filter(Boolean).map(codexModelRef);
@@ -821,13 +1050,15 @@ export async function enableCodexFireworks({
       catalogToWrite = nextCatalog;
     }
     if (codexCatalogContainsModel(nextCatalog, storedModel)) {
-      effectiveCatalogPath = CODEX_CATALOG_TOML_REF;
+      effectiveCatalogPath = catalogRef;
     }
   }
 
-  const nextCatalogPath = unverifiedSelection && referencesManagedCatalog ? CODEX_CATALOG_TOML_REF : effectiveCatalogPath;
+  // An unchanged picker still needs to exist at its new destination.
+  if (isolate && managedCatalog && !catalogToWrite) catalogToWrite = managedCatalog;
+  const nextCatalogPath = unverifiedSelection && referencesManagedCatalog ? catalogRef : effectiveCatalogPath;
   const nextRaw = patchFireconnectRoutingRaw(snapshot.raw, { ...routing, catalogPath: nextCatalogPath });
-  const switchingFromPrunedRow = catalogToWrite && currentGatewayModel && currentGatewayModel !== storedModel
+  const switchingFromPrunedRow = !isolate && catalogToWrite && currentGatewayModel && currentGatewayModel !== storedModel
     && managedModels.some((row) => codexModelRef(row?.slug) === currentGatewayModel && isUnverifiedCodexSignInRow(row))
     && !codexCatalogContainsModel(catalogToWrite, currentGatewayModel);
   if (switchingFromPrunedRow) {
@@ -966,10 +1197,11 @@ export async function enableCodexFireworks({
 /**
  * Re-bake the gateway `[model_providers.fireworks-ai]` auth after a `login`/rotation.
  * Converts legacy env-reference auth to a literal. Azure (`fireworks-azure`) is skipped.
- * @param {{ configPath: string, fireworksKey: string }} opts
+ * A personal `fireworks-ai` provider (no Nexus backup or markers) is left alone.
+ * @param {{ configPath: string, fireworksKey: string, dataDir?: string, home?: string }} opts
  * @returns {Promise<boolean>}
  */
-export async function refreshCodexGatewayKey({ configPath, fireworksKey }) {
+export async function refreshCodexGatewayKey({ configPath, fireworksKey, dataDir = "", home = "" }) {
   const key = fireworksKey?.trim();
   if (!key) return false;
   const snapshot = await readRawIfExists(configPath);
@@ -977,6 +1209,9 @@ export async function refreshCodexGatewayKey({ configPath, fireworksKey }) {
     return false;
   }
   const { raw, doc, repair } = readCodexConfigDocForPatch(configPath, snapshot.raw);
+  if (!nexusOwnsCodexFireworks(doc, { configPath, dataDir, home })) {
+    return false;
+  }
   const nextRaw = refreshedCodexGatewayKeyRaw(raw, doc, key);
   if (nextRaw === null && !repair) {
     return false;
@@ -1024,20 +1259,24 @@ function refreshedCodexGatewayKeyRaw(raw, doc, key) {
 /**
  * Remove the named provider-key headers from the gateway provider's
  * `http_headers` in config.toml, keeping the Fireworks key and every other
- * header. False when none was present or Codex isn't on the gateway.
- * @param {{ configPath: string, headerNames: string[] }} opts
+ * header. An inactive Nexus table can supply a key again on the next `on`.
+ * @param {{ configPath: string, headerNames: string[], hasBackup?: boolean }} opts
  * @returns {Promise<boolean>}
  */
-export async function removeCodexSavedProviderKeys({ configPath, headerNames }) {
+export async function removeCodexSavedProviderKeys({ configPath, headerNames, hasBackup = false }) {
   const snapshot = await readRawIfExists(configPath);
   if (!snapshot.existed || !snapshot.raw.trim()) {
     return false;
   }
   const { raw, doc, repair } = readCodexConfigDocForPatch(configPath, snapshot.raw);
   const provider = doc.tables[CODEX_PROVIDER_TABLE];
-  const headers = fireconnectManagedVariant(doc) === "fireworks" && codexChatgptLoginTable(provider)
-    ? omitHeaders(provider.http_headers, headerNames)
-    : null;
+  const headers = omitHeaders(provider?.http_headers, headerNames);
+  if (!codexGatewayTable(doc) || !codexChatgptLoginTable(provider) || (!hasBackup && !ownsCodexGateway(doc))) {
+    // The sweep reports the path for manual cleanup. A provider that was
+    // replaced may belong to the user, even if its name is unchanged.
+    if (headers) throw new Error("Cannot safely remove provider headers from an unverified Codex provider.");
+    return false;
+  }
   if (!headers) {
     if (repair) {
       await writeCodexConfig(configPath, raw, { mode: 0o600 });
@@ -1051,26 +1290,31 @@ export async function removeCodexSavedProviderKeys({ configPath, headerNames }) 
     httpHeaders: headers,
     keyExport: codexNexusKeyExport(provider),
   });
+  // Verify the requested headers are gone before reporting a successful unset.
+  if (omitHeaders(readTomlDoc(nextRaw).tables[CODEX_PROVIDER_TABLE]?.http_headers, headerNames)) {
+    throw new Error("The Codex config still contains the requested provider headers.");
+  }
   await writeCodexConfig(configPath, nextRaw, { mode: 0o600 });
   return true;
 }
 
-export async function disableCodexFireworks({ configPath, dataDir, catalogPath = "", wasEnabled = false }) {
+export async function disableCodexFireworks({ configPath, dataDir, home = "", catalogPath = "" }) {
   // Sidecar assets first: a disable that stops after restoring the config would
   // leave Codex unrouted, and `off` / `uninstall` would never come back for them.
   await removeCodexPet(configPath);
   await removeCodexRateHook(configPath, { dataDir });
   const backupPath = codexBackupPath(dataDir, configPath);
-  const backup = await readJsonIfExists(backupPath);
+  const backup = readCodexBackup(backupPath, home) ?? {};
   const snapshot = await readRawIfExists(configPath);
-  const { raw: currentRaw, doc } = readCodexConfigDoc(configPath, snapshot.raw);
+  const { raw: currentRaw, doc, repair } = readCodexConfigDoc(configPath, snapshot.raw);
   const repaired = currentRaw !== snapshot.raw;
   const hasBackup = backup.snapshot !== undefined;
+  catalogPath = hasBackup ? catalogForBackup(home, configPath, catalogPath, backup)
+    : catalogPath && codexActiveCatalogPath(home, configPath, doc, catalogPath);
+  const catalogRef = codexCatalogRef(home, catalogPath);
 
-  if (!wasEnabled && !hasBackup && !repaired && !fireconnectManaged(doc)) {
-    if (catalogPath && !snapshotReferencesFireworksCatalog(currentRaw)) {
-      await unlinkCatalogIfExists(catalogPath, configPath);
-    }
+  // The selected endpoint alone cannot prove ownership.
+  if (!hasBackup && !repaired && !disconnectCodexGateway(doc) && fireconnectManagedVariant(doc) !== "azure") {
     return "noop";
   }
 
@@ -1080,23 +1324,40 @@ export async function disableCodexFireworks({ configPath, dataDir, catalogPath =
     if (backupContainsManagedRouting(backup)) {
       await unlink(backupPath);
     } else {
-      await restoreConfigFromBackup(backup, configPath, backupPath, catalogPath);
-      if (!backup.catalogSnapshot && !snapshotReferencesFireworksCatalog(backup.snapshot.raw)) {
-        await unlinkCatalogIfExists(catalogPath, configPath);
+      if (snapshot.existed) {
+        const original = backup.snapshot;
+        const originalRaw = original.existed ? original.raw : "";
+        const restored = restoreCodexRoutingRaw(originalRaw, currentRaw, {
+          gatewayOwned: disconnectCodexGateway(doc, true),
+          lastWrittenModel: backup.lastWrittenModel,
+          strippedRepair: repair === "stripped",
+          backupFree: false,
+          azureOwned: fireconnectManagedVariant(doc) === "azure",
+          catalogPath: backup.catalogPath,
+        });
+        if (restored !== originalRaw) {
+          assertCodexConfigWritable(configPath, restored);
+          // Keep newly written settings private, even when the old file was shared.
+          backup.snapshot = { existed: true, raw: restored, mode: 0o600 };
+        }
+      }
+      await restoreConfigFromBackup(backup, configPath, backupPath, catalogPath, home);
+      if (!backup.catalogSnapshot && !snapshotReferencesFireworksCatalog(backup.snapshot.raw, catalogRef)) {
+        await unlinkCatalogIfExists(catalogPath, configPath, home);
       }
       return "restored";
     }
   }
 
   if (!snapshot.existed) {
-    await unlinkCatalogIfExists(catalogPath, configPath);
+    await unlinkCatalogIfExists(catalogPath, configPath, home);
     return "noop";
   }
 
-  const stripped = await stripManagedRoutingFromConfig(configPath, snapshot.raw);
+  const stripped = await stripManagedRoutingFromConfig(configPath, snapshot.raw, doc, repaired, catalogPath);
   const currentSnapshot = stripped ? await readRawIfExists(configPath) : snapshot;
-  if (!snapshotReferencesFireworksCatalog(currentSnapshot.raw)) {
-    await unlinkCatalogIfExists(catalogPath, configPath);
+  if (!snapshotReferencesFireworksCatalog(currentSnapshot.raw, catalogRef)) {
+    await unlinkCatalogIfExists(catalogPath, configPath, home);
   }
   return stripped ? "stripped" : "noop";
 }
@@ -1104,8 +1365,8 @@ export async function disableCodexFireworks({ configPath, dataDir, catalogPath =
 export async function readCodexTomlIfExists(configPath) {
   const snapshot = await readRawIfExists(configPath);
   if (!snapshot.existed || !snapshot.raw.trim()) {
-    return { existed: false, doc: emptyTomlDoc(), repaired: false };
+    return { existed: false, doc: emptyTomlDoc(), repaired: false, repair: null };
   }
-  const { raw, doc } = readCodexConfigDoc(configPath, snapshot.raw);
-  return { existed: true, doc, raw, repaired: raw !== snapshot.raw };
+  const { raw, doc, repair } = readCodexConfigDoc(configPath, snapshot.raw);
+  return { existed: true, doc, raw, repaired: raw !== snapshot.raw, repair };
 }

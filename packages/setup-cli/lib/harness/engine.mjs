@@ -44,10 +44,9 @@ import { defineHarness } from "./types.mjs";
 import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.mjs";
 
 /**
- * A HarnessProfile is the small, mostly-declarative description of a harness.
- * The engine owns the shared `on`/`off` command orchestration
- * so a new step in a flow is one edit here, not one per harness. Harness-specific
- * config-format work stays in the profile's hook functions.
+ * The mostly-declarative description of a harness. The engine owns the shared
+ * `on`/`off` orchestration, so a new step in a flow is one edit here, not one
+ * per harness; config-format work stays in the profile's hook functions.
  *
  * @typedef {Object} HarnessProfile
  * @property {import("./id.mjs").HarnessId} id
@@ -110,8 +109,8 @@ import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.m
 /**
  * Generic `<harness> on`: resolve the key, decide the model (explicit
  * `--model` or the harness default), build BYOK headers, write the provider
- * enabled flag, reconcile the shell env hook when needed, and print the standard success
- * output. Azure mode delegates to the profile's own handler unchanged.
+ * enabled flag, reconcile the shell env hook when needed, and print the
+ * standard success output. Azure mode goes through {@link engineAzureOn}.
  * @param {HarnessProfile} profile
  * @param {import("./types.mjs").HarnessContext} ctx
  */
@@ -153,11 +152,10 @@ export async function engineOn(profile, ctx) {
     await assertRequestedModelServable(modelId, { apiKey: effectiveKey });
   }
 
-  // The `auto` router's provider scope (`nexus auto`) is a static header
-  // like telemetry: it rides whichever header channel the harness has
-  // (BYOK headers for value harnesses, telemetry headers for the rest).
-  // The gateway honors it only for `auto`, so it is safe on the provider
-  // for in-session model switching. Unset = no header (default scope).
+  // The `auto` router's provider scope (`nexus auto`) is a static header:
+  // it rides the harness's header channel (BYOK headers for value harnesses,
+  // telemetry headers for the rest). The gateway honors it only for `auto`,
+  // so in-session model switching is safe. Unset = no header.
   const autoHeaders = nexusProvidersHeaders(
     (await readGlobalConfig(ctx.home)).auto.providers,
   );
@@ -259,7 +257,7 @@ export async function engineOn(profile, ctx) {
  * @param {string} apiKey
  * @returns {Promise<string>}
  */
-export async function offerAllowedModelForBlockedSelection(profile, ctx, apiKey) {
+async function offerAllowedModelForBlockedSelection(profile, ctx, apiKey) {
   if (typeof profile.configuredModels !== "function") {
     return "";
   }
@@ -435,18 +433,13 @@ async function resolveOnKey(profile, ctx, paths) {
 /**
  * Is this harness currently routed through Fireworks/Azure?
  *
- * The harness's own config is the source of truth: `providerStatus` reads it
- * directly, so it reflects reality even when Nexus's `enabled` flag has
- * drifted (older CLI versions, adapters that didn't maintain it, a lost or
- * reinstalled `~/.nexus`). The flag is only a fallback for when that
- * config cannot be read at all.
+ * The harness's own config (`providerStatus`) is the source of truth, since
+ * Nexus's `enabled` flag (`isHarnessEnabled`) can drift (older CLI versions,
+ * a lost or reinstalled `~/.nexus`). The flag is only the fallback when that
+ * config can't be read.
  *
- * This is the single definition of "on" — `off` uses it to choose
- * restore-vs-strip, and `uninstall` uses it to decide which harnesses to
- * restore at all, so the two can never disagree about a harness's state.
- *
- * Named for the real condition rather than the flag: `isHarnessEnabled` reads
- * the flag, this reads the config, and the gap between them is the whole point.
+ * The single definition of "on": `off` uses it to choose restore-vs-strip and
+ * `uninstall` to decide which harnesses to restore, so the two can't disagree.
  *
  * A harness whose own provider looks the same as Nexus's (OpenCode's built-in
  * Fireworks provider) also defines `ownsRouting`: routing counts only when
@@ -509,9 +502,8 @@ async function hasSpecialFile(paths) {
  * shell env hook (unless the harness opts out), and print restored/unchanged.
  * `prepareOff` (stop the IDE) and `restartHintOff` are optional.
  *
- * Pass `ctx.quiet` to suppress the restored/unchanged + restart-hint narration
- * (see below); the outcome is returned either way so a caller that silences the
- * narration can still report what happened.
+ * `ctx.quiet` suppresses the restored/unchanged and restart-hint lines; the
+ * outcome is returned either way.
  * @param {HarnessProfile} profile
  * @param {import("./types.mjs").HarnessContext} ctx
  * @returns {Promise<"restored" | "stripped" | "none">}
@@ -563,10 +555,8 @@ export async function engineOff(profile, ctx) {
   if (profile.envHookOff !== false) {
     await reconcileShellEnvHook(ctx.home);
   }
-  // `ctx.quiet` suppresses the per-harness narration. Used by `uninstall`,
-  // which restores every harness in one run and prints its own checklist plus a
-  // single restart reminder — the per-harness lines would both duplicate that
-  // and interleave with it.
+  // `uninstall` restores every harness in one run and prints its own
+  // checklist and a single restart reminder.
   if (!ctx.quiet) {
     if (outcome === "restored" || outcome === "stripped") {
       printHarnessRestored(profile.id);

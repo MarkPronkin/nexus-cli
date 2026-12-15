@@ -54,7 +54,7 @@ const KNOWN_FLAGS = [
   "--sonnet", "--haiku", "--fable", "--subagent", "--search", "--refresh",
   "--providers", "--reset",
   "--force", "--skip-install-check", "--stored-only",
-  "--last-n", "--plain", "--verbose", "--routing-preference", "--session", "--days",
+  "--last-n", "--plain", "--verbose", "--routing-preference", "--session", "--days", "--nexus-only",
   "--account", "--account-type", "--anthropic", "--openai", "--paste", "--browser", "--no-open", "--signup", "--select-account", "--revoke", "--with-token",
   "--paste-code",
   "--interactive", "--non-interactive", "--client-id", "--client-secret",
@@ -115,6 +115,7 @@ export function createBaseContext() {
     refresh: false,
     session: "",
     days: 0,
+    nexusOnly: false,
     lastN: "",
     verbose: false,
     plain: false,
@@ -296,6 +297,7 @@ export function applyGlobalFlag(ctx, arg, next) {
     case "--session": ctx.session = requireValue(arg, next); return true;
     case "--days": ctx.days = requireDays(arg, next); return true;
     case "--last-n": ctx.lastN = requireValue(arg, next); return true;
+    case "--nexus-only": ctx.nexusOnly = true; return false;
     default: return null;
   }
 }
@@ -361,6 +363,15 @@ function parseFlagsAndPositionals(argv) {
       positional.push(arg);
     }
     // consumed === false → a boolean global flag; already applied.
+  }
+
+  // Only user-facing harness and status requests follow CODEX_HOME. Key
+  // maintenance and uninstall inspect the default and recorded paths separately.
+  // An explicit --home selects a self-contained profile, including for upgrades.
+  const command = positional.length ? resolveHarnessAlias(positional[0]) : "launcher";
+  if (["codex", "status", "harnesses", "launcher"].includes(command)
+    && !appliedFlags.includes("--home") && !ctx.configPath && process.env.CODEX_HOME?.trim()) {
+    ctx.codexHome = process.env.CODEX_HOME;
   }
 
   if (ctx.accountType) {
@@ -465,6 +476,10 @@ export function parseCli(argv) {
   if ((ctx.providersFromFlag || ctx.autoReset) && positional[0] !== "auto") {
     const flag = ctx.providersFromFlag ? "--providers" : "--reset";
     throw new Error(`${flag} applies only to \`nexus auto\`. Run: nexus auto --help`);
+  }
+
+  if (ctx.nexusOnly && !(positional[0] === "claude" && positional[1] === "usage")) {
+    throw new Error("--nexus-only applies only to `nexus claude usage`.");
   }
 
   if ((ctx.anthropicKeyPrompt || ctx.openaiKeyPrompt)

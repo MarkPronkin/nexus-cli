@@ -229,7 +229,9 @@ export const HARNESS_FORWARD_MIGRATIONS = [
     success: "Updated Pi's Fireworks models: Nexus CLI now adds only the models Pi doesn't already know, so Pi's own settings apply to the rest. Restart Pi to pick it up.",
     failure: (error) => (error?.code === "PI_PROJECT_TRUST_REVOKED"
       ? `Pi routing removed: ${error.message}`
-      : "Couldn't update Pi's Nexus CLI setup. Re-run nexus pi on."),
+      : error?.code === "PI_PROJECT_TRUST_FAILED"
+        ? `Pi trust check failed: ${error.message}`
+        : "Couldn't update Pi's Nexus CLI setup. Re-run nexus pi on."),
   },
   {
     run: migratePiExtensionOnUpgrade,
@@ -361,7 +363,7 @@ export async function migrateRetiredRoutingPreferenceNotes(home, options = {}) {
 const NEXUS_AUTO_MOVE_PREFIX = "FireRouter is now Nexus Auto: ";
 
 /** Heading for the per-harness moves off FireRouter, printed once per upgrade. */
-export const NEXUS_AUTO_MOVES_HEADING = "Nexus Auto replaces FireRouter:";
+const NEXUS_AUTO_MOVES_HEADING = "Nexus Auto replaces FireRouter:";
 
 /** @param {string} note */
 export function isNexusAutoMoveNote(note) {

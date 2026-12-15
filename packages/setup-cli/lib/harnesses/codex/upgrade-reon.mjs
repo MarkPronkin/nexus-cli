@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { runHarnessCommand } from "../../cli/commands/harness.mjs";
 import { parseCli } from "../../cli/parse-args.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
@@ -18,13 +19,14 @@ import {
 import {
   CODEX_DEFAULT_MODEL,
   CODEX_PROVIDER_TABLE,
-  codexCatalogPath,
+  codexActiveCatalogPath,
   codexChatgptLoginFireworksKey,
   codexChatgptLoginTable,
   codexConfigPath,
   codexConfigUsesKeyExport,
   codexCurrentModelId,
-  fireconnectManagedVariant,
+  nexusOwnsCodexFireworks,
+  nexusOwnsUnparsedCodexConfig,
   readCodexTomlIfExists,
   snapshotReferencesFireworksCatalog,
 } from "./core.mjs";
@@ -141,12 +143,21 @@ function modelsAddedNote(ids) {
  * @returns {Promise<string>}
  */
 async function codexReonReason(home) {
-  const { doc, raw = "", repaired } = await readCodexTomlIfExists(codexConfigPath(home));
+  const configPath = codexConfigPath(home);
+  const { doc, raw = "", repaired, repair } = await readCodexTomlIfExists(configPath);
+  // A "stripped" repair drops Nexus's tables and their markers from `doc`, so
+  // ownership comes from the backup or the file's own lines.
+  if (repair === "stripped") {
+    const original = await readFile(configPath, "utf8").catch(() => "");
+    return nexusOwnsUnparsedCodexConfig(original, { configPath, home }) ? CODEX_DUPLICATE_KEY_REPAIR_NOTE : "";
+  }
+  // A personal provider with Nexus's provider ID is not Nexus's to re-`on`,
+  // even to repair it.
+  if (!nexusOwnsCodexFireworks(doc, { configPath, home })) {
+    return "";
+  }
   if (repaired) {
     return CODEX_DUPLICATE_KEY_REPAIR_NOTE;
-  }
-  if (fireconnectManagedVariant(doc) !== "fireworks") {
-    return "";
   }
   if (!codexChatgptLoginTable(doc.tables[CODEX_PROVIDER_TABLE])) {
     return CODEX_SIGN_IN_UPGRADE_NOTE;
@@ -179,7 +190,8 @@ async function codexReonReason(home) {
   if (!doc.root.model_catalog_json) {
     return "";
   }
-  const catalog = await readJsonIfExists(codexCatalogPath(home));
+  const catalogPath = codexActiveCatalogPath(home, codexConfigPath(home), doc);
+  const catalog = await readJsonIfExists(catalogPath);
   const models = Array.isArray(catalog?.models) ? catalog.models : [];
   if (models.some((row) => isRetiredModelId(row?.slug ?? ""))) {
     return CODEX_FIREROUTER_MIGRATION_NOTE;
@@ -187,7 +199,7 @@ async function codexReonReason(home) {
   if (models.some((row) => isLegacyCodexAutoSlug(row?.slug))) {
     return CODEX_AUTO_SLUG_NOTE;
   }
-  if (snapshotReferencesFireworksCatalog(raw) && models.some(isUnverifiedCodexSignInRow)) {
+  if (snapshotReferencesFireworksCatalog(raw, catalogPath) && models.some(isUnverifiedCodexSignInRow)) {
     return CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE;
   }
   const missing = missingCodexSignInRows(models);
@@ -200,7 +212,7 @@ async function codexReonReason(home) {
   if (models.some(isStaleCodexAutoLadder)) {
     return CODEX_AUTO_EFFORT_NOTE;
   }
-  if (snapshotReferencesFireworksCatalog(raw) && hasStaleCodexBundledMetadata(models)) {
+  if (snapshotReferencesFireworksCatalog(raw, catalogPath) && hasStaleCodexBundledMetadata(models)) {
     return CODEX_BUNDLED_METADATA_NOTE;
   }
   return models.some(isStaleCodexOpenaiFallbackLadder) ? CODEX_GPT_EFFORT_NOTE : "";

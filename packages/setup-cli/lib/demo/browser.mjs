@@ -162,8 +162,8 @@ export function buildCompareHtml({
   <span class="sub">${escapeHtml(result.promptTitle)} · same prompt, same seed · ${incModel} vs ${fwModel}</span>
 </header>
 <div class="grid">
-  ${panelHtml({ side: "incumbent", label: incumbentLabel, run: inc, callMode: inc.callMode, appHtml: incumbentAppHtml, runnable: incumbentRunnable, fw: false })}
-  ${panelHtml({ side: "fireworks", label: fireworksLabel, run: fw, callMode: fw.callMode, appHtml: fireworksAppHtml, runnable: fireworksRunnable, fw: true })}
+  ${panelHtml({ side: "incumbent", label: incumbentLabel, run: inc, appHtml: incumbentAppHtml, runnable: incumbentRunnable, fw: false })}
+  ${panelHtml({ side: "fireworks", label: fireworksLabel, run: fw, appHtml: fireworksAppHtml, runnable: fireworksRunnable, fw: true })}
 </div>
 <div class="strip">
   ${stripInner}
@@ -179,7 +179,7 @@ export function buildCompareHtml({
 </html>`;
 }
 
-function panelHtml({ side, label, run, callMode, appHtml, runnable, fw }) {
+function panelHtml({ side, label, run, appHtml, runnable, fw }) {
   const sec = formatSeconds(run.seconds);
   const cost = run.cost > 0 || run.ok ? formatUsd(run.cost) : "—";
   const tok = run.outputTokens == null ? "—" : formatTokens(run.outputTokens);

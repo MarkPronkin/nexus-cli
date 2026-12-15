@@ -1,8 +1,8 @@
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
-import { ensurePrivateParent } from "../../io/private-files.mjs";
+import { ensurePrivateParent, writePrivateFileAtomic } from "../../io/private-files.mjs";
 import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, mkdir, open, readdir, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -19,10 +19,12 @@ import {
 import { resolveManagedDisplayName } from "../../fireworks/model-display.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
 import { omitHeaders } from "../../firerouter/core.mjs";
+import { readSmallRegularFile } from "../../harness/owned-asset-dir.mjs";
 import {
   isFireworksShapedKey,
   MISSING_FIREWORKS_API_KEY_MESSAGE,
 } from "../../keys/key-type.mjs";
+import { getLastSecretReadError, getSecretReadOnly } from "../../keys/secret-store.mjs";
 import { readRawIfExists } from "../opencode/core.mjs";
 import {
   AZURE_API_KEY_ENV,
@@ -47,7 +49,7 @@ import { catalogWithAutomaticAuto, registerableModelIds } from "../../fireworks/
 import { getServerlessCatalogSnapshot } from "../../fireworks/serverless-catalog-cache.mjs";
 import { activeAccountResidency, fireworksInferenceUrl } from "../../fireworks/residency.mjs";
 
-export const PI_SETTINGS_RELATIVE_PATH = ".pi/agent/settings.json";
+const PI_SETTINGS_RELATIVE_PATH = ".pi/agent/settings.json";
 const PI_MODELS_RELATIVE_PATH = ".pi/agent/models.json";
 export const PI_DATA_RELATIVE_DIR = ".nexus/pi";
 export const PI_API_KEY_ENV_REF = "$FIREWORKS_API_KEY";
@@ -100,6 +102,11 @@ export function piDataDir(home, dataDir = "") {
 
 function isNexusAuth(auth) {
   return auth?.[PI_PROVIDER]?.managedBy === PI_MANAGED_BY;
+}
+
+function matchesStoredPiKey(auth, key) {
+  return auth?.[PI_PROVIDER]?.type === "api_key" && typeof key === "string"
+    && key.trim() !== "" && auth[PI_PROVIDER].key === key.trim();
 }
 
 export function resolvePiApiKeyValue(key) {
@@ -566,49 +573,7 @@ export async function inferPiProviderWhenSettingsUnreadable({
   return "default";
 }
 
-async function revokeManagedPiOnTrustFailure({
-  settingsPath = "",
-  authPath = "",
-  modelsPath = "",
-  dataDir = "",
-  home = "",
-  forceRestoreIfRouted = false,
-  ignoreSpeculativeCustomPath = false,
-  deferConfigClear = false,
-  initialProfile = null,
-  alreadyRestoredAuth = false,
-  alreadyRestoredModels = false,
-}) {
-  const effectiveHome = home || os.homedir();
-  const resolvedSettingsPath = settingsPath || piSettingsPath(effectiveHome);
-  const resolvedAuthPath = authPath || piAuthPath(effectiveHome, "", resolvedSettingsPath);
-  const resolvedModelsPath = modelsPath || piModelsPath(effectiveHome, resolvedSettingsPath);
-  const resolvedDataDir = dataDir || piDataDir(effectiveHome);
-
-  let settingsReadable = true;
-  const settings = resolvedSettingsPath
-    ? await readRegularPiSettings(resolvedSettingsPath).catch(() => {
-      settingsReadable = false;
-      return {};
-    })
-    : {};
-  let authReadable = true;
-  const auth = resolvedAuthPath
-    ? await readJsonFile(resolvedAuthPath).catch(() => {
-      authReadable = false;
-      return {};
-    })
-    : {};
-  let modelsReadable = true;
-  const models = resolvedModelsPath
-    ? await readJsonFile(resolvedModelsPath).catch(() => {
-      modelsReadable = false;
-      return {};
-    })
-    : {};
-  const globalConfig = effectiveHome ? await readGlobalConfig(effectiveHome).catch(() => null) : null;
-  const piConfig = globalConfig?.harnesses?.[HARNESS.PI];
-  const profile = initialProfile ?? (effectiveHome ? await readPiProfile(effectiveHome).catch(() => ({})) : {});
+function piSnapshotDataDirs(effectiveHome, resolvedDataDir, resolvedSettingsPath, resolvedModelsPath, piConfig, profile) {
   const candidateDataDirs = [resolvedDataDir];
   if (effectiveHome) {
     const defaultDir = piDataDir(effectiveHome);
@@ -644,6 +609,55 @@ async function revokeManagedPiOnTrustFailure({
       }
     }
   }
+  return candidateDataDirs;
+}
+
+async function revokeManagedPiOnTrustFailure({
+  settingsPath = "",
+  authPath = "",
+  modelsPath = "",
+  dataDir = "",
+  home = "",
+  forceRestoreIfRouted = false,
+  ignoreSpeculativeCustomPath = false,
+  deferConfigClear = false,
+  initialProfile = null,
+  alreadyRestoredAuth = false,
+  alreadyRestoredModels = false,
+  retiringKey,
+  unattributedAuthPaths,
+}) {
+  const effectiveHome = home || os.homedir();
+  const resolvedSettingsPath = settingsPath || piSettingsPath(effectiveHome);
+  const resolvedAuthPath = authPath || piAuthPath(effectiveHome, "", resolvedSettingsPath);
+  const resolvedModelsPath = modelsPath || piModelsPath(effectiveHome, resolvedSettingsPath);
+  const resolvedDataDir = dataDir || piDataDir(effectiveHome);
+
+  let settingsReadable = true;
+  const settings = resolvedSettingsPath
+    ? await readRegularPiSettings(resolvedSettingsPath).catch(() => {
+      settingsReadable = false;
+      return {};
+    })
+    : {};
+  let authReadable = true;
+  const auth = resolvedAuthPath
+    ? await readJsonFile(resolvedAuthPath).catch(() => {
+      authReadable = false;
+      return {};
+    })
+    : {};
+  let modelsReadable = true;
+  const models = resolvedModelsPath
+    ? await readJsonFile(resolvedModelsPath).catch(() => {
+      modelsReadable = false;
+      return {};
+    })
+    : {};
+  const globalConfig = effectiveHome ? await readGlobalConfig(effectiveHome).catch(() => null) : null;
+  const piConfig = globalConfig?.harnesses?.[HARNESS.PI];
+  const profile = initialProfile ?? (effectiveHome ? await readPiProfile(effectiveHome).catch(() => ({})) : {});
+  const candidateDataDirs = piSnapshotDataDirs(effectiveHome, resolvedDataDir, resolvedSettingsPath, resolvedModelsPath, piConfig, profile);
   const readSnapshotWithFallback = async (filePath, kind) => {
     if (!filePath) return { snapshot: null, dir: resolvedDataDir };
     for (const dir of candidateDataDirs) {
@@ -655,6 +669,28 @@ async function revokeManagedPiOnTrustFailure({
   const { snapshot: authSnapshot, dir: authSnapshotDir } = await readSnapshotWithFallback(resolvedAuthPath, "auth");
   const { snapshot: modelsSnapshot, dir: modelsSnapshotDir } = await readSnapshotWithFallback(resolvedModelsPath, "models");
   const { snapshot: settingsSnapshot, dir: settingsSnapshotDir } = await readSnapshotWithFallback(resolvedSettingsPath, "settings");
+  const savedAuthEntry = parseLoose(authSnapshot?.snapshot?.raw)?.[PI_PROVIDER];
+  const savedAuth = savedAuthEntry != null;
+  const withheldAuthFingerprint = savedPiAuthFingerprint(savedAuthEntry) ?? authSnapshot?.withheldAuthFingerprint;
+  const matchesWithheldAuth = (current) => withheldAuthFingerprint !== undefined
+    && savedPiAuthFingerprint(current?.[PI_PROVIDER]) === withheldAuthFingerprint;
+  const hasWithheldAuth = matchesWithheldAuth(auth);
+  const savedModels = hasSavedPiModelCredentials(parseLoose(modelsSnapshot?.snapshot?.raw));
+  const redactSnapshots = async () => {
+    let withheldCredentials = savedAuth || savedModels;
+    let snapshotCleanupFailed = false;
+    for (const dir of candidateDataDirs) {
+      for (const [filePath, label] of [[resolvedAuthPath, "auth"], [resolvedModelsPath, "models"]]) {
+        if (!filePath) continue;
+        try {
+          if (await redactPiSnapshot(dir, filePath, label)) withheldCredentials = true;
+        } catch {
+          snapshotCleanupFailed = true;
+        }
+      }
+    }
+    return { withheldCredentials, snapshotCleanupFailed };
+  };
   const {
     hasAuthWriteSnapshot,
     hasManagedFireworks,
@@ -681,16 +717,64 @@ async function revokeManagedPiOnTrustFailure({
     NEXUS_PROVIDERS.includes(settings?.defaultProvider)
     || Boolean(settingsSnapshot)
   );
-  if (!hasManagedFireworks && !hasManagedByok && !hasManagedAzure && !hasRoutedSettings) {
-    return { hadManaged: false, revoked: false, settingsPath: resolvedSettingsPath };
+  const retryMarker = piAuthRetryMarker(effectiveHome, resolvedAuthPath);
+  const pendingAuth = await hasPiAuthRetryMarker(effectiveHome, resolvedAuthPath);
+  const markedAuth = isNexusAuth(auth);
+  const unmarkedKey = !markedAuth && auth?.[PI_PROVIDER]?.type === "api_key";
+  const compareStoredKey = authSnapshot && authSnapshot.written === undefined && unmarkedKey;
+  const resolvedAuthKey = path.resolve(resolvedAuthPath);
+  const alreadyUnattributed = unattributedAuthPaths.has(resolvedAuthKey);
+  if (!hasManagedFireworks && !hasManagedByok && !hasManagedAzure && !hasRoutedSettings && !pendingAuth
+    && !hasWithheldAuth && !alreadyUnattributed && !(compareStoredKey && settingsSnapshot)) {
+    const cleanup = await redactSnapshots();
+    return { hadManaged: cleanup.snapshotCleanupFailed, revoked: false, settingsPath: resolvedSettingsPath, modelsPath: resolvedModelsPath, ...cleanup };
   }
+  const verifyStoredKey = compareStoredKey || (pendingAuth && !markedAuth);
+  const storedKey = verifyStoredKey
+    ? await getSecretReadOnly(effectiveHome, { fresh: true }).catch(() => undefined)
+    : null;
+  const keyStoreUnreadable = storedKey === undefined || typeof storedKey === "symbol"
+    || (!storedKey && Boolean(getLastSecretReadError()));
+  const missingStoredKey = Boolean(compareStoredKey && !keyStoreUnreadable && !storedKey?.trim());
+  const matchesLegacyKey = (current) => matchesStoredPiKey(current, storedKey)
+    || (compareStoredKey && matchesStoredPiKey(current, retiringKey));
+  const unattributedAuth = alreadyUnattributed || Boolean((compareStoredKey || (pendingAuth && unmarkedKey))
+    && !keyStoreUnreadable && storedKey?.trim() && !matchesLegacyKey(auth));
+  const unverifiedAuth = !unattributedAuth
+    && (missingStoredKey || Boolean(verifyStoredKey && keyStoreUnreadable));
+  let retryProgressWriteFailed = false;
+  if (unattributedAuth) {
+    unattributedAuthPaths.add(resolvedAuthKey);
+    if (!pendingAuth) {
+      try {
+        await writePrivateFileAtomic(retryMarker, "", { root: path.dirname(piDataDir(effectiveHome)) });
+      } catch {
+        retryProgressWriteFailed = true;
+      }
+    }
+  }
+  const authPending = unverifiedAuth || unattributedAuth;
+  let authRemovalFailed = false;
+  if (unverifiedAuth) {
+    if (compareStoredKey) {
+      try {
+        await removeUnverifiedPiAuth(resolvedAuthPath, auth[PI_PROVIDER], retryMarker, effectiveHome);
+      } catch {
+        authRemovalFailed = true;
+      }
+    }
+  }
+  const ownsLiveAuth = (current) => isNexusAuth(current)
+    || (compareStoredKey ? matchesLegacyKey(current) : Boolean(current?.[PI_PROVIDER]));
+  const verifiedLegacyAuth = compareStoredKey && matchesLegacyKey(auth);
 
   let restoredAuthFromSnapshot = Boolean(alreadyRestoredAuth);
-  if (!restoredAuthFromSnapshot && !authReadable && hasManagedFireworks && resolvedAuthPath && hasAuthWriteSnapshot && authSnapshot?.snapshot) {
+  if (!authPending && !restoredAuthFromSnapshot && !authReadable && hasManagedFireworks && resolvedAuthPath && hasAuthWriteSnapshot && authSnapshot?.snapshot) {
     try {
       if (authSnapshot.snapshot.existed && typeof authSnapshot.snapshot.raw === "string") {
         await mkdir(path.dirname(resolvedAuthPath), { recursive: true });
-        await writeFileAtomic(resolvedAuthPath, authSnapshot.snapshot.raw, { mode: authSnapshot.mode || 0o600 });
+        const raw = savedAuth ? JSON.stringify(withoutSavedPiAuth(parseLoose(authSnapshot.snapshot.raw))) : authSnapshot.snapshot.raw;
+        await writeFileAtomic(resolvedAuthPath, raw, { mode: authSnapshot.mode || 0o600 });
         restoredAuthFromSnapshot = true;
       } else if (authSnapshot.snapshot.existed === false) {
         try {
@@ -710,7 +794,8 @@ async function revokeManagedPiOnTrustFailure({
     try {
       if (modelsSnapshot.snapshot.existed && typeof modelsSnapshot.snapshot.raw === "string") {
         await mkdir(path.dirname(resolvedModelsPath), { recursive: true });
-        await writeFileAtomic(resolvedModelsPath, modelsSnapshot.snapshot.raw, { mode: modelsSnapshot.mode || 0o600 });
+        const raw = savedModels ? JSON.stringify(withoutSavedPiModelCredentials(parseLoose(modelsSnapshot.snapshot.raw))) : modelsSnapshot.snapshot.raw;
+        await writeFileAtomic(resolvedModelsPath, raw, { mode: modelsSnapshot.mode || 0o600 });
         restoredModelsFromSnapshot = true;
       } else if (modelsSnapshot.snapshot.existed === false) {
         try {
@@ -736,8 +821,12 @@ async function revokeManagedPiOnTrustFailure({
         settingsDataDir: settingsSnapshotDir,
         authDataDir: authSnapshotDir,
         modelsDataDir: modelsSnapshotDir,
-        skipAuthRestore: restoredAuthFromSnapshot,
+        skipAuthRestore: authPending || restoredAuthFromSnapshot,
         skipModelsRestore: restoredModelsFromSnapshot,
+        mergeLegacySnapshot: true,
+        matchesLegacyKey,
+        withholdSavedAuth: savedAuth,
+        withholdSavedModels: savedModels,
         home: effectiveHome,
       });
       disabledCleanly = outcome?.changed === true;
@@ -745,30 +834,24 @@ async function revokeManagedPiOnTrustFailure({
       // Fall through to ensure managed credentials themselves are still removed.
     }
   }
-  if (!disabledCleanly && !alreadyRestoredAuth && restoredAuthFromSnapshot && authSnapshotDir && resolvedAuthPath) {
-    await unlink(backupPath(authSnapshotDir, resolvedAuthPath, "auth")).catch(() => {});
-  }
-  if (!disabledCleanly && !alreadyRestoredModels && restoredModelsFromSnapshot && modelsSnapshotDir && resolvedModelsPath) {
-    await unlink(backupPath(modelsSnapshotDir, resolvedModelsPath, "models")).catch(() => {});
-  }
   if (!disabledCleanly && settingsReadable && resolvedSettingsPath
     && (NEXUS_PROVIDERS.includes(settings?.defaultProvider) || Boolean(settingsSnapshot))) {
     try {
-      await restoreFile(settingsSnapshotDir, resolvedSettingsPath, "settings", (current, before) => {
-        if (!NEXUS_PROVIDERS.includes(current.defaultProvider)) return withDefaults(current, current);
-        return withDefaults(current, settingsSnapshot ? before : (profile.previous ?? {}));
-      });
+      await restoreFile(settingsSnapshotDir, resolvedSettingsPath, "settings", (current, before, backup) => (
+        restorePiSettings(current, settingsSnapshot ? before : (profile.previous ?? {}), backup?.written === undefined)
+      ), undefined, { mergeLegacySnapshot: true });
       await removePiExtension(resolvedSettingsPath).catch(() => {});
     } catch {
       // Best-effort route disable when disablePiFireworks failed on malformed sibling files.
     }
   }
-  restoredAuthFromSnapshot = restoredAuthFromSnapshot || (disabledCleanly && isNexusAuth(auth) && Boolean(authSnapshot));
+  restoredAuthFromSnapshot = restoredAuthFromSnapshot || (disabledCleanly && Boolean(authSnapshot)
+    && (isNexusAuth(auth) || (compareStoredKey && ownsLiveAuth(auth))));
   restoredModelsFromSnapshot = restoredModelsFromSnapshot || (disabledCleanly && Boolean(modelsSnapshot));
 
-  if (!restoredAuthFromSnapshot && hasManagedFireworks && resolvedAuthPath) {
+  if (!authPending && !restoredAuthFromSnapshot && (hasManagedFireworks || verifiedLegacyAuth || hasWithheldAuth) && resolvedAuthPath) {
     const afterAuth = await readJsonFile(resolvedAuthPath).catch(() => ({}));
-    if (afterAuth?.[PI_PROVIDER]) {
+    if (matchesWithheldAuth(afterAuth) || ((hasManagedFireworks || verifiedLegacyAuth) && ownsLiveAuth(afterAuth))) {
       const { [PI_PROVIDER]: _removed, ...rest } = afterAuth;
       if (Object.keys(rest).length === 0) {
         await unlink(resolvedAuthPath).catch(() => {});
@@ -832,42 +915,61 @@ async function revokeManagedPiOnTrustFailure({
       return {};
     })
     : {};
-  const stillHasFireworks = !restoredAuthFromSnapshot
-    && hasManagedFireworks
-    && (!finalAuthReadable || Boolean(finalAuth?.[PI_PROVIDER]));
-  const stillHasByok = !restoredModelsFromSnapshot
-    && (hasManagedFireworks || hasManagedByok)
-    && (!finalModelsReadable || Boolean(finalModels?.providers?.[PI_PROVIDER]?.headers && Object.keys(finalModels.providers[PI_PROVIDER].headers).length > 0));
-  const stillHasAzure = !restoredModelsFromSnapshot
-    && hasManagedAzure
-    && (!finalModelsReadable || Boolean(finalModels?.providers?.[PI_AZURE_PROVIDER]));
-  const revoked = !stillHasFireworks && !stillHasByok && !stillHasAzure;
-  if (revoked) {
-    const cleanupPairs = [
-      [authSnapshotDir, resolvedAuthPath, "auth"],
-      [modelsSnapshotDir, resolvedModelsPath, "models"],
-      [settingsSnapshotDir, resolvedSettingsPath, "settings"],
-      [resolvedDataDir, resolvedAuthPath, "auth"],
-      [resolvedDataDir, resolvedModelsPath, "models"],
-      [resolvedDataDir, resolvedSettingsPath, "settings"],
-    ];
-    for (const [dir, filePath, label] of cleanupPairs) {
-      if (dir && filePath) {
-        await unlink(backupPath(dir, filePath, label)).catch(() => {});
-      }
+  const stillHasFireworks = (withheldAuthFingerprint !== undefined && (!finalAuthReadable || matchesWithheldAuth(finalAuth)))
+    || ((verifiedLegacyAuth || (!restoredAuthFromSnapshot && hasManagedFireworks))
+      && (!finalAuthReadable || ownsLiveAuth(finalAuth)));
+  const stillHasByok = (hasManagedFireworks || hasManagedByok || savedModels)
+    && (!finalModelsReadable || hasPiModelCredentials(finalModels, PI_PROVIDER));
+  const stillHasAzure = (hasManagedAzure || savedModels)
+    && (!finalModelsReadable || hasPiModelCredentials(finalModels, PI_AZURE_PROVIDER)
+      || (!restoredModelsFromSnapshot && Boolean(finalModels?.providers?.[PI_AZURE_PROVIDER])));
+  const cleanup = await redactSnapshots();
+  if (unverifiedAuth && disabledCleanly && !authRemovalFailed
+    && !stillHasFireworks && !stillHasByok && !stillHasAzure && !cleanup.snapshotCleanupFailed) {
+    const restored = readRestoredPiRetryConfigs(retryMarker);
+    restored.add(piRetryConfigId(resolvedSettingsPath, resolvedModelsPath));
+    try {
+      await writePrivateFileAtomic(retryMarker, [...restored].join("\n"), { root: path.dirname(piDataDir(effectiveHome)) });
+    } catch {
+      retryProgressWriteFailed = true;
     }
   }
+  if (!authPending && !stillHasFireworks && !stillHasByok && !stillHasAzure && !cleanup.snapshotCleanupFailed) {
+    for (const dir of candidateDataDirs) {
+      for (const [filePath, label] of [[resolvedAuthPath, "auth"], [resolvedModelsPath, "models"], [resolvedSettingsPath, "settings"]]) {
+        if (!filePath) continue;
+        await retirePiSnapshot(dir, filePath, label).catch((error) => {
+          if (error.code !== "ENOENT") cleanup.snapshotCleanupFailed = true;
+        });
+      }
+    }
+    if (!cleanup.snapshotCleanupFailed && pendingAuth) {
+      await unlink(retryMarker).catch((error) => {
+        if (error.code !== "ENOENT") cleanup.snapshotCleanupFailed = true;
+      });
+    }
+  }
+  const revoked = !authPending && !stillHasFireworks && !stillHasByok && !stillHasAzure && !cleanup.snapshotCleanupFailed;
   if (revoked && !deferConfigClear) {
     await clearManagedAzurePath(effectiveHome, resolvedModelsPath);
     await clearPiConfigAfterRevocation(effectiveHome, resolvedSettingsPath);
+    await clearPiLegacyOwnership(effectiveHome, candidateDataDirs);
   }
   return {
     hadManaged: true,
     revoked,
     settingsPath: resolvedSettingsPath,
     modelsPath: resolvedModelsPath,
-    restoredAuthFromSnapshot,
+    dataDirs: candidateDataDirs,
+    restoredAuthFromSnapshot: restoredAuthFromSnapshot && !stillHasFireworks,
     restoredModelsFromSnapshot,
+    unattributedAuth,
+    unverifiedAuth,
+    missingStoredKey,
+    authRemovalFailed,
+    unverifiedAuthRemoved: unverifiedAuth && !authRemovalFailed,
+    retryProgressWriteFailed,
+    ...cleanup,
   };
 }
 
@@ -969,6 +1071,13 @@ export async function assertPiProjectTrustForPaths(options) {
   if (issue || checkError) {
     const effectiveHome = options.home || options.env?.HOME || os.homedir();
     const initialProfile = effectiveHome ? await readPiProfile(effectiveHome).catch(() => ({})) : {};
+    const canonicalSettings = effectiveHome ? piSettingsPath(effectiveHome) : "";
+    const resolvedSettingsPath = options.settingsPath || canonicalSettings;
+    const handledSettings = new Set(
+      [resolvedSettingsPath, canonicalSettings].filter(Boolean).map((p) => path.resolve(p)),
+    );
+    const siblingConfigs = await discoverSiblingPiConfigs(effectiveHome, handledSettings, initialProfile);
+    const unattributedAuthPaths = new Set();
     const selectedRevocation = await revokeManagedPiOnTrustFailure({
       settingsPath: options.settingsPath,
       authPath: options.authPath,
@@ -978,9 +1087,9 @@ export async function assertPiProjectTrustForPaths(options) {
       ignoreSpeculativeCustomPath: Boolean(options.ignoreSpeculativeCustomPath),
       deferConfigClear: true,
       initialProfile,
+      retiringKey: options.retiringKey,
+      unattributedAuthPaths,
     });
-    const canonicalSettings = effectiveHome ? piSettingsPath(effectiveHome) : "";
-    const resolvedSettingsPath = options.settingsPath || canonicalSettings;
     const selectedAuthPath = options.authPath || (resolvedSettingsPath ? piAuthPath(effectiveHome, "", resolvedSettingsPath) : "");
     const canonicalAuthPath = canonicalSettings ? piAuthPath(effectiveHome, "", canonicalSettings) : "";
     const selectedModelsPath = options.modelsPath || (resolvedSettingsPath ? piModelsPath(effectiveHome, resolvedSettingsPath) : "");
@@ -1015,15 +1124,13 @@ export async function assertPiProjectTrustForPaths(options) {
         forceRestoreIfRouted: sharesRevokedStorage(canonicalAuthPath, canonicalModelsPath),
         deferConfigClear: true,
         initialProfile,
+        retiringKey: options.retiringKey,
+        unattributedAuthPaths,
         alreadyRestoredAuth: Boolean(canonicalAuthPath && restoredAuthPaths.has(path.resolve(canonicalAuthPath))),
         alreadyRestoredModels: Boolean(canonicalModelsPath && restoredModelsPaths.has(path.resolve(canonicalModelsPath))),
       })
       : { hadManaged: false, revoked: false, settingsPath: canonicalSettings };
     recordRevokedStorage(canonicalRevocation, canonicalAuthPath, canonicalModelsPath);
-    const handledSettings = new Set(
-      [resolvedSettingsPath, canonicalSettings].filter(Boolean).map((p) => path.resolve(p)),
-    );
-    const siblingConfigs = await discoverSiblingPiConfigs(effectiveHome, handledSettings, initialProfile);
     const siblingRevocations = [];
     for (const sibling of siblingConfigs) {
       const siblingAuthPath = sibling.authPath || piAuthPath(effectiveHome, "", sibling.settingsPath);
@@ -1037,6 +1144,8 @@ export async function assertPiProjectTrustForPaths(options) {
         forceRestoreIfRouted: sharesRevokedStorage(siblingAuthPath, siblingModelsPath),
         deferConfigClear: true,
         initialProfile,
+        retiringKey: options.retiringKey,
+        unattributedAuthPaths,
         alreadyRestoredAuth: Boolean(siblingAuthPath && restoredAuthPaths.has(path.resolve(siblingAuthPath))),
         alreadyRestoredModels: Boolean(siblingModelsPath && restoredModelsPaths.has(path.resolve(siblingModelsPath))),
       });
@@ -1044,17 +1153,17 @@ export async function assertPiProjectTrustForPaths(options) {
       siblingRevocations.push(siblingRevocation);
     }
     const allRevocations = [selectedRevocation, canonicalRevocation, ...siblingRevocations];
+    const remaining = allRevocations.filter((r) => r.hadManaged && !r.revoked);
+    const remainingModels = new Set(remaining.filter((r) => r.modelsPath).map((r) => path.resolve(r.modelsPath)));
     const resolvedCanonicalSettings = canonicalSettings ? path.resolve(canonicalSettings) : "";
-    const canonicalStillManaged = allRevocations.some((r) => (
-      r.hadManaged
-      && !r.revoked
-      && r.settingsPath
+    const canonicalStillManaged = remaining.some((r) => (
+      r.settingsPath
       && resolvedCanonicalSettings
       && path.resolve(r.settingsPath) === resolvedCanonicalSettings
     ));
     for (const r of allRevocations) {
       if (r.revoked) {
-        if (r.modelsPath) {
+        if (r.modelsPath && !remainingModels.has(path.resolve(r.modelsPath))) {
           await clearManagedAzurePath(effectiveHome, r.modelsPath);
         }
         if (r.settingsPath) {
@@ -1065,11 +1174,39 @@ export async function assertPiProjectTrustForPaths(options) {
       }
     }
     const anyRevoked = allRevocations.some((r) => r.revoked);
-    const anyRemaining = allRevocations.some((r) => r.hadManaged && !r.revoked);
-    const revoked = anyRevoked && !anyRemaining;
+    const revoked = anyRevoked && remaining.length === 0;
+    if (revoked) {
+      await clearPiLegacyOwnership(effectiveHome, allRevocations.flatMap((r) => r.dataDirs ?? []));
+    }
     const baseMessage = issue || (checkError instanceof Error ? checkError.message : String(checkError));
+    const recoveryNotice = allRevocations.some((r) => r.snapshotCleanupFailed)
+      ? " Nexus could not clean up Pi recovery snapshots; avoid launching Pi until revocation completes."
+      : allRevocations.some((r) => r.withheldCredentials)
+        ? " Saved Fireworks credentials were not restored and were removed from recovery snapshots; re-enter them only after verifying Pi project trust."
+        : "";
+    const removalNotice = allRevocations.some((r) => r.unverifiedAuthRemoved)
+      ? " Nexus removed the unverified credential from Pi without making a copy. To use it again, re-enter it only after verifying Pi project trust."
+      : "";
+    const removalFailure = allRevocations.some((r) => r.authRemovalFailed)
+      ? " Nexus could not remove the unverified credential; avoid launching Pi until revocation completes."
+      : "";
+    const retryProgressNotice = allRevocations.some((r) => r.retryProgressWriteFailed)
+      ? " Nexus could not save Pi auth retry progress; complete revocation before re-enabling Nexus routing."
+      : "";
+    const verificationRetry = allRevocations.some((r) => r.unverifiedAuth && !r.missingStoredKey)
+      ? " Revocation is incomplete; restore access to the key store and retry."
+      : " Revocation is incomplete; retry to confirm removal.";
+    const verificationNotice = allRevocations.some((r) => r.unverifiedAuth)
+      ? " Nexus could not verify the unmarked Fireworks credential against its key store."
+        + removalNotice + removalFailure + verificationRetry
+      : "";
+    const attributionNotice = allRevocations.some((r) => r.unattributedAuth)
+      ? " Pi auth revocation is incomplete: Nexus left an unmarked Fireworks entry it could not identify."
+        + " Explicitly remove it from Pi or rotate it to the current Nexus key, then retry before launching Pi."
+      : "";
     const error = new Error(
-      revoked ? `${baseMessage} Existing Nexus Pi routing was removed.` : baseMessage,
+      (revoked ? `${baseMessage} Existing Nexus Pi routing was removed.` : baseMessage)
+        + recoveryNotice + verificationNotice + attributionNotice + retryProgressNotice,
     );
     error.code = revoked ? "PI_PROJECT_TRUST_REVOKED" : "PI_PROJECT_TRUST_FAILED";
     throw error;
@@ -1083,6 +1220,7 @@ export async function assertPiProjectTrustForPaths(options) {
  * @param {{
  *   authPath: string,
  *   fireworksKey: string,
+ *   retiringKey?: string,
  *   settingsPath?: string,
  *   modelsPath?: string,
  *   dataDir?: string,
@@ -1094,6 +1232,7 @@ export async function assertPiProjectTrustForPaths(options) {
 export async function refreshPiGatewayKey({
   authPath,
   fireworksKey,
+  retiringKey,
   settingsPath = "",
   modelsPath = "",
   dataDir = "",
@@ -1114,6 +1253,7 @@ export async function refreshPiGatewayKey({
       dataDir,
       home,
       env,
+      retiringKey,
     });
     throw error;
   }
@@ -1162,7 +1302,7 @@ export async function refreshPiGatewayKey({
       modelsPath: resolvedModelsPath,
       home,
     });
-    if (hasManagedFireworks || hasManagedAzure || hasManagedByok) {
+    if (hasManagedFireworks || hasManagedAzure || hasManagedByok || await hasPiAuthRetryMarker(home, authPath)) {
       await assertPiProjectTrustForPaths({
         settingsPath: resolvedSettingsPath,
         authPath,
@@ -1170,7 +1310,15 @@ export async function refreshPiGatewayKey({
         dataDir: resolvedDataDir,
         home,
         env,
+        retiringKey,
       });
+      if ((hasManagedFireworks || hasManagedAzure || hasManagedByok)
+        && authSnapshot && authSnapshot.written === undefined
+        && matchesStoredPiKey(auth, retiringKey)) {
+        const next = { ...auth, [PI_PROVIDER]: { ...entry, key } };
+        await writeJson(authPath, next, { mode: 0o600 });
+        return true;
+      }
     }
     return false;
   }
@@ -1181,6 +1329,7 @@ export async function refreshPiGatewayKey({
     dataDir,
     home,
     env,
+    retiringKey,
   });
   const mode = piAuthKeyMode(typeof entry.key === "string" ? entry.key : "");
   const needsUpdate = mode === "env-reference"
@@ -1208,7 +1357,7 @@ export function piAzureCurrentModelId(settings) {
  * contextWindow/maxTokens must come from the mapped Fireworks model specs.
  * @param {string} deploymentName
  */
-export function buildPiAzureModelEntry(deploymentName) {
+function buildPiAzureModelEntry(deploymentName) {
   const limits = lookupAzureFoundryModelLimits(deploymentName);
   return {
     id: deploymentName,
@@ -1298,6 +1447,15 @@ async function deleteLegacyFiles(dataDir) {
   await unlink(path.join(dataDir, "state.json")).catch(() => {});
 }
 
+async function clearPiLegacyOwnership(home, dataDirs) {
+  const profile = await readPiProfile(home);
+  if (Object.hasOwn(profile, "previous")) {
+    const { previous: _previous, ...remaining } = profile;
+    await writePiProfile(home, remaining);
+  }
+  for (const dir of new Set(dataDirs)) await deleteLegacyFiles(dir);
+}
+
 /*
  * Like every harness, `on` snapshots each Pi file it edits and `off` restores
  * it byte-for-byte. A later `on` keeps the first snapshot.
@@ -1308,6 +1466,35 @@ export function backupPath(dataDir, filePath, label) {
 }
 
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+
+function piAuthRetryMarker(home, authPath) {
+  return path.join(piDataDir(home), "auth-revocation", sha256(path.resolve(authPath)));
+}
+
+function hasPiAuthRetryMarker(home, authPath) {
+  return home && authPath
+    ? stat(piAuthRetryMarker(home, authPath)).then((info) => info.isFile(), () => false)
+    : false;
+}
+
+function piRetryConfigId(settingsPath, modelsPath) {
+  return sha256(JSON.stringify([path.resolve(settingsPath), path.resolve(modelsPath)]));
+}
+
+function readRestoredPiRetryConfigs(marker) {
+  return new Set((readSmallRegularFile(marker)?.toString("utf8") ?? "")
+    .split("\n").filter((entry) => /^[0-9a-f]{64}$/.test(entry)));
+}
+
+async function removeUnverifiedPiAuth(authPath, credential, retryMarker, home) {
+  await writePrivateFileAtomic(retryMarker, "", {
+    root: path.dirname(piDataDir(home)),
+  });
+  const current = await readJsonFile(authPath);
+  if (!current?.[PI_PROVIDER]) return;
+  if (JSON.stringify(current[PI_PROVIDER]) !== JSON.stringify(credential)) throw new Error("Pi auth changed during revocation");
+  await writeJsonFile(authPath, withoutSavedPiAuth(current), 0o600);
+}
 
 async function snapshotOnce(dataDir, filePath, label) {
   const dest = backupPath(dataDir, filePath, label);
@@ -1335,6 +1522,35 @@ async function readSnapshot(dataDir, filePath, label) {
   return backup;
 }
 
+async function redactPiSnapshot(dataDir, filePath, label) {
+  const backup = await readSnapshot(dataDir, filePath, label);
+  const original = parseLoose(backup?.snapshot?.raw);
+  const isAuth = label === "auth";
+  if (isAuth ? original?.[PI_PROVIDER] == null : !hasSavedPiModelCredentials(original)) return false;
+  const redacted = isAuth ? withoutSavedPiAuth(original) : withoutSavedPiModelCredentials(original);
+  const dest = backupPath(dataDir, filePath, label);
+  const contents = { ...backup, credentialRedacted: true, snapshot: { ...backup.snapshot, raw: JSON.stringify(redacted) } };
+  const withheldAuthFingerprint = isAuth ? savedPiAuthFingerprint(original[PI_PROVIDER]) : undefined;
+  if (withheldAuthFingerprint) contents.withheldAuthFingerprint = withheldAuthFingerprint;
+  await writePrivateFileAtomic(dest, `${JSON.stringify(contents, null, 2)}\n`);
+  return true;
+}
+
+function savedPiAuthFingerprint(entry) {
+  return entry != null && entry.type !== "api_key" ? sha256(JSON.stringify(entry)) : undefined;
+}
+
+async function retirePiSnapshot(dataDir, filePath, label) {
+  const active = backupPath(dataDir, filePath, label);
+  if (!(await readSnapshot(dataDir, filePath, label))?.credentialRedacted) {
+    await unlink(active);
+    return;
+  }
+  const archive = path.join(dataDir, "revoked", path.basename(active));
+  ensurePrivateParent(archive, { root: dataDir });
+  await rename(active, archive);
+}
+
 /**
  * Put `filePath` back the way it was before `on`. Byte-for-byte when nothing
  * touched it since Nexus last wrote it (or the snapshot predates that check);
@@ -1342,26 +1558,44 @@ async function readSnapshot(dataDir, filePath, label) {
  * OAuth refresh and /login), so only the keys Nexus owns go back to their
  * pre-`on` values and everything else is kept.
  */
-export async function restoreFile(dataDir, filePath, label, revertOwnKeys, mode) {
+export async function restoreFile(dataDir, filePath, label, revertOwnKeys, mode, {
+  mergeLegacySnapshot = false,
+  filterSnapshot,
+} = {}) {
   const backup = await readSnapshot(dataDir, filePath, label);
   const current = await readRawIfExists(filePath);
+  const original = () => {
+    const parsed = parseLoose(backup.snapshot.raw);
+    return filterSnapshot ? filterSnapshot(parsed) : parsed;
+  };
   // A file that vanished while on can only come back from the snapshot.
   const untouched = backup && (!current.existed
-    || backup.written === undefined
+    || (!mergeLegacySnapshot && backup.written === undefined)
     || backup.written === sha256(current.raw ?? "")
     || backup.snapshot.raw === current.raw);
   if (backup && untouched) {
     if (backup.snapshot.existed) {
       await mkdir(path.dirname(filePath), { recursive: true });
-      await writeFileAtomic(filePath, backup.snapshot.raw);
+      await writeFileAtomic(filePath, filterSnapshot ? JSON.stringify(original()) : backup.snapshot.raw);
       if (backup.mode) await chmod(filePath, backup.mode);
       else if (label === "auth") await chmod(filePath, 0o600);
     } else {
       await unlink(filePath).catch(() => {});
     }
   } else if (current.existed) {
-    const before = backup?.snapshot?.existed ? parseLoose(backup.snapshot.raw) : {};
-    await writeJsonFile(filePath, revertOwnKeys(await readJsonFile(filePath), before), mode);
+    const before = backup?.snapshot?.existed ? original() : {};
+    const merged = revertOwnKeys(await readJsonFile(filePath), before, backup);
+    if (mergeLegacySnapshot && backup?.written === undefined && backup?.snapshot.existed === false
+      && Object.keys(merged).length === 0) {
+      await unlink(filePath).catch((error) => {
+        if (error?.code !== "ENOENT") throw error;
+      });
+      return;
+    }
+    const mergeMode = mergeLegacySnapshot && label === "models" && backup?.mode !== undefined
+      ? ((await stat(filePath)).mode & backup.mode & 0o777)
+      : mode;
+    await writeJsonFile(filePath, merged, mergeMode);
   }
 }
 
@@ -1373,6 +1607,30 @@ function parseLoose(raw) {
   }
 }
 
+function withoutSavedPiAuth(auth) {
+  const { [PI_PROVIDER]: _saved, ...rest } = auth;
+  return rest;
+}
+
+function hasPiModelCredentials(models, id) {
+  const provider = models?.providers?.[id];
+  return Boolean(provider?.apiKey || Object.keys(provider?.headers ?? {}).length > 0);
+}
+
+function hasSavedPiModelCredentials(models) {
+  return NEXUS_PROVIDERS.some((id) => hasPiModelCredentials(models, id));
+}
+
+function withoutSavedPiModelCredentials(models) {
+  const providers = { ...models.providers };
+  for (const id of NEXUS_PROVIDERS) {
+    if (!providers[id]) continue;
+    const { apiKey: _key, headers: _headers, ...provider } = providers[id];
+    providers[id] = provider;
+  }
+  return { ...models, providers };
+}
+
 function withDefaults(settings, { defaultProvider, defaultModel }, scope) {
   const next = { ...settings, defaultProvider, defaultModel };
   if (defaultProvider === undefined) delete next.defaultProvider;
@@ -1381,6 +1639,22 @@ function withDefaults(settings, { defaultProvider, defaultModel }, scope) {
     const own = next.enabledModels.filter((entry) => !NEXUS_SCOPE.includes(entry));
     if (own.length) next.enabledModels = scope ? [...own, scope] : own;
     else delete next.enabledModels;
+  }
+  return next;
+}
+
+function restorePiSettings(current, before, recoverLegacyAllowlist) {
+  const routed = NEXUS_PROVIDERS.includes(current.defaultProvider);
+  const next = withDefaults(current, routed ? before : current);
+  const hadNexusScope = Array.isArray(current.enabledModels)
+    && current.enabledModels.some((entry) => NEXUS_SCOPE.includes(entry));
+  const azureClearedScope = current.defaultProvider === PI_AZURE_PROVIDER && !Object.hasOwn(current, "enabledModels");
+  if (recoverLegacyAllowlist && Array.isArray(before.enabledModels) && (hadNexusScope || azureClearedScope)) {
+    const allowlist = new Set([...before.enabledModels, ...(next.enabledModels ?? [])]);
+    if (!routed && allowlist.size && current.defaultProvider && current.defaultModel) {
+      allowlist.add(`${current.defaultProvider}/${current.defaultModel}`);
+    }
+    next.enabledModels = [...allowlist];
   }
   return next;
 }
@@ -1417,13 +1691,34 @@ async function connectPi({ settingsPath, authPath, modelsPath, dataDir, home }, 
   const settings = await readJsonFile(settingsPath);
   const auth = await readJsonFile(authPath);
   const profile = await readPiProfile(home);
-  const routed = isNexusRouted(settings, auth, profile);
+  const pendingAuth = await hasPiAuthRetryMarker(home, authPath);
+  const retryMarker = pendingAuth ? piAuthRetryMarker(home, authPath) : "";
+  const restoredConfigs = pendingAuth ? readRestoredPiRetryConfigs(retryMarker) : null;
+  const retryConfigId = pendingAuth ? piRetryConfigId(settingsPath, modelsPath) : "";
+  const resuming = !isNexusAuth(auth) && restoredConfigs?.has(retryConfigId);
+  const routed = !resuming && isNexusRouted(settings, auth, profile);
+  if (resuming) {
+    const config = await readGlobalConfig(home);
+    const dirs = piSnapshotDataDirs(home, dataDir, settingsPath, modelsPath, config.harnesses[HARNESS.PI], profile);
+    for (const dir of dirs) {
+      for (const [file, label] of [[settingsPath, "settings"], [authPath, "auth"], [modelsPath, "models"]]) {
+        await retirePiSnapshot(dir, file, label).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      }
+    }
+  }
   // Snapshot only a config Nexus isn't already routing, so a re-`on` after a
   // lost data dir can't capture Nexus's own state as the user's.
   if (!routed) {
     await snapshotOnce(dataDir, settingsPath, "settings");
     await snapshotOnce(dataDir, authPath, "auth");
     await snapshotOnce(dataDir, modelsPath, "models");
+  }
+  if (resuming) {
+    // Once the fresh backups exist, a retry after a partial enable must keep them.
+    restoredConfigs.delete(retryConfigId);
+    await writePrivateFileAtomic(retryMarker, [...restoredConfigs].join("\n"), { root: path.dirname(piDataDir(home)) });
   }
   // The default to put back: the user's own, unless Pi still points at Nexus.
   const previous = routed && NEXUS_PROVIDERS.includes(settings.defaultProvider)
@@ -1456,6 +1751,9 @@ async function connectPi({ settingsPath, authPath, modelsPath, dataDir, home }, 
   await writeJsonFile(modelsPath, withProvider(await readJsonFile(modelsPath), provider, entry), modelsMode);
   await markWritten(dataDir, modelsPath, "models");
   await deleteLegacyFiles(dataDir);
+  if (pendingAuth) await unlink(retryMarker).catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+  });
 }
 
 export async function enablePiFireworks({
@@ -1497,7 +1795,8 @@ export async function enablePiFireworks({
     entry: piFireworksProvider(
       [...catalogModelIds, model],
       headers,
-      piKnownFireworksModelIds({ settingsPath }),
+      // The same home and env the trust check above used.
+      piKnownFireworksModelIds({ settingsPath, env, home }),
     ),
     model,
     scope: PI_FIREWORKS_SCOPE,
@@ -1602,6 +1901,10 @@ export async function disablePiFireworks({
   modelsDataDir = dataDir,
   skipAuthRestore = false,
   skipModelsRestore = false,
+  mergeLegacySnapshot = false,
+  matchesLegacyKey = () => false,
+  withholdSavedAuth = false,
+  withholdSavedModels = false,
   home = "",
 }) {
   // The extension folder is Nexus's alone, so it goes whatever the config
@@ -1610,10 +1913,10 @@ export async function disablePiFireworks({
   await removePiExtension(settingsPath);
   const profile = await readPiProfile(home);
   const settings = await readJsonFile(settingsPath);
-  const auth = await readJsonFile(authPath);
+  const auth = skipAuthRestore ? {} : await readJsonFile(authPath);
   // A Pi the user pointed at Fireworks themselves isn't Nexus's to undo.
   const hasSnapshot = Boolean(await readSnapshot(settingsDataDir, settingsPath, "settings"));
-  if (!hasSnapshot && !isNexusRouted(settings, auth, profile)) {
+  if (!mergeLegacySnapshot && !hasSnapshot && !isNexusRouted(settings, auth, profile)) {
     return { changed: false };
   }
   const previous = profile.previous ?? {};
@@ -1621,25 +1924,35 @@ export async function disablePiFireworks({
   // and every snapshot is kept until all three are back: an `off` that dies part
   // way still leaves Pi routed, with the user's originals, for a retry or uninstall.
   if (!skipModelsRestore) {
-    await restoreFile(modelsDataDir, modelsPath, "models", (current, before) => {
+    await restoreFile(modelsDataDir, modelsPath, "models", (current, before, backup) => {
       let next = withProvider(current);
       for (const id of NEXUS_PROVIDERS) {
         if (before.providers?.[id]) next = { ...next, providers: { ...next.providers, [id]: before.providers[id] } };
       }
+      if (mergeLegacySnapshot && backup?.written === undefined && backup?.snapshot.existed === false
+        && Object.keys(next.providers).length === 0) delete next.providers;
       return next;
+    }, undefined, {
+      mergeLegacySnapshot,
+      filterSnapshot: withholdSavedModels ? withoutSavedPiModelCredentials : undefined,
     });
   }
   if (!skipAuthRestore) {
-    await restoreFile(authDataDir, authPath, "auth", (current, before) => {
-      if (!isNexusAuth(current)) return current;
+    await restoreFile(authDataDir, authPath, "auth", (current, before, backup) => {
+      const matchesStoredKey = mergeLegacySnapshot && backup && backup.written === undefined
+        && matchesLegacyKey(current);
+      if (!isNexusAuth(current) && !matchesStoredKey) return current;
       const { [PI_PROVIDER]: _nexus, ...rest } = current;
       return before[PI_PROVIDER] ? { ...rest, [PI_PROVIDER]: before[PI_PROVIDER] } : rest;
-    }, 0o600);
+    }, 0o600, {
+      mergeLegacySnapshot,
+      filterSnapshot: withholdSavedAuth ? withoutSavedPiAuth : undefined,
+    });
   }
-  await restoreFile(settingsDataDir, settingsPath, "settings", (current, before) => {
-    if (!NEXUS_PROVIDERS.includes(current.defaultProvider)) return withDefaults(current, current);
-    return withDefaults(current, hasSnapshot ? before : previous);
-  });
+  await restoreFile(settingsDataDir, settingsPath, "settings", (current, before, backup) => (
+    restorePiSettings(current, hasSnapshot ? before : previous, mergeLegacySnapshot && backup?.written === undefined)
+  ), undefined, { mergeLegacySnapshot });
+  if (mergeLegacySnapshot) return { changed: true };
   for (const [dir, filePath, label] of [
     [modelsDataDir, modelsPath, "models"],
     [authDataDir, authPath, "auth"],
@@ -1748,9 +2061,13 @@ export async function refreshPiCatalog({ settingsPath, authPath, modelsPath, dat
     await assertPiProjectTrustForPaths({ settingsPath, authPath, modelsPath, dataDir, home });
     return false;
   }
-  const isFireworksRouted = settings.defaultProvider === PI_PROVIDER && isNexusRouted(settings, auth, profile);
+  const pendingAuth = await hasPiAuthRetryMarker(home, authPath);
+  const isFireworksRouted = settings.defaultProvider === PI_PROVIDER && isNexusRouted(settings, auth, pendingAuth ? {} : profile);
   const isAzureRouted = settings.defaultProvider === PI_AZURE_PROVIDER && isNexusRouted(settings, auth, profile);
   if (!isFireworksRouted && !isAzureRouted && !hasRetainedFireworks && !hasRetainedAzure) {
+    if (pendingAuth) {
+      await assertPiProjectTrustForPaths({ settings, settingsPath, authPath, modelsPath, dataDir, home });
+    }
     return false;
   }
   await assertPiProjectTrustForPaths({
@@ -1764,7 +2081,7 @@ export async function refreshPiCatalog({ settingsPath, authPath, modelsPath, dat
       ? "nexus pi on --azure"
       : "nexus pi on",
   });
-  if (!isFireworksRouted) {
+  if (pendingAuth || !isFireworksRouted) {
     return false;
   }
   const current = models.providers?.[PI_PROVIDER];
@@ -1789,7 +2106,7 @@ export async function refreshPiCatalog({ settingsPath, authPath, modelsPath, dat
   const entry = piFireworksProvider(
     [...ourIds, model],
     current?.headers ?? {},
-    piKnownFireworksModelIds({ settingsPath }),
+    piKnownFireworksModelIds({ settingsPath, home }),
   );
   const scopeChanged = JSON.stringify(withDefaults(settings, settings, PI_FIREWORKS_SCOPE)) !== JSON.stringify(settings);
   const legacyFiles = (await readdir(dataDir).catch(() => [])).some((name) => LEGACY_FILE.test(name));

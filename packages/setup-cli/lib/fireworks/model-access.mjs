@@ -253,7 +253,7 @@ function describeBlocked({ slot, model }) {
  * One sentence naming the blocked models.
  * @param {Array<{ slot: string, model: string }>} blocked
  */
-export function formatBlockedModels(blocked) {
+function formatBlockedModels(blocked) {
   const names = blocked.map(describeBlocked);
   const subject = names.length === 1 ? names[0] : names.join(", ");
   const verb = names.length === 1 ? "isn't" : "aren't";
@@ -347,7 +347,7 @@ export function hasCachedCatalog() {
 }
 
 /** Whether `on` can ask a question: a terminal on both ends, outside tests. */
-export function canPromptForModelSwitch(ctx = {}) {
+function canPromptForModelSwitch(ctx = {}) {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY)
     && !ctx.quiet
     && process.env.NEXUS_TEST !== "1";

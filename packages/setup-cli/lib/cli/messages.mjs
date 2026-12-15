@@ -220,15 +220,7 @@ export function printCodexRestartHint({
   // this is the matching "reopen it now" nudge. Applies to both on and off.
   printRestartHint("Quit & reopen the ChatGPT app (if you use it) for the change to take effect in its model dropdown.");
 
-  // `codex resume` resolves a session's recorded `model_provider` against the
-  // live config.toml; the rollout only stores the provider name, not its
-  // definition. The provider table only exists while Nexus routes that
-  // provider, so resuming without forcing the provider falls back to OpenAI
-  // (or 400s if the session used a ChatGPT account). The resume command only
-  // applies after an `on` for that provider. After `off` the table is gone and
-  // the ChatGPT app refuses to open those threads, so tell users to re-run `on`.
-  // The app has no provider override at all (`turn/start` takes a model, not a
-  // provider), so an OpenAI thread sends a Fireworks pick to ChatGPT, which 400s.
+  // Codex pins a thread's provider. A fork can change it without editing history.
   if (!resume) {
     // `off` waited for every Codex session to close and stopped the shared
     // daemon (codex/ide-running.mjs), so the next `codex` already reads it,
@@ -238,14 +230,14 @@ export function printCodexRestartHint({
       ? "Close every Codex session, then run `nexus codex off` again to finish."
       : "Start Codex again to use the new setup.");
     printRestartHint(
-      `ChatGPT app threads started on ${providerLabel} won't open until you run \`nexus codex on\` again.`,
+      `Your ${providerLabel} threads are still saved. To reopen them, run \`nexus codex on\` again.`,
     );
     return;
   }
   printRestartHint(
-    `To resume existing Codex sessions with ${providerLabel}:\n`
-      + `  codex resume <id> -c model_provider="${providerId}"\n`
-      + `ChatGPT app threads started on OpenAI stay on OpenAI. Start a new thread to use ${providerLabel} models.`,
+    `Codex may hide threads from other providers. OpenAI threads stay on OpenAI.\n`
+      + `Start a new ${providerLabel} thread, or fork a copy in the CLI.\n`
+      + `  codex fork <id> -c model_provider="${providerId}"`,
   );
 }
 

@@ -730,7 +730,7 @@ export function withAuthoredOpencodeReasoningEffort(modelId, entry, providerNpm)
  * @param {string} deploymentName
  * @returns {{ name: string, limit: { context: number, output: number }, modalities?: { input: string[] } }}
  */
-export function buildOpencodeAzureModelEntry(deploymentName) {
+function buildOpencodeAzureModelEntry(deploymentName) {
   const limits = lookupAzureFoundryModelLimits(deploymentName);
   const entry = {
     name: deploymentName,
@@ -978,7 +978,6 @@ export async function enableOpencodeFireworks({
   dataDir,
   home,
   apiKey,
-  apiKeyFromFlag = false,
   effectiveApiKey = "",
   modelId,
   byokHeaders = {},

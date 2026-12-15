@@ -3,7 +3,7 @@ import { keyStatusSummary, keyStoreUnreadableError, resolveFireworksKeyWithSourc
 import { identityLabel, verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
 import { detectEnvironment } from "../../system/environment.mjs";
 import { accent } from "../../ui/term.mjs";
-import { muted, primary, symbols } from "../../ui.mjs";
+import { muted, primary, symbols, warn } from "../../ui.mjs";
 import { printBoolField, printField, printSectionHeader } from "../../harness/status-display.mjs";
 import { harnessModelAccess } from "../../harness/engine.mjs";
 import { codexModelSwitchTarget } from "../../harness/context.mjs";
@@ -11,7 +11,6 @@ import {
   formatModelAccessStatusNote,
   formatModelAccessUncheckedNote,
 } from "../../fireworks/model-access.mjs";
-import { warn } from "../../ui.mjs";
 import { listHarnesses } from "../../harness/registry.mjs";
 import { detectInstalledHarnessesAsync } from "../../harness/detect.mjs";
 import { harnessRows, printHarnessRows } from "./harnesses.mjs";
@@ -208,7 +207,7 @@ export async function runStatusCommand(ctx) {
     console.log("");
     printSectionHeader("Harnesses");
     printHarnessRows(rows);
-    printBlockedModelLines(summary.perHarness, adapters, home);
+    printBlockedModelLines(summary.perHarness, adapters, ctx);
     printResidencyMismatchLines(summary.perHarness, adapters, residency);
     printKeyFetchProblemLines(summary.perHarness);
   }
@@ -360,16 +359,16 @@ function printStorage(summary, source) {
  * harness whose models couldn't be checked.
  * @param {Array<{ id: string, modelAccess?: import("../../fireworks/model-access.mjs").ModelAccessReport | null }>} perHarness
  * @param {Array<{ id: string, modelAccessAdvice?: string }>} adapters advice when `on` isn't the fix
- * @param {string} home
+ * @param {import("../../harness/types.mjs").HarnessContext} ctx
  */
-function printBlockedModelLines(perHarness, adapters, home) {
+function printBlockedModelLines(perHarness, adapters, ctx) {
   const lines = [];
   const adviceById = new Map(adapters.map((a) => [a.id, a.modelAccessAdvice]));
   for (const h of perHarness) {
     const report = h.modelAccess;
     const note = formatModelAccessStatusNote(h.id, report, {
       advice: adviceById.get(h.id),
-      ...(h.id === "codex" ? { codexRecoveryTarget: codexModelSwitchTarget({ home }, "auto") } : {}),
+      ...(h.id === "codex" ? { codexRecoveryTarget: codexModelSwitchTarget(ctx, "auto") } : {}),
     });
     if (note) {
       lines.push(warn(`${h.id}: ${note}`));

@@ -19,7 +19,7 @@ import {
   removeOwnedDir,
 } from "../../harness/owned-asset-dir.mjs";
 
-export const PI_EXTENSION_DIRNAME = "fireworks-nexus";
+const PI_EXTENSION_DIRNAME = "fireworks-nexus";
 const EXTENSION_ASSET_DIR = fileURLToPath(new URL("./nexus-extension/", import.meta.url));
 const MOD_HOOKS_DIR = fileURLToPath(new URL("../../../mods/ultrafast-fireworks/hooks/", import.meta.url));
 const OPENCODE_PLUGIN_DIR = fileURLToPath(new URL("../opencode/nexus-plugin/", import.meta.url));
@@ -31,7 +31,7 @@ const RATINGS_DIR = fileURLToPath(new URL("../../ratings/", import.meta.url));
  * so all three harnesses decide the same way. The entry point goes last, so
  * an install that stops partway never leaves a new index.js without them.
  */
-export const EXTENSION_FILES = [
+const EXTENSION_FILES = [
   [path.join(MOD_HOOKS_DIR, "rewards.mjs"), "rewards.mjs"],
   [path.join(OPENCODE_PLUGIN_DIR, "attribution.mjs"), "attribution.mjs"],
   [path.join(OPENCODE_PLUGIN_DIR, "ultrafast.mjs"), "ultrafast.mjs"],
@@ -39,7 +39,7 @@ export const EXTENSION_FILES = [
   "index.js",
 ];
 /** Pi runs this code on launch: only its owner may change the folder. */
-export const PI_EXTENSION_DIR_MODE = 0o700;
+const PI_EXTENSION_DIR_MODE = 0o700;
 
 /** `~/.pi/agent/extensions/fireworks-nexus` for the settings.json at `settingsPath`. */
 export function piExtensionDir(settingsPath) {

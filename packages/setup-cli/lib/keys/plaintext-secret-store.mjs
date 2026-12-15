@@ -46,7 +46,7 @@ export function plaintextSecretStoreAvailable(home) {
   return Boolean(plaintextSecretPath(home));
 }
 
-async function openPlaintextSecret(filePath, home, { readOnly = false } = {}) {
+async function openPlaintextSecret(filePath, { readOnly = false } = {}) {
   ensurePrivateParent(filePath, { create: false, chmod: !readOnly });
   if (process.platform !== "win32" && !readOnly) {
     const directory = await open(path.dirname(filePath), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -89,7 +89,7 @@ export async function readPlaintextSecret(home, { readOnly = false } = {}) {
     return null;
   }
   try {
-    const handle = await openPlaintextSecret(filePath, home, { readOnly });
+    const handle = await openPlaintextSecret(filePath, { readOnly });
     try {
       const content = readOnly
         ? await readBoundedUtf8FromHandle(handle, PLAINTEXT_READ_ONLY_MAX_BYTES)
@@ -121,7 +121,7 @@ export async function writePlaintextSecret(home, value) {
   }
   try {
     if (!(await lstat(filePath)).isSymbolicLink()) {
-      const handle = await openPlaintextSecret(filePath, home);
+      const handle = await openPlaintextSecret(filePath);
       await handle.close();
     }
   } catch (error) {

@@ -30,7 +30,7 @@ import { stripViaFireworksSuffix } from "./label-suffix.mjs";
 import { refreshListPriceCache } from "../pricing/list-price-cache.mjs";
 
 export const FIREWORKS_GATEWAY_URL = "https://api.fireworks.ai";
-export const KIND_SERVERLESS = "serverless";
+const KIND_SERVERLESS = "serverless";
 export const SERVERLESS_CODING_USE_CASE = "coding";
 /** @typedef {{ id: string, shortId: string, displayName: string, baseModelId?: string, kind: "serverless", serverlessMode?: string }} CatalogEntry */
 
@@ -49,7 +49,7 @@ export function autoCatalogEntry(modelId = AUTO_MODEL_ID) {
   };
 }
 
-export function shortIdFromResourceName(name) {
+function shortIdFromResourceName(name) {
   if (typeof name !== "string" || !name) {
     return "";
   }
@@ -651,7 +651,7 @@ function autoIdOfRouterRow(model) {
 // Tier recorded for a row the API serves through a `-us` router.
 const US_ROUTER_TIER = "us";
 // Tiers whose rows offer a model through a router only, never by its bare id.
-const ROUTER_ONLY_TIERS = new Set(["fast", US_ROUTER_TIER]);
+const ROUTER_ONLY_TIERS = new Set(["fast", "ultrafast", US_ROUTER_TIER]);
 
 /** Whether a usage identifier names a Fireworks US-only router (`…/routers/glm-5p3-us`). */
 function isUsRouterId(usageId) {
@@ -712,6 +712,33 @@ function modelUseCases(model) {
 function hasCodingUseCase(model) {
   const cases = modelUseCases(model);
   return Boolean(cases?.some((entry) => String(entry).trim().toLowerCase() === SERVERLESS_CODING_USE_CASE));
+}
+
+/**
+ * Filter flat `/v1/serverless/models` rows for the coding picker when the
+ * catalog carries `use_cases` tags. Keeps rows tagged `coding`, auto router
+ * rows, and untagged `ultrafast` mode rows whose base model is tagged `coding`.
+ * @param {object[]} models
+ */
+export function selectCodingPickerModels(models) {
+  if (!models.some((model) => modelUseCases(model) !== null)) {
+    return models;
+  }
+  const codingBaseModelIds = new Set(
+    models
+      .filter((model) => hasCodingUseCase(model))
+      .map((model) => model.name ?? model.id ?? "")
+      .filter(Boolean),
+  );
+  return models.filter((model) => {
+    if (hasCodingUseCase(model) || Boolean(autoIdOfRouterRow(model))) {
+      return true;
+    }
+    const modelId = model.name ?? model.id ?? "";
+    return flatModeTier(model) === "ultrafast"
+      && !modelUseCases(model)?.length
+      && codingBaseModelIds.has(modelId);
+  });
 }
 
 const MAX_RETAINED_RETIRED_PRICES = 500;
@@ -850,9 +877,7 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
     { allowModelChoice: Boolean(plan?.allowModelChoice) },
   );
   const hasUseCaseTags = models.some((model) => modelUseCases(model) !== null);
-  const pickerModels = hasUseCaseTags
-    ? models.filter((model) => hasCodingUseCase(model) || Boolean(autoIdOfRouterRow(model)))
-    : models;
+  const pickerModels = selectCodingPickerModels(models);
   const built = buildServerlessCatalogSnapshot(pickerModels);
   if (hasUseCaseTags) {
     // Price and record capabilities for every published serverless model without widening the coding picker.

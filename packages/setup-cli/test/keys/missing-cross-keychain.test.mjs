@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { access, cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -245,8 +245,15 @@ describe("stored-only key export with the keychain module missing", () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-export-norepair-"));
     const setupDir = await mkdtemp(path.join(os.tmpdir(), "fc-setup-norepair-"));
     try {
-      await cp(resolveSetupCliDir(), setupDir, { recursive: true });
-      await rm(path.join(setupDir, "node_modules", "cross-keychain"), { recursive: true, force: true });
+      // Never delete through a copied node_modules symlink into another checkout.
+      const source = resolveSetupCliDir();
+      const modules = path.join(source, "node_modules");
+      await cp(source, setupDir, { recursive: true, filter: (file) => file !== modules });
+      const installed = await realpath(modules);
+      await cp(installed, path.join(setupDir, "node_modules"), {
+        recursive: true,
+        filter: (file) => file !== path.join(installed, "cross-keychain"),
+      });
       // An npm on PATH that only leaves a marker: any repair attempt shows.
       const fakeBin = path.join(home, "fake-bin");
       const marker = path.join(home, "npm-ran");

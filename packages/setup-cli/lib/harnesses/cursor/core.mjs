@@ -149,7 +149,7 @@ export function cursorStateDbPath({ home = "", dbPath = "" } = {}) {
  * @param {string} dbPath
  * @returns {string}
  */
-export function cursorLocalStatePath(dbPath) {
+function cursorLocalStatePath(dbPath) {
   return path.join(path.dirname(path.dirname(path.dirname(path.resolve(dbPath)))), "Local State");
 }
 
@@ -206,7 +206,7 @@ export async function readCursorState(dbPath, { keychain = true } = {}) {
  * @param {object} blob the applicationUser blob
  * @returns {Promise<{ openAIKey: string, keyStored: boolean }>}
  */
-export async function readCursorOpenAiKeyWithoutKeychain(dbPath, blob) {
+async function readCursorOpenAiKeyWithoutKeychain(dbPath, blob) {
   const secretRaw = await readCursorValue(dbPath, CURSOR_AUTH_OPENAI_KEY_SECRET);
   const legacy = (await readCursorValue(dbPath, CURSOR_AUTH_OPENAI_KEY)) ?? "";
   if (plaintextMode()) {
@@ -230,7 +230,7 @@ export async function readCursorOpenAiKeyWithoutKeychain(dbPath, blob) {
  * @param {string} dbPath
  * @returns {Promise<string>}
  */
-export async function readCursorOpenAiKey(dbPath) {
+async function readCursorOpenAiKey(dbPath) {
   const secretRaw = await readCursorValue(dbPath, CURSOR_AUTH_OPENAI_KEY_SECRET);
   const secret = decryptSecret(secretRaw ?? "", {
     variant: "cursor",
@@ -248,7 +248,7 @@ export async function readCursorOpenAiKey(dbPath) {
 /* -------------------------------------------------------------------------- */
 
 /** @returns {object} a blank aiSettings-shaped object */
-export function emptyAiSettings() {
+function emptyAiSettings() {
   return {
     userAddedModels: [],
     modelOverrideEnabled: [],
@@ -343,7 +343,7 @@ export function removeFireconnectModels(blob) {
  * collide with Cursor's own `auto` router.
  * Azure deployment names and unrelated models pass through unchanged.
  */
-export function shortenCursorFireworksModelRefs(blob) {
+function shortenCursorFireworksModelRefs(blob) {
   return withAiSettings(blob, (ai) => {
     ai.userAddedModels = dedupe(
       [...(ai.userAddedModels ?? [])].map(cursorModelRef),
@@ -609,7 +609,7 @@ export function setUseOpenAiKey(blob, enabled) {
  * @param {object} blob
  * @returns {boolean}
  */
-export function cursorHasFireconnectMarkers(blob) {
+function cursorHasFireconnectMarkers(blob) {
   const ai = blob?.aiSettings ?? {};
   return (ai[FIRECONNECT_ADDED_FIELD]?.length > 0)
     || (ai[FIRECONNECT_TOUCHED_MODES_FIELD]?.length > 0)
@@ -829,7 +829,7 @@ export async function relocateLegacyCursorBackups({ home, dataDir }) {
  * @param {{ appUserExisted: boolean, appUserRaw: string, openAIKey: string }} snapshot
  * @returns {Promise<void>}
  */
-export async function writeCursorBackup(dataDir, dbPath, snapshot) {
+async function writeCursorBackup(dataDir, dbPath, snapshot) {
   const backupPath = cursorBackupPath(dataDir, dbPath);
   ensurePrivateParent(backupPath);
   await writeJson(backupPath, { dbPath: path.resolve(dbPath), snapshot }, { mode: 0o600 });

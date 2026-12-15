@@ -14,11 +14,9 @@ export async function loadNodeSqlite() {
   }
   nodeSqliteChecked = true;
   try {
-    // `node:sqlite` emits an ExperimentalWarning on import. It is filtered by
-    // the persistent handler installed in bin/nexus.mjs — suppressing it
-    // around this import does not work, because `process.emitWarning` defers
-    // to `process.nextTick`, so the warning fires after any local window here
-    // would have closed.
+    // The ExperimentalWarning from this import is filtered by the handler in
+    // bin/nexus.mjs. Suppressing it here would not work: `process.emitWarning`
+    // defers to `process.nextTick`, after any local window has closed.
     const mod = await import("node:sqlite");
     NodeSqlite = mod.DatabaseSync;
   } catch {
@@ -28,10 +26,9 @@ export async function loadNodeSqlite() {
 }
 
 /**
- * A JS string as a SQL text literal: quoted with single quotes doubled, as
- * always. A value holding a control character (newline, NUL) is written as
- * a hex blob cast to TEXT instead, so nothing in it can end the literal or
- * start a line of its own for the sqlite3 shell to interpret.
+ * A JS string as a SQL text literal, single quotes doubled. A value with a
+ * control character (newline, NUL) becomes a hex blob cast to TEXT, so it
+ * cannot end the literal or start a new line for the sqlite3 shell.
  * @param {unknown} s
  */
 export function sqlText(s) {

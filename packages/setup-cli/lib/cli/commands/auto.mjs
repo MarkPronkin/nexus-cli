@@ -60,7 +60,7 @@ export function describeAutoConfig(auto, keys = { anthropic: false, openai: fals
  * restrictions. CLI output renders it; help and the README mirror the
  * same words. Do not paraphrase it per surface.
  */
-export const AUTO_ACCOUNT_RESTRICTIONS_LINE =
+const AUTO_ACCOUNT_RESTRICTIONS_LINE =
   "Your account's model restrictions always apply first";
 
 function printAccountRestrictionsNote() {

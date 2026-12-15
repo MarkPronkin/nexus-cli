@@ -33,16 +33,14 @@ export function supportsOpenaiApiKeyFlag(firerouter) {
 }
 
 /**
- * Provider-key headers Nexus Auto (`auto`) reads, for harnesses whose config
- * carries per-request headers (`byok: "value"`). Each key is the one saved
- * with `nexus auto --anthropic-api-key` / `--openai-api-key`, else a header
- * already in the harness's config, so a repeat `on` keeps a key added by
- * hand. Exported ANTHROPIC_API_KEY / OPENAI_API_KEY are never read: a key in
- * the environment is often there for another tool, and sending it makes
- * Anthropic or OpenAI bill closed-model turns. Never prompts; a missing key
- * stays absent and `auto` falls back to Provider Keys or open models. While
- * the `nexus auto` scope leaves a provider out, no key is sent for it.
- *
+ * Provider-key headers Nexus Auto (`auto`) reads, for `byok: "value"`
+ * harnesses. Each key is the one saved with `nexus auto --anthropic-api-key` /
+ * `--openai-api-key`, else a header already in the harness's config, so a
+ * repeat `on` keeps a hand-added key. Exported ANTHROPIC_API_KEY /
+ * OPENAI_API_KEY are never read: they are often there for another tool, and
+ * sending one makes Anthropic or OpenAI bill closed-model turns. Never
+ * prompts; a missing key stays absent and `auto` falls back to Provider Keys
+ * or open models. A provider outside the `nexus auto` scope gets no key.
  * @param {{ home?: string, settingsEnv?: Record<string, string>, anthropic?: boolean, openai?: boolean }} args
  *   `anthropic` / `openai`: whether this harness forwards that provider's key
  *   (false where the harness's own sign-in covers the provider)

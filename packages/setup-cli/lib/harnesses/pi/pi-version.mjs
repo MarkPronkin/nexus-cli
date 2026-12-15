@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { accessSync, constants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -7,6 +8,7 @@ import {
   commandFallbackDirs,
   findCommand,
 } from "../../harness/detect.mjs";
+import { readSmallRegularFile } from "../../harness/owned-asset-dir.mjs";
 import { compareVersions } from "../../system/release-notes.mjs";
 import { isAbsoluteWindowsPath, windowsPathEntries } from "../../system/win-command.mjs";
 import { windowsProgramFilesRoots } from "../../system/windows-install-roots.mjs";
@@ -166,7 +168,7 @@ function isTrustedWindowsMetadataPath(filePath, { env = process.env, home = "" }
   });
 }
 
-function isTrustedLocalMetadataPath(filePath, platform, { env = process.env, home = "" } = {}) {
+function isTrustedLocalMetadataPath(filePath, platform, { env = process.env, home = "", allowOwnGroupWrite = true } = {}) {
   if (platform === "win32") {
     return isTrustedWindowsMetadataPath(filePath, { env, home });
   }
@@ -174,7 +176,7 @@ function isTrustedLocalMetadataPath(filePath, platform, { env = process.env, hom
     const stats = statSync(filePath);
     if ((stats.mode & 0o002) !== 0) return false;
     if ((stats.mode & 0o020) !== 0) {
-      const sameOwnGroup = typeof process.getuid === "function"
+      const sameOwnGroup = allowOwnGroupWrite && typeof process.getuid === "function"
         && typeof process.getgid === "function"
         && stats.uid === process.getuid()
         && stats.gid === process.getgid();
@@ -235,9 +237,11 @@ function hasEnclosingGitDir(dir, realHome) {
 }
 
 function isGlobalPackageManagerRoot(dir, realHome) {
-  if (!realHome || hasEnclosingGitDir(dir, realHome)) return false;
+  if (!realHome) return false;
   const rel = path.relative(realHome, dir).replace(/\\/g, "/").toLowerCase();
+  // Rule out dirs outside home first: the .git walk from one would never reach home and stop.
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  if (hasEnclosingGitDir(dir, realHome)) return false;
   return /^(?:\.config\/yarn\/global|\.local\/share\/pnpm\/global(?:\/[^/]+)?|library\/pnpm\/global(?:\/[^/]+)?|appdata\/local\/yarn\/data\/global|appdata\/local\/pnpm\/global(?:\/[^/]+)?|\.bun\/install\/global|\.volta\/tools\/image\/packages\/[^/]+)$/.test(rel);
 }
 
@@ -402,7 +406,10 @@ function nodeModulesOwnerDir(candidatePath) {
   return "";
 }
 
-function enclosingWorkspaceRoots(targetPath, { home = "", env = process.env, cwd = "", startAboveNodeModules = false } = {}) {
+function enclosingWorkspaceRoots(targetPath, {
+  home = "", env = process.env, cwd = "", startAboveNodeModules = false, stopAtGlobalToolRoot = true,
+  firstMatchOnly = false, ignorePiMarkerAt = "",
+} = {}) {
   if (!targetPath) return [];
   let current;
   try {
@@ -424,16 +431,16 @@ function enclosingWorkspaceRoots(targetPath, { home = "", env = process.env, cwd
       realHome = "";
     }
   }
-  const envToolRoots = resolveEnvToolRoots(env, { realHome, cwd });
+  const envToolRoots = stopAtGlobalToolRoot ? resolveEnvToolRoots(env, { realHome, cwd }) : undefined;
   const roots = [];
   const fsRoot = path.parse(current).root;
-  while (current && current !== fsRoot) {
-    if (isGlobalToolRoot(current, realHome, envToolRoots)) break;
-    const hasGit = existsSync(path.join(current, ".git"));
-    const hasProjectPi = existsSync(path.join(current, ".pi"));
-    const hasProjectManifest = PROJECT_MANIFEST_MARKERS.some((marker) => existsSync(path.join(current, marker)));
-    if (hasGit || hasProjectPi || hasProjectManifest) {
+  while (current && (current !== fsRoot || !stopAtGlobalToolRoot)) {
+    if (stopAtGlobalToolRoot && isGlobalToolRoot(current, realHome, envToolRoots)) break;
+    if (existsSync(path.join(current, ".git"))
+      || (current !== ignorePiMarkerAt && existsSync(path.join(current, ".pi")))
+      || PROJECT_MANIFEST_MARKERS.some((marker) => existsSync(path.join(current, marker)))) {
       roots.push(current);
+      if (firstMatchOnly) break;
     }
     const parent = path.dirname(current);
     if (parent === current) break;
@@ -485,6 +492,106 @@ function matchesDeclaredEntrypoint(pkg, pkgDir, realBin, platform, { cwd = "", e
   }
 }
 
+// releases-v1 POSIX launchers, with and without the installer-managed Node PATH block.
+const MANAGED_LAUNCHER_HASHES = new Set([
+  "da0c6a49fe94aadc9765cc7afc6ba6b17e553eed0247d0385c160bc188f5cfbb",
+  "99142ef3d4cd5ce154cc568c6e915930632808dd7010666e514551c1430ffd3d",
+]);
+
+function matchesManagedLauncher(file) {
+  const source = readSmallRegularFile(file, 8 * 1024);
+  return source !== null && source !== undefined && MANAGED_LAUNCHER_HASHES.has(createHash("sha256").update(source).digest("hex"));
+}
+
+function managedPiPackageDir(bin, realBin, { platform, cwd, env, home, onManagedWorkspace }) {
+  if (platform === "win32" || !path.isAbsolute(bin)) return null;
+  try {
+    const effectiveHome = home || env.HOME || os.homedir();
+    const realHome = realpathSync(effectiveHome);
+    const agent = path.join(realHome, ".pi", "agent");
+    if (realBin !== path.join(agent, "bin", "pi")) return null;
+
+    const trustOptions = { env, home: realHome, allowOwnGroupWrite: false };
+    const trusted = (target) => {
+      for (let dir = target; dir !== realHome; dir = path.dirname(dir)) {
+        if (!isTrustedLocalMetadataPath(dir, platform, trustOptions)) return false;
+      }
+      return isTrustedLocalMetadataPath(realHome, platform, trustOptions);
+    };
+    const readMetadata = (file, limit) => realpathSync(file) === file && trusted(file)
+      ? readSmallRegularFile(file, limit)?.toString("utf8")
+      : undefined;
+    const binDir = realpathSync(path.dirname(bin));
+    const relBinDir = path.relative(effectiveHome, path.dirname(bin));
+    const install = path.join(agent, "install");
+    if (path.resolve(realHome, relBinDir) !== binDir || !isInsideDirectory(binDir, realHome)) return null;
+    const uid = process.getuid?.();
+    const verifyChain = (start, end, releaseRoot, direct = false) => {
+      let current = start;
+      for (let depth = 0; depth < 16; depth += 1) {
+        const parent = path.dirname(current);
+        if (!isInsideDirectory(parent, realHome) || realpathSync(parent) !== parent || !trusted(parent)
+          || hasEnclosingGitDir(parent, realHome)
+          || enclosingWorkspaceRoots(parent, { home: realHome, cwd, env, startAboveNodeModules: Boolean(releaseRoot) })
+            .some((root) => root !== releaseRoot)) return false;
+        const entry = lstatSync(current);
+        if (uid === undefined || entry.uid !== uid) return false;
+        // POSIX link permissions are not enforced; its containing directory controls replacement.
+        if (!entry.isSymbolicLink()) return (depth > 0) !== direct && current === end && entry.isFile() && (entry.mode & 0o022) === 0;
+        const target = readlinkSync(current);
+        if (/(?:^|\/)\.\.(?:\/|$)/.test(target.replace(/^(?:\.\.\/)+/, ""))) return false;
+        current = path.resolve(parent, target);
+      }
+      return false;
+    };
+    // With no usable bin dir on PATH, Pi's installer makes the launcher itself
+    // the entrypoint and records it as "script" instead of linking to it.
+    const entrypoint = path.join(binDir, path.basename(bin));
+    const direct = entrypoint === realBin;
+    if (!verifyChain(entrypoint, realBin, undefined, direct) || !matchesManagedLauncher(realBin)) return null;
+    const [workspaceRoot] = enclosingWorkspaceRoots(realHome, {
+      stopAtGlobalToolRoot: false, firstMatchOnly: true, ignorePiMarkerAt: realHome,
+    });
+    if (workspaceRoot) {
+      onManagedWorkspace?.(workspaceRoot);
+      return null;
+    }
+    const manifest = JSON.parse(readMetadata(path.join(install, "managed-install.json"), MAX_PACKAGE_JSON_BYTES) ?? "null");
+    if (manifest?.kind !== "pi-managed-install" || manifest.layout !== "releases-v1"
+      || typeof manifest.entrypoint?.path !== "string") return null;
+    const linked = manifest.entrypoint.type === "symlink";
+    if (!linked && !(direct && manifest.entrypoint.type === "script")) return null;
+    const recorded = manifest.entrypoint.path.startsWith("~/")
+      ? path.join(effectiveHome, manifest.entrypoint.path.slice(2))
+      : manifest.entrypoint.path;
+    if (!path.isAbsolute(recorded)) return null;
+    // Rerunning the installer once a bin dir is on PATH records a link, while an
+    // older PATH entry can still reach the launcher itself: the link must lead to it.
+    // The marker names the link by the home path the installer saw, as PATH does.
+    if (direct && linked
+      ? !verifyChain(path.resolve(realHome, path.relative(effectiveHome, recorded)), realBin)
+      : path.resolve(recorded) !== path.resolve(bin)) return null;
+
+    const pointer = readMetadata(path.join(install, "current-version"), 256);
+    const version = /^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)\n$/.exec(pointer ?? "")?.[1];
+    if (!version) return null;
+    const releaseRoot = path.join(install, "releases", version);
+    const modules = path.join(releaseRoot, "node_modules");
+    const pkgDir = path.join(modules, "@earendil-works", "pi-coding-agent");
+    const pkg = JSON.parse(readMetadata(path.join(pkgDir, "package.json"), MAX_PACKAGE_JSON_BYTES) ?? "null");
+    if (!hasStandardNpmPackageLayout(pkg, pkgDir) || pkg.version !== version) return null;
+    const declared = declaredPiBinPath(pkg, pkgDir);
+    const releaseBin = path.join(modules, ".bin", "pi");
+    if (!declared || realpathSync(declared) !== declared || !trusted(declared) || !statSync(declared).isFile()
+      || realpathSync(path.dirname(releaseBin)) !== path.dirname(releaseBin) || !trusted(path.dirname(releaseBin))
+      || realpathSync(releaseBin) !== declared || !verifyChain(releaseBin, declared, releaseRoot)) return null;
+    accessSync(declared, constants.X_OK);
+    return pkgDir;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Locate the `@earendil-works/pi-coding-agent` or `@mariozechner/pi-coding-agent`
  * package directory that owns `bin` (via symlink resolution or Windows npm shim layout).
@@ -493,12 +600,12 @@ function matchesDeclaredEntrypoint(pkg, pkgDir, realBin, platform, { cwd = "", e
  * entrypoint matches `bin` and whose metadata path is trusted on the host OS.
  * @param {string} bin
  * @param {string} [platform]
- * @param {{ verifyEntrypoint?: boolean, cwd?: string, env?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @param {{ verifyEntrypoint?: boolean, cwd?: string, env?: NodeJS.ProcessEnv, home?: string, onManagedWorkspace?: (root: string) => void }} [options]
  */
 export function piPackageDirForBinary(
   bin,
   platform = process.platform,
-  { verifyEntrypoint = false, cwd = "", env = process.env, home = "" } = {},
+  { verifyEntrypoint = false, cwd = "", env = process.env, home = "", onManagedWorkspace } = {},
 ) {
   let realBin = "";
   let current = "";
@@ -509,6 +616,11 @@ export function piPackageDirForBinary(
     current = "";
   }
   if (current) {
+    if (platform !== "win32" && path.basename(realBin) === "pi"
+      && path.basename(current) === "bin" && path.basename(path.dirname(current)) === "agent"
+      && path.basename(path.dirname(path.dirname(current))) === ".pi") {
+      return managedPiPackageDir(bin, realBin, { platform, cwd, env, home, onManagedWorkspace });
+    }
     for (let depth = 0; depth < 6; depth += 1) {
       const pkg = readBoundedPackageJson(path.join(current, "package.json"));
       if (isPiAgentPackage(pkg)) {
@@ -563,10 +675,46 @@ export function piPackageDirForBinary(
   return null;
 }
 
-function packageVersionForBinary(bin, platform, { cwd, env, home }) {
-  const pkgDir = piPackageDirForBinary(bin, platform, { verifyEntrypoint: true, cwd, env, home });
-  if (!pkgDir) return "";
-  return parsePiVersion(readBoundedPackageJson(path.join(pkgDir, "package.json"))?.version);
+/**
+ * The working directory, or null when it was removed (process.cwd() throws
+ * then). The project-local checks need it, so lookups fail closed on null.
+ */
+export function currentDirOrNull() {
+  try {
+    return process.cwd();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The `pi` that would run: the PATH winner (or a standard fallback dir when
+ * PATH has none), or "" when the winner is relative or PATH is explicitly empty.
+ * @param {{ env?: NodeJS.ProcessEnv, platform?: string, root?: string, home?: string, cwd?: string }} [options]
+ */
+export function resolvedPiBinary({
+  env = process.env,
+  platform = process.platform,
+  root = "/",
+  home = env.HOME || os.homedir(),
+  cwd = currentDirOrNull(),
+} = {}) {
+  // Without a working directory the project-local checks can't run: no Pi.
+  if (cwd === null) return "";
+  return resolvePiExecutable({ env, platform, root, home, cwd });
+}
+
+export function installedPiPackageDir({
+  env = process.env,
+  platform = process.platform,
+  root = "/",
+  home = env.HOME || os.homedir(),
+  cwd = currentDirOrNull(),
+  onManagedWorkspace,
+} = {}) {
+  if (cwd === null) return null;
+  const bin = resolvePiExecutable({ env, platform, root, home, cwd });
+  return bin ? piPackageDirForBinary(bin, platform, { verifyEntrypoint: true, cwd, env, home, onManagedWorkspace }) : null;
 }
 
 /**
@@ -577,21 +725,19 @@ function packageVersionForBinary(bin, platform, { cwd, env, home }) {
  * Pure filesystem metadata lookup: reads the resolved binary's owning
  * `package.json` and never executes `pi` (failing closed when package metadata
  * is unavailable).
- * @param {{ env?: NodeJS.ProcessEnv, platform?: string, root?: string, home?: string, cwd?: string }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, platform?: string, root?: string, home?: string, cwd?: string, onManagedWorkspace?: (root: string) => void }} [options]
  */
 export function installedPiVersion({
   env = process.env,
   platform = process.platform,
   root = "/",
   home = env.HOME || os.homedir(),
-  cwd = process.cwd(),
+  cwd = currentDirOrNull(),
+  onManagedWorkspace,
 } = {}) {
   try {
-    const bin = resolvePiExecutable({ env, platform, root, home, cwd });
-    if (!bin) {
-      return "";
-    }
-    return packageVersionForBinary(bin, platform, { cwd, env, home });
+    const pkgDir = installedPiPackageDir({ env, platform, root, home, cwd, onManagedWorkspace });
+    return pkgDir ? parsePiVersion(readBoundedPackageJson(path.join(pkgDir, "package.json"))?.version) : "";
   } catch {
     return "";
   }
@@ -607,6 +753,20 @@ export function piSupportsProjectTrust(version) {
   return true;
 }
 
+/** Whether Pi's own installer launcher exists but isn't the `pi` this process resolves. */
+function managedPiLauncherIsShadowed({ env, platform, root, home, cwd }) {
+  if (platform === "win32" || !home) return false;
+  try {
+    const launcher = path.join(home, ".pi", "agent", "bin", "pi");
+    if (!statSync(launcher).isFile()) return false;
+    accessSync(launcher, constants.X_OK);
+    const found = resolvePiExecutable({ env, platform, root, home, cwd });
+    return !found || realpathSync(found) !== realpathSync(launcher);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Return an actionable reason why Nexus must not store an API credential in
  * Pi, or "" when Pi enforces per-project trust.
@@ -617,6 +777,7 @@ export function piSupportsProjectTrust(version) {
  *   platform?: string,
  *   root?: string,
  *   home?: string,
+ *   cwd?: string,
  *   version?: string,
  * }} [options]
  */
@@ -627,6 +788,7 @@ export function piProjectTrustIssue({
   platform = process.platform,
   root = "/",
   home = env.HOME || os.homedir(),
+  cwd = currentDirOrNull(),
   version,
   retryCommand = "nexus pi on",
 } = {}) {
@@ -636,9 +798,21 @@ export function piProjectTrustIssue({
       + "untrusted project extensions with access to Pi's credentials. "
       + `Set \`defaultProjectTrust\` to "ask" or "never" (or remove it), then run \`${retryCommand}\` again.`;
   }
+  let managedWorkspace;
   const installed = version !== undefined
     ? parsePiVersion(version)
-    : installedPiVersion({ env, platform, root, home });
+    : installedPiVersion({ env, platform, root, home, cwd, onManagedWorkspace: (workspace) => { managedWorkspace = workspace; } });
+  if (!installed && managedWorkspace) {
+    return "Nexus could not trust managed Pi because it found a project marker in or above your home directory: "
+      + `${JSON.stringify(managedWorkspace)}. Check for a Git checkout or package manifest there, or use a trusted global Pi installation.`;
+  }
+  if (!installed && version === undefined && managedPiLauncherIsShadowed({ env, platform, root, home, cwd })) {
+    // Installing another Pi here would leave two; the one already installed
+    // only needs to be the `pi` this process finds.
+    return "Could not determine the installed Pi version. Pi's own installer put `pi` in "
+      + "~/.pi/agent/bin, but that is not the `pi` Nexus finds on its PATH, so Nexus can't check it. "
+      + `Run \`${retryCommand}\` from a terminal where \`pi\` works.`;
+  }
   if (!installed) {
     return "Could not determine the installed Pi version. Nexus requires Pi "
       + `${PI_PROJECT_TRUST_MIN_VERSION} or newer (with per-project trust gating) before storing `

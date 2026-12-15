@@ -1,14 +1,12 @@
 /**
  * A command a harness runs without a shell (Codex's credential export) that
- * keeps working after the Node it was set up with goes away. Version managers
- * (nvm, fnm, Volta, asdf, mise) install each Node under a versioned path, and
- * removing that version would otherwise break every session until `on` runs
- * again. The command is `/bin/sh -c <NODE_FINDER_SCRIPT> <node> <args…>`: it
- * execs the recorded Node when it is still there (one extra `sh` exec), and
- * only otherwise looks for another Node new enough to run Nexus. The script
- * is fixed text; every path and argument arrives as a positional parameter,
- * and nothing but the chosen Node writes to stdout (the caller reads a secret
- * from it).
+ * keeps working after a version manager (nvm, fnm, Volta, asdf, mise) removes
+ * the Node it was set up with. The command is
+ * `/bin/sh -c <NODE_FINDER_SCRIPT> <node> <args…>`: it execs the recorded
+ * Node when it is still there, and only otherwise looks for another Node new
+ * enough to run Nexus. The script is fixed text; every path and argument
+ * arrives as a positional parameter, and nothing but the chosen Node writes
+ * to stdout (the caller reads a secret from it).
  *
  * Claude Code's apiKeyHelper runs in any project folder, whose settings can
  * set session variables, so it uses NODE_FINDER_STRICT_SCRIPT instead: it
@@ -33,7 +31,7 @@ export const NODE_FINDER_MARKER = "# nexus: run with this Node";
  * The marker of the one-line script: a `:` no-op instead of a comment, which
  * would swallow the rest of the line.
  */
-export const NODE_FINDER_ONE_LINE_MARKER = ": nexus: run with this Node";
+const NODE_FINDER_ONE_LINE_MARKER = ": nexus: run with this Node";
 
 export const NODE_FINDER_SHELL = "/bin/sh";
 
@@ -95,13 +93,12 @@ export const NODE_CODE_LOADING_ENV = Object.freeze([
 
 /**
  * NODE_FINDER_STRICT_SCRIPT's fallbacks after the recorded Node, in order:
- * nvm's and fnm's Nodes under
- * the home the command's own `--home` names (`$h`), then where package
- * managers put it. Never PATH, HOME or NVM_DIR: those are session variables
- * a project's settings can set, so they could point at a workspace Node,
- * which would then read the key store. Nor Volta, mise or asdf shims: each
- * picks its Node from session variables (VOLTA_HOME, MISE_DATA_DIR, …).
- * Without an absolute `--home`, only the fixed system places.
+ * nvm's and fnm's Nodes under the home the command's own `--home` names
+ * (`$h`), then where package managers put it. Never PATH, HOME or NVM_DIR:
+ * a project's settings can set those session variables, so they could point
+ * at a workspace Node, which would then read the key store. Nor Volta, mise
+ * or asdf shims: each picks its Node from session variables (VOLTA_HOME,
+ * MISE_DATA_DIR, …). Without an absolute `--home`, only the fixed system places.
  */
 const HOME_FALLBACKS = [
   "\"$h/.nvm\"/versions/node/*/bin/node",
@@ -111,8 +108,8 @@ const HOME_FALLBACKS = [
 const SYSTEM_FALLBACKS = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
 
 const STRICT_SCRIPT_LINES = [
-  // A project's settings can set these for the session; either would load
-  // code into the Node that reads the key store.
+  // A project's settings can set these for the session; any of them would
+  // load code into the Node that reads the key store.
   `unset ${NODE_CODE_LOADING_ENV.join(" ")}`,
   "[ -x \"$0\" ] && exec \"$0\" \"$@\"",
   `ok() { [ -x "$1" ] && "$1" -e 'process.exit(+process.versions.node.split(".")[0] < ${NODE_FINDER_MIN_MAJOR} ? 1 : 0)' >/dev/null 2>&1; }`,
@@ -136,11 +133,10 @@ export const NODE_FINDER_STRICT_ONE_LINE_SCRIPT = [
 ].join("; ");
 
 /**
- * On Windows, where Claude Code runs an apiKeyHelper through cmd.exe and
- * there is no /bin/sh: the start of the command, which clears Node's
- * code-loading variables before the Node that follows starts (cmd.exe's
- * `set "NAME="` removes NAME). Verified with Claude Code 2.1.337 on Windows:
- * without it, NODE_OPTIONS from settings reaches that Node.
+ * The start of the command on Windows, where Claude Code runs an apiKeyHelper
+ * through cmd.exe and there is no /bin/sh: clears Node's code-loading
+ * variables before the Node that follows starts. Verified with Claude Code
+ * 2.1.337 on Windows: without it, NODE_OPTIONS from settings reaches that Node.
  */
 export const WINDOWS_NODE_ENV_CLEAR = 'set "NODE_OPTIONS=" & set "NODE_PATH=" & set "OPENSSL_CONF=" & set "OPENSSL_MODULES=" & set "OPENSSL_ENGINES=" & ';
 

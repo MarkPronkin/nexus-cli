@@ -68,7 +68,7 @@ import { link, openInBrowser } from "../ui/term.mjs";
  * `nexus login --account`). NEXUS_WEB_AUTH=on skips the probe (development
  * against a local web app), off turns browser sign-in off, auto probes.
  */
-export const WEB_APP_URL = (process.env.NEXUS_WEB_APP_URL?.trim() || "https://app.fireworks.ai").replace(/\/+$/, "");
+const WEB_APP_URL = (process.env.NEXUS_WEB_APP_URL?.trim() || "https://app.fireworks.ai").replace(/\/+$/, "");
 
 const CALLBACK_PORT = 18000;
 /** The forward an SSH user needs, run on their own computer. */
@@ -523,7 +523,7 @@ async function redeemForKey({ baseUrl, code, verifier, redirectUri, keyName, set
  * @param {string} question @param {{ timeoutMs?: number }} [options]
  * @returns {Promise<string>}
  */
-export async function readPastedCode(question, { timeoutMs = CALLBACK_TIMEOUT_MS } = {}) {
+async function readPastedCode(question, { timeoutMs = CALLBACK_TIMEOUT_MS } = {}) {
   const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: Boolean(process.stdin.isTTY) });
   const signal = AbortSignal.timeout(timeoutMs);
   const closed = new Promise((resolve) => rl.once("close", () => resolve("")));

@@ -1,11 +1,9 @@
 import process from "node:process";
 
 /**
- * Single color-enable policy for the whole CLI (ui, term, usage, spinners).
- * Honors NO_COLOR, FORCE_COLOR, TERM=dumb, and TTY — per no-color.org and
- * common Node/chalk conventions. `NO_COLOR=""` still allows color (legacy
- * interactive flows relied on this).
- *
+ * The CLI's single color policy (ui, term, usage, spinners): honors NO_COLOR,
+ * FORCE_COLOR, TERM=dumb, and TTY, per no-color.org. `NO_COLOR=""` still
+ * allows color (legacy interactive flows relied on this).
  * @param {{ isTTY?: boolean }} [stream]
  * @param {NodeJS.ProcessEnv} [env]
  */
@@ -38,14 +36,13 @@ export function terminalTheme(env = process.env) {
 }
 
 /**
- * False for macOS Terminal.app unless it advertises truecolor via COLORTERM.
- * A Terminal.app without truecolor reads `38;2;R;G;B` as separate SGR codes,
- * so a channel of 100-107 turns on a bright background that the `39` close
- * never resets. Callers fall back to the nearest 256-color index.
+ * False for macOS Terminal.app unless COLORTERM advertises truecolor: without
+ * it, `38;2;R;G;B` is read as separate SGR codes, so a channel of 100-107
+ * turns on a bright background that `39` never resets. Callers fall back to
+ * the nearest 256-color index.
  *
- * Kept free of npm deps so CI helpers that load `ui` (via model-list) work
- * without `npm ci`.
- *
+ * No npm deps, so CI helpers that load `ui` (via model-list) work without
+ * `npm ci`.
  * @param {NodeJS.ProcessEnv} [env]
  */
 export function truecolorSupported(env = process.env) {

@@ -646,6 +646,9 @@ export async function writeCodexConfig(home, { apiKey = FW_CODEX_KEY, envRef = f
     'wire_api = "responses"',
     ...authLines,
     "requires_openai_auth = false",
+    // Every Nexus-written provider carries this attribution, which tells it
+    // apart from a personal provider with the same ID and URL.
+    'http_headers = { "X-Title" = "Codex", "HTTP-Referer" = "nexus/unknown" }',
     "",
   ].join("\n");
   await mkdir(path.dirname(configPath), { recursive: true });
