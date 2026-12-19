@@ -16,6 +16,7 @@ import { WEB_SIGNUP_URL } from "../sign-in-page.mjs";
 import {
   BROWSER_SIGNIN_NO_ACCOUNT_FAILURE,
   accountIdOfUserName,
+  findAccountForIdToken,
   listAccountsForIdToken,
   mintApiKeyForAccount,
   mintedKeyName,
@@ -41,7 +42,7 @@ import {
   promptYesNo,
 } from "./prompts.mjs";
 
-const ACCOUNT_KIND_TIMEOUT_MS = 5_000;
+const SSO_ACCOUNT_LOOKUP_TIMEOUT_MS = 15_000;
 
 /**
  * What a sign-in ended with, for `nexus login --json`. Flows fill it in; it
@@ -228,7 +229,9 @@ async function completeMintedSignIn(home, {
   if (mint.confirmRefresh) {
     if (stored.unconfirmed?.length) {
       const desktopHint = stored.unconfirmed.find(({ label }) => label === "Claude Desktop")?.hint;
-      const recovery = desktopHint ? `. Run \`${desktopHint}\`, then quit and reopen Claude Desktop` : "";
+      const whys = stored.unconfirmed.map(({ why }) => why).filter(Boolean);
+      const recovery = (desktopHint ? `. Run \`${desktopHint}\`, then quit and reopen Claude Desktop` : "")
+        + (whys.length ? `. ${whys.join(" ").replace(/\.$/, "")}` : "");
       return refreshNotConfirmed(home, {
         confirmed: { failure: `These harnesses still use the previous key: ${[...new Set(stored.unconfirmed.map(({ label }) => label))].join(", ")}. Disconnect or repair the affected Fireworks configuration before retrying${recovery}` },
         rollback,
@@ -686,7 +689,7 @@ export async function runBrowserFlow(home, { nextHint = true, accountType, rotat
     return false;
   }
   if (tokens.ssoAccountId) {
-    return finishSsoSignIn(home, tokens, tokens.ssoAccountId, { nextHint, say, report, replaces });
+    return finishSsoSignIn(home, tokens, tokens.ssoAccountId, { nextHint, say, report, replaces, rotate });
   }
 
   const listed = await listAccountsForIdToken(tokens.idToken);
@@ -765,31 +768,43 @@ async function runSsoBrowserFlow(home, accountId, { nextHint = true, report, rot
     say(tokens.failure);
     return false;
   }
-  return finishSsoSignIn(home, tokens, accountId, { nextHint, say, report, replaces });
+  return finishSsoSignIn(home, tokens, accountId, { nextHint, say, report, replaces, rotate });
 }
 
 /** Join the custom-SSO account if needed, then mint and store its key. */
-async function finishSsoSignIn(home, tokens, accountId, { nextHint, say, report, replaces = null }) {
+async function finishSsoSignIn(home, tokens, accountId, { nextHint, say, report, replaces = null, rotate = false }) {
   const jit = await createUserJit(tokens.idToken, accountId);
   if (!jit.ok) {
     fail(`  ${jit.failure}`);
     return true;
   }
 
-  // Best-effort: an SSO sign-in names its account, so the list is only read
-  // for the account kind; a failed or slow lookup leaves it unknown.
-  // The request itself is aborted at the deadline, so a stalled response
-  // can't keep the CLI running after sign-in.
-  const listed = await listAccountsForIdToken(tokens.idToken, {
-    signal: AbortSignal.timeout(ACCOUNT_KIND_TIMEOUT_MS),
+  const accountName = `accounts/${accountId}`;
+  const listed = await findAccountForIdToken(tokens.idToken, accountName, {
+    signal: AbortSignal.timeout(SSO_ACCOUNT_LOOKUP_TIMEOUT_MS),
   }).catch(() => null);
+  if (!listed?.ok) {
+    const failure = `Could not verify ${accountName} before creating an API key.`;
+    const retryCmd = rotate ? "nexus login --force" : `nexus login --account ${accountId}`;
+    fail(`  ${failure} Run ${accent(retryCmd)} to try again.`);
+    reportError(report, "server_error", failure);
+    return true;
+  }
+  if (!listed.found) {
+    const failure = `You signed in, but you're not a member of "${accountId}" yet — ask your account admin to add you.`;
+    fail(`  ${failure}`);
+    reportError(report, "permission_denied", failure);
+    return true;
+  }
+  const accountType = listed.isNexus ? "nexus" : "platform";
   const completed = await completeMintedSignIn(home, {
-    mint: (keyName) => mintApiKeyForAccount(tokens.idToken, `accounts/${accountId}`, { email: tokens.email, keyName, ssoSignIn: true }),
+    mint: (keyName) => mintApiKeyForAccount(tokens.idToken, accountName, {
+      email: tokens.email, keyName, ssoSignIn: true, nexusScoped: accountType === "nexus",
+    }),
     idToken: tokens.idToken,
     email: tokens.email,
-    accountName: `accounts/${accountId}`,
-    accountType: !listed?.ok ? "unknown"
-      : listed.nexusAccountNames.includes(`accounts/${accountId}`) ? "nexus" : "platform",
+    accountName,
+    accountType,
     fallbackAccountId: accountId,
     rememberSsoAccountId: accountId,
     nextHint,
@@ -861,6 +876,9 @@ export async function runInteractiveSignIn(home, { nextHint = true, accountType:
         fail(`Sign-in didn't finish. Run ${accent("nexus login")} to try again.`);
         return false;
       }
+      if (report.error) {
+        return false;
+      }
       return signInSucceeded(home);
     }
   }
@@ -877,6 +895,9 @@ export async function runInteractiveSignIn(home, { nextHint = true, accountType:
   }
   if (!handled) {
     fail(`Sign-in didn't finish. Run ${accent("nexus login")} to try again.`);
+    return false;
+  }
+  if (report.error) {
     return false;
   }
 

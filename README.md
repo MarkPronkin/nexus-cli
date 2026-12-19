@@ -793,8 +793,13 @@ or a command's `--help` for options.
 
 `nexus auto` narrows the `auto` router globally (not per harness): with nothing saved it
 auto-selects based on your setup; `--providers fireworks` restricts it to Fireworks-hosted
-models (the only provider today). Run `nexus <harness>` again per harness to apply it.
+models, and `--providers vertex` restricts it to Google Vertex AI. Combine them with
+`--providers fireworks,vertex`. Claude Desktop picks up the scope on the next
+request, and Cursor cannot carry it. For other harnesses, re-enable with
+`nexus <harness> on` to apply the scope.
 Your account's model restrictions always apply first.
+
+To pin Gemini 4 Neon in Claude Code, run `nexus claude on --model gemini-4-neon`.
 
 ## Keys and storage
 

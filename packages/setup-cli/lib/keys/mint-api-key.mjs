@@ -4,28 +4,13 @@ import process from "node:process";
 import { rm } from "node:fs/promises";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { grpcWebCall, pbDecode, pbField, pbString, pbStringAt } from "../auth/grpc-web.mjs";
+import { grpcWebCall, pbDecode, pbField, pbForEachField, pbString, pbStringAt, pbUint } from "../auth/grpc-web.mjs";
 import { readJsonIfExists, writeJson } from "../io/json.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
 
-/**
- * This machine's fw_ key, made through the control plane's gRPC-web surface
- * at gateway.fireworks.ai (the same calls the web console makes). A Nexus
- * account's browser sign-in gets the key from the web app (planCliKeyAction
- * picks signin or refresh, settleCliKey says what became of the previous
- * key); a Fireworks Platform account's browser
- * sign-in and enterprise SSO sign-in make it with the account's id_token
- * (mintApiKeyForAccount). Either way the key is named
- * nexus-{client}-{hostname}.
- */
 export const GATEWAY_GRPC_WEB_URL = process.env.NEXUS_GATEWAY_GRPC_WEB_URL?.trim()
   || "https://gateway.fireworks.ai/web/gateway.Gateway";
 
-/**
- * Shown when the developer browser flow can't mint a key (SSO tenants land
- * here: their sign-in works but resolves to no account on the developer
- * pool). Points at the SSO path that DOES work for them.
- */
 export const BROWSER_SSO_UNSUPPORTED_HINT =
   "(Teams that sign in with custom SSO: run nexus login --account <account-id>.)";
 
@@ -33,10 +18,8 @@ export const BROWSER_SIGNIN_NO_ACCOUNT_FAILURE =
   `Your sign-in worked, but no Fireworks account is associated with it. ${BROWSER_SSO_UNSUPPORTED_HINT}`;
 
 /**
- * Label creation origin, not where a copied/shared key is subsequently used.
- * Desktop callers explicitly set NEXUS_CLIENT=desktop for their subprocess;
- * ordinary CLI calls (including unknown client values) default to cli.
- * At most 64 of [a-z0-9-], which the web app's sign-in requires.
+ * Labels creation origin, not where a copied key is later used. At most 64 of
+ * [a-z0-9-], which the web app's sign-in requires.
  */
 export function mintedKeyName(hostname = os.hostname(), client = process.env.NEXUS_CLIENT) {
   const origin = client === "desktop" ? "desktop" : "cli";
@@ -51,6 +34,7 @@ export function mintedKeyName(hostname = os.hostname(), client = process.env.NEX
  * @property {string} keyId      Key id, for future revocation.
  * @property {string} userName   accounts/{account}/users/{user} the key belongs to.
  * @property {string} failure    One-line reason for the terminal ("" when ok).
+ * @property {string} [expiresAt] ISO time the key expires, when known.
  */
 
 const failed = (failure) => ({ ok: false, key: "", keyId: "", userName: "", failure });
@@ -58,11 +42,10 @@ const failed = (failure) => ({ ok: false, key: "", keyId: "", userName: "", fail
 const GRPC_PERMISSION_DENIED = 7;
 const SSO_REQUIRED_DETAIL = /\bsso\b|single sign-on|\bsaml\b|identity provider/i;
 
-// A minted key is stored and written into harness configs and headers: one
-// with whitespace, quotes, backslashes or control characters is refused
-// rather than carried into those files. So is one with braces or `$`:
-// OpenCode expands `{env:VAR}` and `{file:path}` in its config, which would
-// send that variable or file as the key. Every other printable key passes.
+// Refused rather than carried into harness configs and headers: whitespace,
+// quotes, backslashes, control characters, and braces or `$` (OpenCode expands
+// `{env:VAR}` and `{file:path}` in its config, which would send that variable
+// or file as the key).
 const MINTED_KEY_RE = /^fw_[\x21-\x7e]+$/;
 const MINTED_KEY_UNSAFE = /["'\\`{}$]/;
 
@@ -72,17 +55,15 @@ export function isSafeMintedKey(key) {
 }
 
 /**
- * List the Fireworks accounts an id_token principal can mint keys under. The
- * Fireworks API resolves the principal to its accounts server-side; when more
- * than one comes back the caller must pick which one the key belongs to,
- * since minting under the wrong account silently puts the key where the user
- * didn't mean to (and the CLI would still report success for their identity).
- * `nexusAccountNames` lists the ones that are Nexus accounts (Account
- * field 28), which manage keys on the Nexus site.
+ * With more than one account the caller must pick: minting under the wrong one
+ * is silent, and the CLI would still report success.
  * @param {string} idToken
  * @param {{ baseUrl?: string, signal?: AbortSignal }} [options]  `signal` aborts the call.
  * @returns {Promise<{ ok: boolean, accountNames: string[], nexusAccountNames: string[], failure: string }>}
  */
+const MAX_LIST_ACCOUNTS_PAGES = 20;
+const MAX_PAGE_TOKEN_BYTES = 1024;
+
 export async function listAccountsForIdToken(idToken, { baseUrl = GATEWAY_GRPC_WEB_URL, signal } = {}) {
   let accounts;
   try {
@@ -93,23 +74,90 @@ export async function listAccountsForIdToken(idToken, { baseUrl = GATEWAY_GRPC_W
   if (accounts.status !== 0 || !accounts.message) {
     return { ok: false, accountNames: [], nexusAccountNames: [], failure: rpcFailureLine("looking up your account", accounts) };
   }
-  return {
-    ok: true,
-    accountNames: allResourceNames(accounts.message),
-    nexusAccountNames: nexusResourceNames(accounts.message),
-    failure: "",
-  };
+  try {
+    return {
+      ok: true,
+      accountNames: allResourceNames(accounts.message),
+      nexusAccountNames: nexusResourceNames(accounts.message),
+      failure: "",
+    };
+  } catch {
+    return {
+      ok: false,
+      accountNames: [],
+      nexusAccountNames: [],
+      failure: "The Fireworks API returned a malformed account lookup response.",
+    };
+  }
 }
 
 /**
- * Mint a named fw_ key under a specific account: ListUsers (find the caller's
- * user resource by email), then CreateApiKey (the plaintext key is returned
- * exactly once). Used by enterprise SSO sign-in, where the account is known.
  * @param {string} idToken
  * @param {string} accountName  e.g. "accounts/acme"
- * @param {{ email?: string, baseUrl?: string, keyName?: string, ssoSignIn?: boolean }} [options]
- *   `ssoSignIn` marks a sign-in through the account's own identity provider,
- *   so a refusal doesn't point back at the SSO path it already took.
+ * @param {{ baseUrl?: string, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ ok: boolean, found: boolean, isNexus: boolean, failure: string }>}
+ */
+export async function findAccountForIdToken(idToken, accountName, { baseUrl = GATEWAY_GRPC_WEB_URL, signal } = {}) {
+  const seenTokens = new Set();
+  let pageToken = "";
+  for (let page = 0; page < MAX_LIST_ACCOUNTS_PAGES; page += 1) {
+    const request = pageToken ? pbString(3, pageToken) : Buffer.alloc(0);
+    let accounts;
+    try {
+      accounts = await grpcWebCall(baseUrl, "ListAccounts", request, idToken, { signal });
+    } catch (error) {
+      return { ok: false, found: false, isNexus: false, failure: `Couldn't reach the Fireworks API (${error?.message ?? "network error"}).` };
+    }
+    if (accounts.status !== 0 || !accounts.message) {
+      return { ok: false, found: false, isNexus: false, failure: rpcFailureLine("looking up your account", accounts) };
+    }
+    let names;
+    let isNexus = false;
+    let nextPageToken = "";
+    try {
+      names = allResourceNames(accounts.message);
+      if (names.includes(accountName)) {
+        isNexus = nexusResourceNames(accounts.message).includes(accountName);
+      } else {
+        nextPageToken = pbStringAt(pbDecode(accounts.message), 2);
+      }
+    } catch {
+      return {
+        ok: false,
+        found: false,
+        isNexus: false,
+        failure: "The Fireworks API returned a malformed account lookup response.",
+      };
+    }
+    if (names.includes(accountName)) {
+      return {
+        ok: true,
+        found: true,
+        isNexus,
+        failure: "",
+      };
+    }
+    if (!nextPageToken) {
+      return { ok: true, found: false, isNexus: false, failure: "" };
+    }
+    if (Buffer.byteLength(nextPageToken, "utf8") > MAX_PAGE_TOKEN_BYTES) {
+      return { ok: false, found: false, isNexus: false, failure: "Couldn't finish looking up your accounts (oversized page token)." };
+    }
+    if (seenTokens.has(nextPageToken)) {
+      return { ok: false, found: false, isNexus: false, failure: "Couldn't finish looking up your accounts (repeated page token)." };
+    }
+    seenTokens.add(nextPageToken);
+    pageToken = nextPageToken;
+  }
+  return { ok: false, found: false, isNexus: false, failure: "Couldn't finish looking up your accounts (too many pages)." };
+}
+
+/**
+ * @param {string} idToken
+ * @param {string} accountName  e.g. "accounts/acme"
+ * @param {{ email?: string, baseUrl?: string, keyName?: string, ssoSignIn?: boolean, nexusScoped?: boolean }} [options]
+ *   `ssoSignIn` sets an explicit 7-day expiry and keeps a refusal from
+ *   pointing back at the SSO path it already took.
  * @returns {Promise<MintResult>}
  */
 export async function mintApiKeyForAccount(idToken, accountName, {
@@ -117,6 +165,7 @@ export async function mintApiKeyForAccount(idToken, accountName, {
   baseUrl = GATEWAY_GRPC_WEB_URL,
   keyName = mintedKeyName(),
   ssoSignIn = false,
+  nexusScoped = false,
 } = {}) {
   const usersRequest = Buffer.concat([
     pbString(1, accountName),
@@ -136,7 +185,12 @@ export async function mintApiKeyForAccount(idToken, accountName, {
   if (users.status !== 0 || !users.message) {
     return failed(rpcFailureLine("looking up your user", users, { ssoSignIn }));
   }
-  const userNames = allResourceNames(users.message);
+  let userNames;
+  try {
+    userNames = firstResourceNames(users.message, email ? 1 : 2);
+  } catch {
+    return failed("The Fireworks API returned a malformed user lookup response.");
+  }
   if (userNames.length === 0) {
     return failed(`Couldn't find your user in ${accountName}.`);
   }
@@ -149,15 +203,16 @@ export async function mintApiKeyForAccount(idToken, accountName, {
       `Your sign-in didn't say which of ${accountName}'s users you are, so no key was created. Ask your account admin to check your user on that account.`,
     );
   }
-  return createApiKey(idToken, userNames[0], { baseUrl, keyName, ssoSignIn });
+  return createApiKey(idToken, userNames[0], {
+    baseUrl,
+    keyName,
+    ssoSignIn,
+    nexusScoped,
+    nowMs: boundedServerNowMs(users.serverTimeMs),
+  });
 }
 
 /**
- * Exchange a Cognito id_token for an fw_ API key under the principal's first
- * account — the non-interactive path (tests, and any caller that doesn't
- * supply a picker). Interactive browser sign-in uses
- * listAccountsForIdToken + mintApiKeyForAccount so it can prompt when the
- * principal belongs to more than one account.
  * @param {string} idToken
  * @param {{ email?: string, baseUrl?: string, keyName?: string }} [options]
  * @returns {Promise<MintResult>}
@@ -175,12 +230,9 @@ export async function mintApiKeyFromIdToken(idToken, options = {}) {
 }
 
 /**
- * CreateApiKey on a user resource; the plaintext key is returned exactly once.
- * `auth` is any gateway credential grpcWebCall accepts: a Cognito id_token
- * (enterprise SSO) or `{ apiKey }`.
  * @param {string | { apiKey: string }} auth
  * @param {string} userName  accounts/{account}/users/{user}
- * @param {{ baseUrl?: string, keyName?: string, timeoutMs?: number, ssoSignIn?: boolean }} [options]
+ * @param {{ baseUrl?: string, keyName?: string, timeoutMs?: number, ssoSignIn?: boolean, nexusScoped?: boolean, nowMs?: number }} [options]
  * @returns {Promise<MintResult>}
  */
 export async function createApiKey(auth, userName, {
@@ -188,11 +240,21 @@ export async function createApiKey(auth, userName, {
   keyName = mintedKeyName(),
   timeoutMs = 0,
   ssoSignIn = false,
+  nexusScoped = false,
+  nowMs = Date.now(),
 } = {}) {
-  // CreateApiKeyRequest{ parent = user, api_key.display_name = keyName }
+  const apiKey = [pbString(2, keyName)];
+  if (ssoSignIn) {
+    const baseMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const expiresAtSeconds = Math.floor(baseMs / 1000) + 7 * 24 * 3600;
+    apiKey.push(pbField(9, pbUint(1, expiresAtSeconds)));
+  }
+  if (nexusScoped) {
+    apiKey.push(pbField(11, Buffer.concat([pbString(1, "fireworks.ai/key-scope"), pbString(2, "nexus")])));
+  }
   const createRequest = Buffer.concat([
     pbString(1, userName),
-    pbField(2, pbString(2, keyName)),
+    pbField(2, Buffer.concat(apiKey)),
   ]);
   let created;
   try {
@@ -203,20 +265,76 @@ export async function createApiKey(auth, userName, {
   if (created.status !== 0 || !created.message) {
     return failed(rpcFailureLine("creating an API key", created, { ssoSignIn }));
   }
-  const fields = pbDecode(created.message);
-  const key = pbStringAt(fields, 3); // ApiKey.key — plaintext, only on create
+  let keyId = "";
+  let key = "";
+  let expiryField;
+  try {
+    pbForEachField(created.message, (field, wireType, value) => {
+      if (wireType !== 2 || !Buffer.isBuffer(value)) return;
+      if (field === 1 && !keyId) keyId = value.toString("utf8");
+      else if (field === 3 && !key) key = value.toString("utf8"); // ApiKey.key — plaintext, only on create
+      else if (field === 9 && expiryField === undefined) expiryField = value;
+    });
+  } catch {
+    // Keep any complete keyId/key already decoded before a truncated trailing
+    // field so the caller can verify, store, or revoke it instead of stranding
+    // the newly created key on the account.
+  }
   if (!key) {
     return failed("Fireworks created a key but didn't return its value.");
   }
   if (!isSafeMintedKey(key)) {
     return failed("The control plane returned a malformed API key; nothing was stored.");
   }
-  return { ok: true, key, keyId: pbStringAt(fields, 1), userName, failure: "" };
+  const expiresAt = ssoSignIn ? decodeKeyExpiry(expiryField) : "";
+  const notes = ssoSignIn && !expiresAt
+    ? ["Fireworks did not return a valid expire_time for the new SSO API key; expiry won't be shown in nexus status."]
+    : [];
+  return {
+    ok: true,
+    key,
+    keyId,
+    userName,
+    failure: "",
+    ...(expiresAt ? { expiresAt } : {}),
+    ...(notes.length > 0 ? { notes } : {}),
+  };
+}
+
+// Ignore gateway Date headers skewed >1h from local time so a future-dated
+// header cannot extend the requested 7-day SSO key lifetime.
+const MAX_SERVER_CLOCK_SKEW_MS = 60 * 60 * 1000;
+
+function boundedServerNowMs(serverTimeMs, localNowMs = Date.now()) {
+  if (!Number.isFinite(serverTimeMs)) return localNowMs;
+  if (Math.abs(serverTimeMs - localNowMs) > MAX_SERVER_CLOCK_SKEW_MS) return localNowMs;
+  return serverTimeMs;
+}
+
+// google.protobuf.Timestamp has only two varint fields (seconds, nanos), at most 22 bytes.
+const MAX_TIMESTAMP_BYTES = 64;
+
+/** @param {Buffer | number | undefined} field */
+function decodeKeyExpiry(field) {
+  if (!Buffer.isBuffer(field) || field.length === 0 || field.length > MAX_TIMESTAMP_BYTES) return "";
+  try {
+    let seconds;
+    let nanos;
+    pbForEachField(field, (num, wireType, value) => {
+      if (num === 1 && wireType === 0 && seconds === undefined) seconds = value;
+      else if (num === 2 && wireType === 0 && nanos === undefined) nanos = value;
+    });
+    const resolvedNanos = nanos ?? 0;
+    if (typeof seconds !== "number" || seconds <= 0 || seconds > 253402300799
+      || typeof resolvedNanos !== "number" || resolvedNanos < 0 || resolvedNanos >= 1e9) return "";
+    return new Date(seconds * 1000 + Math.floor(resolvedNanos / 1e6)).toISOString();
+  } catch {
+    return "";
+  }
 }
 
 /**
- * DeleteApiKey with a Cognito id_token. Never with an API key: a key may not
- * delete a key. Never throws.
+ * Never with an API key: a key may not delete a key.
  * @param {string} auth
  * @param {{ keyId: string, userName: string, baseUrl?: string, timeoutMs?: number }} args
  * @returns {Promise<{ ok: boolean, failure: string }>}
@@ -225,7 +343,6 @@ export async function deleteApiKey(auth, { keyId, userName, baseUrl = GATEWAY_GR
   if (typeof auth !== "string" || !auth.trim()) {
     return { ok: false, failure: "a sign-in is needed to delete a key" };
   }
-  // DeleteApiKeyRequest{ parent = user resource, key_id }
   const request = Buffer.concat([pbString(1, userName), pbString(2, keyId)]);
   let result;
   try {
@@ -247,25 +364,8 @@ export async function deleteApiKey(auth, { keyId, userName, baseUrl = GATEWAY_GR
 }
 
 /**
- * What a browser sign-in on a Nexus account does with the key this machine
- * already has, decided before the browser opens (the web app's approval
- * names the action):
- *   keep     the stored key is the one browser sign-in made here (its
- *            fingerprint matches the record), it still works (or can't be
- *            checked) and isn't expiring, and the user didn't ask to replace
- *            it: no browser, nothing made or deleted.
- *   refresh  that key still works (or can't be checked) and is being
- *            replaced (`rotate`, or it expires within KEY_EXPIRY_WARNING_MS):
- *            the web app makes the new key on the same account and deletes
- *            the old one, after the user approves.
- *   signin   anything else: no such key, a record without a fingerprint (it
- *            can't be tied to the stored key), a key already past its expiry,
- *            or one the Fireworks API rejects (it may already be gone). A new
- *            key; nothing is deleted, so no refresh names a dead key id.
- * The key is checked before anything else, so a refresh only ever names a
- * live key. `checked` is that check when the caller already ran it on this
- * same key, so it isn't repeated; `check` comes back for the same reason.
- * Nothing here deletes a key, and no API key ever deletes one.
+ * The key is checked before anything else, so a refresh only ever names a live
+ * key. Nothing here deletes a key.
  * @param {{
  *   previous: { keyId: string, userName: string, displayName: string, keyFingerprint?: string, expiresAt?: string } | null,
  *   storedKey: string,
@@ -299,11 +399,6 @@ export async function planCliKeyAction({ previous, storedKey, verify, checked = 
 }
 
 /**
- * The key this machine keeps after a web-app sign-in, which always made a new
- * key (`fresh`), and what to say about the previous one. `plan` is what
- * planCliKeyAction decided; `refreshed` is false when a refresh had to run as
- * a plain sign-in (a web app older than version 3), so the previous key is
- * still active. Never deletes anything.
  * @param {{ key: string, keyId: string, parent: string, expiresAt?: string, previousKeyRevoked?: boolean }} fresh
  * @param {{
  *   previous: { keyId: string, userName: string, displayName: string, expiresAt?: string } | null,
@@ -319,7 +414,7 @@ export async function planCliKeyAction({ previous, storedKey, verify, checked = 
  *   `previousKey`: what happened to this machine's previous key, when it is
  *   already known here (a refresh with a confirm step decides it later).
  */
-export function settleCliKey(fresh, { previous, plan, storedKey = "", refreshed = true, keysUrl = "", otherSignIn = false }) {
+export function settleCliKey(fresh, { previous, plan, storedKey = "", refreshed = true, keysUrl = "", otherSignIn = false, now = Date.now() }) {
   const label = previous ? previous.displayName || previous.keyId : "";
   const where = keysUrl ? ` — revoke it at ${keysUrl}` : "";
   const notes = [];
@@ -352,6 +447,12 @@ export function settleCliKey(fresh, { previous, plan, storedKey = "", refreshed 
     return { ...kept, previousKey: "deleted" };
   }
   const samePrincipal = previous.userName === fresh.parent;
+  if (keyExpired(previous.expiresAt, now)) {
+    notes.push(samePrincipal
+      ? `Replaced this machine's previous key (${label}), which expired ${formatExpiry(previous.expiresAt)}.`
+      : `The key this machine created under another account (${label}) expired ${formatExpiry(previous.expiresAt)}; it was replaced.`);
+    return kept;
+  }
   if (otherSignIn) {
     notes.push(`This machine's previous key (${label}) came from a Fireworks Platform or company SSO sign-in, `
       + `which this sign-in can't delete, so it is still active${where}`);
@@ -380,8 +481,6 @@ const KEY_EXPIRY_WARNING_MS = 24 * 60 * 60 * 1000;
 const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
 
 /**
- * The token response's optional `expire_time` (RFC 3339) as an ISO string,
- * or "" when absent or malformed (a web app that predates key expiry).
  * @param {unknown} value
  */
 export function parseKeyExpireTime(value) {
@@ -391,8 +490,14 @@ export function parseKeyExpireTime(value) {
 }
 
 /**
- * True when `expiresAt` (ISO) is known and within KEY_EXPIRY_WARNING_MS of
- * `now`, or already past.
+ * @param {string | undefined} expiresAt
+ */
+export function keyExpired(expiresAt, now = Date.now()) {
+  const ms = expiresAt ? Date.parse(expiresAt) : NaN;
+  return Number.isFinite(ms) && ms <= now;
+}
+
+/**
  * @param {string | undefined} expiresAt
  */
 export function keyExpiresSoon(expiresAt, now = Date.now()) {
@@ -400,15 +505,12 @@ export function keyExpiresSoon(expiresAt, now = Date.now()) {
   return Number.isFinite(ms) && ms - now <= KEY_EXPIRY_WARNING_MS;
 }
 
-/** "on 2026-02-01" (UTC date): enough for a key that lasts days. */
 export function formatExpiry(expiresAt) {
   return `on ${String(expiresAt).slice(0, 10)}`;
 }
 
 /**
- * Where the CLI remembers the key it minted, so `logout` can revoke it
- * server-side — "reversible" should undo the remote side effect too, not
- * just the local copy. Holds ids and a one-way fingerprint, never the key.
+ * Holds ids and a one-way fingerprint, never the key.
  * @param {string} home
  */
 export function mintedKeyStatePath(home) {
@@ -449,8 +551,6 @@ export async function readMintedKeyState(home) {
 }
 
 /**
- * The account id in a key's user resource (accounts/{account}/users/{user}),
- * or "" when it isn't one.
  * @param {string | undefined} userName
  */
 export function accountIdOfUserName(userName) {
@@ -468,10 +568,7 @@ export async function clearMintedKeyState(home) {
 }
 
 /**
- * Delete an API key this CLI minted with a Cognito sign-in token
- * (`idToken`): Fireworks Platform and enterprise SSO sign-ins. A key never
- * deletes itself, so there is no API-key form; a Nexus account's key is
- * revoked through the web app (revokeViaWebApp). Never throws.
+ * A key never deletes itself, so there is no API-key form.
  * @param {{ keyId: string, userName: string, idToken: string, baseUrl?: string }} args
  * @returns {Promise<{ ok: boolean, failure: string }>}
  */
@@ -482,10 +579,41 @@ export async function revokeMintedKey({ keyId, userName, idToken, baseUrl = GATE
 }
 
 /**
- * Both List*Response messages put the resources in field 1 and each
- * resource's name in field 1 — decode two levels and return every resource
- * name. ListAccounts callers choose among them; ListUsers callers expect one
- * (the email filter) and treat more than one without an email as ambiguous.
+ * @param {Buffer} entry
+ */
+function firstResourceName(entry) {
+  let name = "";
+  pbForEachField(entry, (field, wireType, value) => {
+    if (field === 1 && wireType === 2 && Buffer.isBuffer(value) && !name) {
+      name = value.toString("utf8");
+    }
+  });
+  return name;
+}
+
+/**
+ * Validates the full reply and each entry in O(1) memory.
+ * @param {Buffer} message
+ * @param {number} limit
+ */
+function firstResourceNames(message, limit) {
+  const out = [];
+  pbForEachField(message, (field, wireType, value) => {
+    if (field === 1 && wireType === 2 && Buffer.isBuffer(value)) {
+      if (out.length < limit) {
+        const name = firstResourceName(value);
+        if (name) {
+          out.push(name);
+        }
+      } else {
+        pbForEachField(value, () => {});
+      }
+    }
+  });
+  return out;
+}
+
+/**
  * @param {Buffer} message
  */
 function allResourceNames(message) {
@@ -510,7 +638,6 @@ function unreachableLine(error) {
 
 const ACCOUNT_NEXUS_FIELD = 28;
 
-/** Names of the listed accounts marked as Nexus accounts. */
 function nexusResourceNames(message) {
   const out = [];
   for (const entry of pbDecode(message).get(1) ?? []) {

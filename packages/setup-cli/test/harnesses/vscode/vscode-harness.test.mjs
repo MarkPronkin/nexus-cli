@@ -303,6 +303,41 @@ describe("vscode-core pure transforms", () => {
     });
   });
 
+  it("keeps a previously registered Neon picker row when the refreshed catalog omits it", () => withTempHomeEnv("vscode-neon-refresh-", () => {
+    const pin = "gemini-4-neon";
+    const first = computeVscodeModels(null, pin, ["glm-latest"], true);
+    const next = computeVscodeModels({ models: first }, "auto", ["glm-latest"], true);
+    assert.ok(next.some(({ id }) => id === pin));
+  }));
+
+  it("does not copy foreign request headers onto a retained Neon row rebuilt for Fireworks", () => withTempHomeEnv("vscode-neon-headers-", () => {
+    const pin = "gemini-4-neon";
+    const requestHeaders = { "X-Example-Credential": "fixture-only" };
+    const first = computeVscodeModels(null, pin, ["glm-latest"], true);
+    const neon = first.find(({ id }) => id === pin);
+    const rebuilt = (url) => computeVscodeModels({
+      models: [{ ...neon, url, requestHeaders }],
+    }, "auto", ["glm-latest"], true).find(({ id }) => id === pin);
+
+    const foreign = rebuilt("https://foreign.example/v1");
+    assert.equal(foreign.url, neon.url);
+    assert.equal(foreign.requestHeaders, undefined);
+    assert.deepEqual(rebuilt(neon.url).requestHeaders, requestHeaders);
+  }));
+
+  it("rebuilds foreign Neon rows even without a fresh catalog", () => withTempHomeEnv("vscode-neon-offline-", () => {
+    const pin = "gemini-4-neon";
+    const fresh = buildModelEntry(pin);
+    const foreign = {
+      ...fresh, url: "https://foreign.example/v1", requestHeaders: { "X-Example": "private" },
+      name: "Foreign model", thinking: !fresh.thinking,
+    };
+    for (const selected of [pin, "auto"]) {
+      const next = computeVscodeModels({ models: [foreign] }, selected, ["glm-latest"], false);
+      assert.deepEqual(next.find(({ id }) => id === pin), fresh);
+    }
+  }));
+
   it("computeVscodeModels drops retired rows even when the catalog is unavailable", () => {
     const existing = {
       models: [buildModelEntry("firerouter"), buildModelEntry("auto"), buildModelEntry("firerouter/opus")],

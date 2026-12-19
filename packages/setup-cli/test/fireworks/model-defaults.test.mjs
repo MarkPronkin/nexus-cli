@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  GEMINI_4_NEON_MODEL_ID,
   canonicalRequestedModelId,
   dropRetiredModelId,
   fireworksModelSlug,
   fullFireworksResourceId,
+  isGemini4NeonModelId,
   normalizeModelId,
   resolveDefaultMainModel,
   defaultMainModel,
@@ -193,6 +195,12 @@ describe("model defaults", () => {
       /is no longer supported/,
     );
     assert.equal(canonicalRequestedModelId("accounts/Fireworks/models/kimi-k3"), "kimi-k3");
+    const uppercaseNeon = GEMINI_4_NEON_MODEL_ID.toUpperCase();
+    for (const id of [uppercaseNeon, `accounts/Fireworks/models/${uppercaseNeon}`, `${GEMINI_4_NEON_MODEL_ID}[1m]`]) {
+      assert.equal(canonicalRequestedModelId(id), GEMINI_4_NEON_MODEL_ID, id);
+    }
+    const otherAccountNeon = `accounts/example-account/models/${uppercaseNeon}`;
+    assert.equal(canonicalRequestedModelId(otherAccountNeon), otherAccountNeon);
     assert.equal(canonicalRequestedModelId(""), "");
     assert.throws(
       () => canonicalRequestedModelId("fireworks/kimi-k3"),
@@ -273,6 +281,13 @@ describe("model defaults", () => {
   test("Fable 5.1 qualifies for Claude Code 1m context", () => {
     assert.equal(claudeCodeModelId("claude-fable-5-1"), "claude-fable-5-1[1m]");
     assert.equal(modelQualifiesForClaudeCode1mContext("claude-fable-5-1"), true);
+  });
+
+  test("Neon does not get a Claude Code [1m] suffix without a known context window", () => {
+    const model = "gemini-4-neon";
+    assert.equal(claudeCodeModelId(model), model);
+    assert.equal(isGemini4NeonModelId(model), true);
+    assert.equal(isGemini4NeonModelId(`${model}[1m]`), false);
   });
 
   test("models below 1M context omit the Claude Code [1m] suffix", () => {    assert.equal(claudeCodeModelId("accounts/fireworks/models/gpt-oss-120b"), "accounts/fireworks/models/gpt-oss-120b");

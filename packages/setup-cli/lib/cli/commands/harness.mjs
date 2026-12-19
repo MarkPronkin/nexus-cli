@@ -287,8 +287,9 @@ export async function runHarnessCommand(route, ctx) {
       const { dir, reason, removeWrite } = rejected;
       const displayPath = dir.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
       const privateInstall = "dsh under a private npm prefix such as ~/.npm-global";
-      const fix = removeWrite && dir === displayPath
-        ? `Run \`chmod ${removeWrite} ${shellQuote(dir)}\` if you own the directory, or install ${privateInstall}.`
+      const quotedDir = shellQuote(dir);
+      const fix = removeWrite && dir === displayPath && quotedDir !== null
+        ? `Run \`chmod ${removeWrite} ${quotedDir}\` if you own the directory, or install ${privateInstall}.`
         : `Install ${privateInstall}.`;
       throw new Error(`${prefix} ${JSON.stringify(displayPath)} is ${reason}. ${fix}`);
     }

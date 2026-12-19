@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -488,6 +489,31 @@ export function splitAzureKeyArgs(args) {
     azure: { apiKey, ...(baseIdx >= 0 ? { baseUrl: rest[baseIdx + 1] } : {}) },
     rest,
   };
+}
+
+export async function withMockVerifyGateway(
+  fn,
+  { email = "user@example.com", accountId = "example-account" } = {},
+) {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/verifyApiKey") {
+      res.writeHead(200, {
+        "x-fireworks-developer-email": email,
+        "x-fireworks-account-id": accountId,
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    return await fn(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 }
 
 export function runFireconnect(args, env = {}) {

@@ -78,10 +78,12 @@ export const NEXUS_OWNED_FILENAMES = Object.freeze([
   ".api-key",
   ".secret-memory",
   "cli",
+  "claude",
   "claude-desktop",
   "statusline-refresh",
   // The Claude Code banner mod's boost record, read by the status line badge.
   "ultrafast-boost.json",
+  "config.json.lock",
   SET_ASIDE_RECORD_FILENAME,
   MERGE_CLAIM_MARKER,
 ]);

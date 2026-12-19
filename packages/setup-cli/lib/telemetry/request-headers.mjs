@@ -1,8 +1,11 @@
 import { HARNESS } from "../harness/id.mjs";
 import { readLocalVersion } from "../system/version.mjs";
-import { isLegacyFireconnectUserAgent } from "../harnesses/opencode/nexus-plugin/attribution.mjs";
+import {
+  hasFireconnectAttributionHeader,
+  isLegacyFireconnectUserAgent,
+} from "../harnesses/opencode/nexus-plugin/attribution.mjs";
 
-export { hasFireconnectAttributionHeader } from "../harnesses/opencode/nexus-plugin/attribution.mjs";
+export { hasFireconnectAttributionHeader };
 
 export const FIRECONNECT_TELEMETRY_HEADER_NAMES = Object.freeze([
   "x-firerouter-harness",
@@ -116,6 +119,27 @@ export function hasFireconnectTelemetryHeaderLine(value) {
     const name = line.slice(0, colon).trim().toLowerCase();
     return MANAGED_NAMES.has(name)
       || isLegacyFireconnectUserAgent(name, line.slice(colon + 1).trim());
+  });
+}
+
+/**
+ * Whether an ANTHROPIC_CUSTOM_HEADERS value carries this CLI's own attribution
+ * (`HTTP-Referer: nexus/...` / `fireconnect/...` or legacy `User-Agent`).
+ * Generic headers such as `X-Title: Claude Code` do not match.
+ * @param {unknown} value
+ */
+export function hasFireconnectAttributionHeaderLine(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  return value.split("\n").some((line) => {
+    const colon = line.indexOf(":");
+    if (colon === -1) {
+      return false;
+    }
+    const name = line.slice(0, colon).trim();
+    const headerValue = line.slice(colon + 1).trim();
+    return Boolean(name) && hasFireconnectAttributionHeader({ [name]: headerValue });
   });
 }
 

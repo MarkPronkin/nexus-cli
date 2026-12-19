@@ -12,8 +12,10 @@ import {
   fullFireworksResourceId,
   isAutoModelId,
   isFirerouterModelPattern,
+  isGemini4NeonModelId,
   isRetiredModelId,
   normalizeModelId,
+  shortFireworksModelRef,
   FIREWORKS_OPENAI_BASE_URL,
 } from "../../fireworks/model-id.mjs";
 import { resolveManagedDisplayName } from "../../fireworks/model-display.mjs";
@@ -36,7 +38,9 @@ import {
   normalizeAzureBaseUrl,
 } from "../../fireworks/azure-core.mjs";
 import {
+  AUTO_MODEL_ID,
   fireworksInputModalities,
+  isUsRouterRef,
   lookupFireworksModelCost,
   lookupFireworksModelLimits,
 } from "../../fireworks/model-specs.mjs";
@@ -45,8 +49,13 @@ import { HARNESS } from "../../harness/id.mjs";
 import { piKnownFireworksModelIds } from "./pi-catalog.mjs";
 import { piProjectTrustIssue } from "./pi-version.mjs";
 import { installPiExtension, removePiExtension } from "./nexus-extension.mjs";
+import { isModelIdValidationApplicable } from "../../fireworks/model-access.mjs";
 import { catalogWithAutomaticAuto, registerableModelIds } from "../../fireworks/models.mjs";
-import { getServerlessCatalogSnapshot } from "../../fireworks/serverless-catalog-cache.mjs";
+import {
+  catalogKeyFingerprint,
+  getServerlessCatalogSnapshot,
+  readCatalogCache,
+} from "../../fireworks/serverless-catalog-cache.mjs";
 import { activeAccountResidency, fireworksInferenceUrl } from "../../fireworks/residency.mjs";
 
 const PI_SETTINGS_RELATIVE_PATH = ".pi/agent/settings.json";
@@ -67,12 +76,20 @@ const NEXUS_PROVIDERS = [PI_PROVIDER, PI_AZURE_PROVIDER];
 // model when `defaultModel` falls outside it. `**` because ids contain `/`.
 const PI_FIREWORKS_SCOPE = "fireworks/**";
 const PI_AZURE_SCOPE = `${PI_AZURE_PROVIDER}/**`;
-// Ours, including the entries earlier releases wrote in place of the user's list.
+// A plan limited to the auto mix: Pi's own Fireworks catalog lists models the
+// plan refuses, so the picker is scoped to the auto mix.
+const PI_PLAN_SCOPE = `${PI_PROVIDER}/${fullFireworksResourceId(AUTO_MODEL_ID)}`;
+// Written instead of PI_PLAN_SCOPE when the user has no scope of their own, so
+// every other provider stays in the picker. Pi matches a pattern against
+// `provider/id` and the bare id, and Fireworks ids start with `accounts/`. One
+// pattern, since Pi warns at startup about a pattern that matches no model.
+const PI_PLAN_AND_OTHER_PROVIDERS_SCOPE = `{${PI_PLAN_SCOPE},!(${PI_PROVIDER}|accounts)/**}`;
 const NEXUS_SCOPE = [
   PI_FIREWORKS_SCOPE,
   PI_AZURE_SCOPE,
+  PI_PLAN_SCOPE,
+  PI_PLAN_AND_OTHER_PROVIDERS_SCOPE,
   "fireworks/accounts/fireworks/routers/*",
-  "fireworks/auto",
 ];
 
 export function piSettingsPath(home, settingsPath = "") {
@@ -1386,10 +1403,15 @@ function buildPiAzureModelEntry(deploymentName) {
  * @param {string} id
  */
 export function isPiNexusOnlyModelId(id) {
-  const canonical = fullFireworksResourceId(id ?? "");
+  const canonical = piFireworksModelId(id);
   return Boolean(canonical) && (isAutoModelId(canonical)
     || isFirerouterModelPattern(canonical)
     || !canonical.startsWith("accounts/fireworks/"));
+}
+
+function piFireworksModelId(modelId) {
+  const ref = fullFireworksResourceId(modelId);
+  return isGemini4NeonModelId(ref) ? shortFireworksModelRef(ref) : ref;
 }
 
 /** A models.json row for a model Pi's own catalog doesn't carry. */
@@ -1397,7 +1419,7 @@ export function buildPiCustomFireworksModelEntry(modelId, name) {
   const limits = lookupFireworksModelLimits(modelId);
   const cost = lookupFireworksModelCost(modelId);
   return {
-    id: fullFireworksResourceId(modelId),
+    id: piFireworksModelId(modelId),
     name,
     reasoning: true,
     input: fireworksInputModalities(limits),
@@ -1635,12 +1657,45 @@ function withDefaults(settings, { defaultProvider, defaultModel }, scope) {
   const next = { ...settings, defaultProvider, defaultModel };
   if (defaultProvider === undefined) delete next.defaultProvider;
   if (defaultModel === undefined) delete next.defaultModel;
-  if (Array.isArray(next.enabledModels)) {
-    const own = next.enabledModels.filter((entry) => !NEXUS_SCOPE.includes(entry));
+  const own = Array.isArray(next.enabledModels)
+    ? next.enabledModels.filter((entry) => !NEXUS_SCOPE.includes(entry))
+    : [];
+  if (scope === PI_PLAN_SCOPE) {
+    next.enabledModels = own.length ? [...own, scope] : [PI_PLAN_AND_OTHER_PROVIDERS_SCOPE];
+  } else if (Array.isArray(next.enabledModels)) {
     if (own.length) next.enabledModels = scope ? [...own, scope] : own;
     else delete next.enabledModels;
   }
   return next;
+}
+
+// Narrowed only with the default on auto: a default outside the scope makes
+// Pi start on the first scoped model, which can be another provider's.
+function planLimitsCatalogToAuto(key) {
+  if (process.env.NEXUS_PLAN_CATALOG_FILTER === "0" || getServerlessCatalogSnapshot()?.limitedToAuto !== true) {
+    return false;
+  }
+  // The plan is the account's: a catalog fetched with another key than the
+  // one Pi sends, or with a key Pi reads from the environment at run time,
+  // says nothing about what Pi's key may use.
+  const owner = readCatalogCache()?.keyFingerprint;
+  return !(owner && (!key || owner !== catalogKeyFingerprint(key)));
+}
+
+// Ids served outside the catalog, such as a private deployment, are not the
+// plan's to refuse and stay. A US-only router stays too: `auto` carries no
+// region guarantee, so the user must be the one to give it up.
+function planAllowedDefault(model, key) {
+  return planLimitsCatalogToAuto(key) && isModelIdValidationApplicable(String(model ?? ""))
+    && !isUsRouterRef(String(model ?? ""))
+    ? AUTO_MODEL_ID
+    : model;
+}
+
+function piFireworksScope(model, key) {
+  return planLimitsCatalogToAuto(key) && isAutoModelId(String(model ?? ""))
+    ? PI_PLAN_SCOPE
+    : PI_FIREWORKS_SCOPE;
 }
 
 function restorePiSettings(current, before, recoverLegacyAllowlist) {
@@ -1788,8 +1843,10 @@ export async function enablePiFireworks({
   // except a FireRouter selection carried over from an earlier `on`, which
   // drops to `auto`. (A FireRouter `--model` is rejected at admission.)
   const current = piProviderStatus(settings) === "fireworks" ? settings.defaultModel : "";
-  const model = fullFireworksResourceId(normalizeModelId(modelId || dropRetiredModelId(current || "") || defaultMainModel()));
+  const kept = modelId ? "" : planAllowedDefault(dropRetiredModelId(current || ""), key);
+  const model = piFireworksModelId(normalizeModelId(modelId || kept || defaultMainModel()));
   const headers = { ...telemetryHeaders, ...byokHeaders };
+  const priorProvider = (await readJsonFile(modelsPath)).providers?.[PI_PROVIDER];
   await connectPi({ settingsPath, authPath, modelsPath, dataDir, home }, {
     provider: PI_PROVIDER,
     entry: piFireworksProvider(
@@ -1797,9 +1854,10 @@ export async function enablePiFireworks({
       headers,
       // The same home and env the trust check above used.
       piKnownFireworksModelIds({ settingsPath, env, home }),
+      priorProvider,
     ),
     model,
-    scope: PI_FIREWORKS_SCOPE,
+    scope: piFireworksScope(model, key),
     authEntry: { type: "api_key", key, managedBy: PI_MANAGED_BY },
     // FireRouter BYOK headers carry provider keys.
     modelsMode: Object.keys(byokHeaders).length ? 0o600 : undefined,
@@ -1816,9 +1874,13 @@ export async function enablePiFireworks({
  * @param {string[]} modelIds
  * @param {Record<string, string>} headers
  * @param {Set<string> | null} piKnownIds
+ * @param {{ models?: { id?: string }[] }} [priorProvider]
  */
-function piFireworksProvider(modelIds, headers, piKnownIds) {
-  const ids = [...new Set(modelIds.filter(Boolean).map(fullFireworksResourceId))]
+function piFireworksProvider(modelIds, headers, piKnownIds, priorProvider) {
+  const retained = Array.isArray(priorProvider?.models)
+    ? priorProvider.models.map((row) => row?.id).filter(isGemini4NeonModelId)
+    : [];
+  const ids = [...new Set([...modelIds, ...retained].filter(Boolean).map(piFireworksModelId))]
     .filter((id) => isPiNexusOnlyModelId(id) || (piKnownIds && !piKnownIds.has(id)));
   const inferenceBaseUrl = fireworksInferenceUrl(PI_FIREWORKS_BASE_URL, activeAccountResidency("pi"));
   return {
@@ -2100,15 +2162,20 @@ export async function refreshPiCatalog({ settingsPath, authPath, modelsPath, dat
       .filter((id) => !isRetiredModelId(String(id ?? "")));
   // An upgrade also drops a FireRouter default to the `auto` mix. Provider-key
   // headers stay: Nexus Auto reads them now.
-  const model = typeof settings.defaultModel === "string"
+  const currentModel = typeof settings.defaultModel === "string"
     ? dropRetiredModelId(settings.defaultModel)
     : settings.defaultModel;
+  const piKey = resolvePiApiKeyValue(auth?.[PI_PROVIDER]?.key ?? "");
+  const allowed = planAllowedDefault(currentModel, piKey);
+  const model = isGemini4NeonModelId(allowed) ? piFireworksModelId(allowed) : allowed;
+  const scope = piFireworksScope(model, piKey);
   const entry = piFireworksProvider(
     [...ourIds, model],
     current?.headers ?? {},
     piKnownFireworksModelIds({ settingsPath, home }),
+    current,
   );
-  const scopeChanged = JSON.stringify(withDefaults(settings, settings, PI_FIREWORKS_SCOPE)) !== JSON.stringify(settings);
+  const scopeChanged = JSON.stringify(withDefaults(settings, settings, scope)) !== JSON.stringify(settings);
   const legacyFiles = (await readdir(dataDir).catch(() => [])).some((name) => LEGACY_FILE.test(name));
   if (JSON.stringify(entry) === JSON.stringify(current) && !scopeChanged && !legacyFiles
     && model === settings.defaultModel) {
@@ -2118,7 +2185,7 @@ export async function refreshPiCatalog({ settingsPath, authPath, modelsPath, dat
     provider: PI_PROVIDER,
     entry,
     model,
-    scope: PI_FIREWORKS_SCOPE,
+    scope,
   });
   return true;
 }

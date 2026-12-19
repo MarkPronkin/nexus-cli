@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { GEMINI_4_NEON_MODEL_ID } from "../../../lib/fireworks/model-id.mjs";
 import {
   buildFireconnectModelPickerOptions,
   INVALID_MODEL_PICKER_MESSAGE,
@@ -11,6 +12,49 @@ import {
 } from "../../../lib/harnesses/claude/settings-model-picker.mjs";
 
 describe("Claude settings modelPicker", () => {
+  it("keeps separate user Neon rows and their labels on first connect without a pin", () => {
+    const bare = { model: GEMINI_4_NEON_MODEL_ID, label: "Standard" };
+    const tagged = { model: `${bare.model}[1m]`, label: "Extended" };
+    const settings = { model: tagged.model, modelPicker: { options: [bare, tagged, { ...bare }] } };
+    const next = withFireconnectModelPicker(settings, []);
+    assert.deepEqual(next.modelPicker.options, [bare, tagged]);
+    assert.equal(next.model, tagged.model);
+  });
+
+  it("normalizes qualified Neon rows but coalesces distinct rows only on an explicit Neon pin", () => {
+    const neon = GEMINI_4_NEON_MODEL_ID;
+    const tagged = `${neon}[1m]`;
+    for (const refresh of [false, true]) {
+      for (const selection of ["", "auto", "example-model", neon, tagged]) {
+        const rows = [{ model: neon, label: "Standard" }, { model: tagged, label: "Extended" }];
+        const saved = rows.map((row) => ({ ...row, model: `accounts/fireworks/models/${row.model}` }));
+        const next = withFireconnectModelPicker({ model: saved[1].model,
+          modelPicker: { fireconnectManaged: true, options: saved } },
+          ["example-model"], { refresh, selectedPickerModel: selection });
+        const actual = next.modelPicker.options.filter((row) => row.model.includes(neon));
+        const expected = selection === neon ? [rows[0]] : selection === tagged ? [rows[1]] : rows;
+        assert.deepEqual(actual, expected, JSON.stringify({ refresh, selection }));
+        assert.equal(next.model, selection === neon ? neon : tagged);
+      }
+    }
+  });
+
+  it("keeps user Neon rows on an explicit pin to an unmarked picker", () => {
+    const neon = GEMINI_4_NEON_MODEL_ID;
+    const tagged = `${neon}[1m]`;
+    const bareRow = { model: neon, label: "Standard" };
+    const taggedRow = { model: tagged, label: "Extended" };
+    for (const [rows, selection] of [
+      [[bareRow, taggedRow], neon], [[bareRow, taggedRow], tagged], [[bareRow], tagged],
+    ]) {
+      const next = withFireconnectModelPicker({ model: neon, modelPicker: { options: rows } }, [],
+        { selectedPickerModel: selection });
+      assert.deepEqual(next.modelPicker.options.slice(0, rows.length), rows);
+      assert.ok(next.modelPicker.options.some((row) => row.model === selection));
+      assert.equal(next.model, selection);
+    }
+  });
+
   it("marks managed picker rows and keeps built-in Anthropic options", () => {
     const next = withFireconnectModelPicker({}, ["auto", "glm-latest"]);
     assert.equal(isFireconnectModelPicker(next.modelPicker), true);
@@ -19,6 +63,23 @@ describe("Claude settings modelPicker", () => {
       next.modelPicker.options.map((row) => row.model),
       ["auto[1m]", "glm-latest[1m]"],
     );
+  });
+
+  it("uses catalog metadata for a managed Neon row, preserving distinct user rows and offline labels", () => {
+    const neon = GEMINI_4_NEON_MODEL_ID;
+    const saved = { model: neon, label: "Saved label", description: "Saved description" };
+    const duplicate = { ...saved, model: `${neon}[1m]`, label: "Extended" };
+    const [catalogRow] = buildFireconnectModelPickerOptions([neon]);
+    for (const [listed, explicit, rows, expected] of [
+      [true, false, [saved], [catalogRow]],
+      [true, true, [saved, duplicate], [catalogRow]],
+      [true, false, [saved, duplicate], [saved, duplicate]],
+      [false, false, [saved], [saved]],
+    ]) {
+      const next = withFireconnectModelPicker({ model: neon, modelPicker: { fireconnectManaged: true, options: rows } },
+        listed ? [neon] : ["example-model"], { refresh: true, selectedPickerModel: explicit ? neon : "" });
+      assert.deepEqual(next.modelPicker.options.filter((row) => row.model.startsWith(neon)), expected);
+    }
   });
 
   it("appends missing rows to an existing modelPicker without changing its rows", () => {

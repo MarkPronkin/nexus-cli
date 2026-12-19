@@ -6,7 +6,7 @@ import {
 } from "../../lib/fireworks/model-servability.mjs";
 import { isModelIdValidationApplicable } from "../../lib/fireworks/model-access.mjs";
 import { cacheServerlessCatalogSnapshot } from "../../lib/fireworks/serverless-catalog-cache.mjs";
-import { mockServerlessModel } from "../helpers.mjs";
+import { mockServerlessModel, withTempHomeEnv } from "../helpers.mjs";
 
 // Each subtest must start cache-clean: the TTL-aware loader persists the mocked
 // fetch on success, so a leftover fresh cache would serve a later subtest
@@ -95,6 +95,20 @@ describe("model-servability assertRequestedModelsServable", () => {
       );
     });
   });
+
+  it("admits only the exact Neon pin outside the serverless catalog", () => withTempHomeEnv("neon-servability", async () => {
+    await withFetchMock([mockServerlessModel()], async () => {
+      const apiKey = "fw_test_key";
+      await assert.doesNotReject(() => assertRequestedModelServable("gemini-4-neon", { apiKey }));
+      for (const id of ["gemini-4-neon-typo", "gemini", "accounts/example-account/models/gemini-4-neon"]) {
+        await assert.rejects(
+          () => assertRequestedModelServable(id, { apiKey }),
+          /isn't in this account's model list/,
+          id,
+        );
+      }
+    });
+  }));
 
   it("throws for firerouter lookalikes instead of writing junk config", async () => {
     await withFetchMock([mockServerlessModel({

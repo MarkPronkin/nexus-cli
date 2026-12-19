@@ -20,7 +20,7 @@ function varint(n) {
   const out = [];
   while (n > 0x7f) {
     out.push((n & 0x7f) | 0x80);
-    n >>>= 7;
+    n = Math.floor(n / 128);
   }
   out.push(n);
   return Buffer.from(out);
@@ -44,20 +44,30 @@ export function pbString(field, value) {
 }
 
 /**
- * Decode one protobuf message level into field number → payload list.
- * Length-delimited fields yield Buffers (decode nested messages by calling
- * again); varint fields yield numbers. Unknown wire types throw.
- * @param {Buffer} buf
- * @returns {Map<number, Array<Buffer|number>>}
+ * Encode a nonnegative safe integer as a protobuf varint field.
+ * @param {number} field
+ * @param {number} value
  */
-export function pbDecode(buf) {
-  /** @type {Map<number, Array<Buffer|number>>} */
-  const fields = new Map();
+export function pbUint(field, value) {
+  return Buffer.concat([varint(field << 3), varint(value)]);
+}
+
+/**
+ * Walk top-level protobuf fields in `buf` without allocating a Map or field
+ * arrays. Return `false` from `onField` to stop early. Unknown wire types or
+ * truncated fields throw.
+ * @param {Buffer} buf
+ * @param {(field: number, wireType: number, value: Buffer | number) => boolean | void} onField
+ */
+export function pbForEachField(buf, onField) {
   let i = 0;
   const readVarint = () => {
     let n = 0;
     let shift = 0;
-    for (;;) {
+    while (i < buf.length) {
+      if (shift > 63) {
+        throw new Error("protobuf varint too long");
+      }
       const byte = buf[i];
       i += 1;
       n += (byte & 0x7f) * 2 ** shift;
@@ -66,6 +76,7 @@ export function pbDecode(buf) {
         return n;
       }
     }
+    throw new Error("truncated protobuf varint");
   };
   while (i < buf.length) {
     const tag = readVarint();
@@ -76,22 +87,48 @@ export function pbDecode(buf) {
       value = readVarint();
     } else if (wireType === 2) {
       const length = readVarint();
+      if (!Number.isSafeInteger(length) || length < 0 || i + length > buf.length) {
+        throw new Error("truncated protobuf length-delimited field");
+      }
       value = buf.subarray(i, i + length);
       i += length;
     } else if (wireType === 5) {
+      if (i + 4 > buf.length) {
+        throw new Error("truncated protobuf fixed32 field");
+      }
       value = buf.subarray(i, i + 4);
       i += 4;
     } else if (wireType === 1) {
+      if (i + 8 > buf.length) {
+        throw new Error("truncated protobuf fixed64 field");
+      }
       value = buf.subarray(i, i + 8);
       i += 8;
     } else {
       throw new Error(`unsupported protobuf wire type ${wireType}`);
     }
+    if (onField(field, wireType, value) === false) {
+      return;
+    }
+  }
+}
+
+/**
+ * Decode one protobuf message level into field number → payload list.
+ * Length-delimited fields yield Buffers (decode nested messages by calling
+ * again); varint fields yield numbers. Unknown wire types throw.
+ * @param {Buffer} buf
+ * @returns {Map<number, Array<Buffer|number>>}
+ */
+export function pbDecode(buf) {
+  /** @type {Map<number, Array<Buffer|number>>} */
+  const fields = new Map();
+  pbForEachField(buf, (field, _wireType, value) => {
     if (!fields.has(field)) {
       fields.set(field, []);
     }
     fields.get(field).push(value);
-  }
+  });
   return fields;
 }
 
@@ -110,7 +147,38 @@ export function pbStringAt(fields, field) {
  * @property {number} status   gRPC status code (0 = OK; -1 when unparsable).
  * @property {string} detail   grpc-message (or HTTP error text) when not OK.
  * @property {Buffer|null} message  Decoded response message bytes.
+ * @property {number} [serverTimeMs] Server UTC timestamp from the HTTP Date header, when present.
  */
+
+const MAX_GRPC_WEB_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+async function readBoundedBytes(response, maxBytes) {
+  if (!response.body || typeof response.body.getReader !== "function") {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error("response too large");
+    }
+    return buf;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("response too large");
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
 
 /**
  * One unary gRPC-web call. Never throws on RPC failure — callers branch on
@@ -124,12 +192,16 @@ export function pbStringAt(fields, field) {
  *   understands JWTs — so pass `{ apiKey }` for keys.
  *   `null`/"" sends no auth header (for unauthenticated RPCs like
  *   GetOAuthArguments).
- * @param {{ signal?: AbortSignal, timeoutMs?: number }} [options]  `timeoutMs` 0 means the default bound.
+ * @param {{ signal?: AbortSignal, timeoutMs?: number, maxResponseBytes?: number }} [options]  `timeoutMs` 0 means the default bound.
  *   `signal` aborts the request and its body read (an abort throws, like a
  *   network error).
  * @returns {Promise<GrpcWebResult>}
  */
-export async function grpcWebCall(baseUrl, method, requestBytes, auth, { signal, timeoutMs = FIREWORKS_GATEWAY_FETCH_TIMEOUT_MS } = {}) {
+export async function grpcWebCall(baseUrl, method, requestBytes, auth, {
+  signal,
+  timeoutMs = FIREWORKS_GATEWAY_FETCH_TIMEOUT_MS,
+  maxResponseBytes = MAX_GRPC_WEB_RESPONSE_BYTES,
+} = {}) {
   warnInsecureUrlOverride(baseUrl, "NEXUS_GATEWAY_GRPC_WEB_URL");
   const authHeader = auth == null || auth === ""
     ? {}
@@ -149,7 +221,7 @@ export async function grpcWebCall(baseUrl, method, requestBytes, auth, { signal,
     signal: AbortSignal.any([AbortSignal.timeout(timeoutMs > 0 ? timeoutMs : FIREWORKS_GATEWAY_FETCH_TIMEOUT_MS), ...(signal ? [signal] : [])]),
   });
 
-  const body = Buffer.from(await response.arrayBuffer());
+  const body = await readBoundedBytes(response, maxResponseBytes);
   let message = null;
   let trailers = "";
   let i = 0;
@@ -165,11 +237,15 @@ export async function grpcWebCall(baseUrl, method, requestBytes, auth, { signal,
     i += 5 + length;
   }
 
+  const dateHeader = response.headers.get("date");
+  const serverTimeMs = dateHeader ? Date.parse(dateHeader) : NaN;
+  const serverTime = Number.isFinite(serverTimeMs) ? { serverTimeMs } : {};
+
   const statusText = response.headers.get("grpc-status")
     ?? /grpc-status:\s*(\d+)/i.exec(trailers)?.[1]
     ?? (message !== null ? "0" : "");
   if (statusText === "") {
-    return { status: -1, detail: `HTTP ${response.status}`, message: null };
+    return { status: -1, detail: `HTTP ${response.status}`, message: null, ...serverTime };
   }
   const detailRaw = /grpc-message:\s*([^\r\n]*)/i.exec(trailers)?.[1]
     ?? response.headers.get("grpc-message")
@@ -180,5 +256,5 @@ export async function grpcWebCall(baseUrl, method, requestBytes, auth, { signal,
   } catch {
     // grpc-message is percent-encoded per spec, but tolerate raw text
   }
-  return { status: Number(statusText), detail, message };
+  return { status: Number(statusText), detail, message, ...serverTime };
 }

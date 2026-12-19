@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import fs, { readFileSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, truncate, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import process from "node:process";
-import { describe, it } from "node:test";
+import { beforeEach, describe, it } from "node:test";
 
+import { finalizeInstallOrUpgrade } from "../../../lib/system/finalize-install.mjs";
+import { runHarnessForwardMigrations } from "../../../lib/system/forward-migrations.mjs";
+import { ensureAutoCatalogEntry } from "../../../lib/harness/auto-catalog.mjs";
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 import { keyExportArgv } from "../../../lib/cli/path.mjs";
-import { CODEX_CATALOG_TOML_REF, codexBackupPath, codexCatalogPath, codexConfigPath, codexDataDir, disableCodexFireworks, enableCodexFireworks } from "../../../lib/harnesses/codex/core.mjs";
+import { CODEX_CATALOG_MAX_BYTES, CODEX_CATALOG_TOML_REF, codexBackupPath, codexCatalogPath, codexConfigPath, codexDataDir, disableCodexFireworks, enableCodexFireworks, writeCodexCatalogFile } from "../../../lib/harnesses/codex/core.mjs";
 import { clearListPriceCache, setListPriceCacheRates } from "../../../lib/pricing/list-price-cache.mjs";
 import {
   CODEX_AUTO_EFFORT_NOTE,
@@ -83,6 +86,10 @@ async function seedLegacyCodex(home, { enabled = true } = {}) {
 }
 
 describe("reapplyCodexOnUpgrade", () => {
+  beforeEach((t) => {
+    t.mock.method(globalThis, "fetch", async () => { throw new Error("offline"); });
+  });
+
   for (const [problem, contents] of [
     ["malformed JSON", '{"models":'],
     ["non-array models", '{"models":{}}'],
@@ -500,6 +507,346 @@ describe("reapplyCodexOnUpgrade", () => {
         setServerlessCatalogSnapshot(null);
       }
     });
+  });
+
+  for (const [scenario, change, note, model] of [
+    ["a missing preference", (raw) => raw.replace(/^image_generation = false # nexus: image_generation\n/m, ""),
+      CODEX_IMAGE_GENERATION_NOTE, "auto"],
+    ["a duplicate provider key", (raw) => raw.replace("[model_providers.fireworks-ai]",
+      '[model_providers.fireworks-ai]\nname = "Duplicate"'), CODEX_DUPLICATE_KEY_REPAIR_NOTE, "custom-model"],
+    ["a duplicate key with an excluded pin", (raw) => raw.replace("[model_providers.fireworks-ai]",
+      '[model_providers.fireworks-ai]\nname = "Duplicate"'), CODEX_DUPLICATE_KEY_REPAIR_NOTE, "minimax-example"],
+  ]) {
+    it(`keeps the custom picker and its pin when repairing ${scenario}`, async () => {
+      await withTempHome("codex-custom-picker-", async (home) => inHome(home, async () => {
+        await seedLegacyCodex(home);
+        await cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot([mockServerlessModel()]));
+        try {
+          await reapplyCodexOnUpgrade(home);
+          const configPath = codexConfigPath(home);
+          const custom = path.join(home, "custom.json");
+          const managed = codexCatalogPath(home);
+          const current = await readFile(configPath, "utf8");
+          const picker = JSON.stringify({ models: [{ slug: model }] });
+          await writeFile(custom, picker);
+          await writeFile(managed, '{"models":[]}');
+          await writeFile(configPath, change(current
+            .replace(JSON.stringify(CODEX_CATALOG_TOML_REF), JSON.stringify(custom))
+            .replace(/^model = .*$/m, `model = "${model}"`)));
+
+          assert.deepEqual(await reapplyCodexOnUpgrade(home), [note]);
+          const repaired = parseToml(await readFile(configPath, "utf8"));
+          assert.equal(repaired.tables.features.image_generation, false);
+          assert.equal(repaired.root.model_catalog_json, custom);
+          assert.equal(repaired.root.model, model);
+          assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+          assert.equal(await readFile(custom, "utf8"), picker);
+          assert.equal(await readFile(managed, "utf8"), '{"models":[]}');
+          await disableCodexFireworks({ home, configPath, catalogPath: managed, dataDir: codexDataDir(home) });
+          assert.equal(await readFile(managed, "utf8"), '{"models":[]}');
+          assert.equal(await readFile(custom, "utf8"), picker);
+        } finally {
+          setServerlessCatalogSnapshot(null);
+        }
+      }));
+    });
+  }
+
+  it("keeps the custom picker and its retired pin through a cold offline repair", async (t) => {
+    await withTempHome("codex-cold-picker-", async (home) => inHome(home, async () => {
+      setServerlessCatalogSnapshot(null);
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const custom = path.join(home, "custom.json");
+      const model = parseToml(LEGACY_CONFIG).root.model;
+      const picker = JSON.stringify({ models: [{ slug: model }, { slug: "auto" }] });
+      await writeFile(custom, picker);
+      await writeFile(configPath, `model_catalog_json = ${JSON.stringify(custom)}\n${LEGACY_CONFIG}`);
+
+      const warn = t.mock.method(console, "warn", () => {});
+      assert.equal(await ensureAutoCatalogEntry("codex", home, { isRunning: () => false }), false);
+      assert.equal(warn.mock.callCount(), 0);
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_SIGN_IN_UPGRADE_NOTE]);
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model_catalog_json, custom);
+      assert.equal(root.model, model);
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      assert.equal(await readFile(custom, "utf8"), picker);
+      assert.equal(fs.existsSync(codexCatalogPath(home)), false);
+    }));
+  });
+
+  it("repairs conflicting root pins without losing the unambiguous custom picker", async () => {
+    await withTempHome("codex-duplicate-pin-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const custom = path.join(home, "custom.json");
+      await writeFile(configPath, `model_catalog_json = ${JSON.stringify(custom)}\nmodel = "other"\n${LEGACY_CONFIG}`);
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_DUPLICATE_KEY_REPAIR_NOTE]);
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model_catalog_json, custom);
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      assert.equal(fs.existsSync(custom), false);
+    }));
+  });
+
+  it("keeps the unique custom choice when a generated reference is duplicated beside it", async () => {
+    await withTempHome("codex-conflict-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const custom = path.join(home, "custom.json");
+      const lines = [custom, CODEX_CATALOG_TOML_REF].map((ref) => `model_catalog_json = ${JSON.stringify(ref)}\n`);
+      for (const pair of [lines, lines.toReversed()]) {
+        await writeFile(configPath, pair.join("") + LEGACY_CONFIG);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_DUPLICATE_KEY_REPAIR_NOTE]);
+        const { root } = parseToml(await readFile(configPath, "utf8"));
+        assert.equal(root.model_catalog_json, custom);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      }
+    }));
+  });
+
+  it("backs up picker edits made while resolving upgrade options", async () => {
+    await withTempHome("codex-late-edit-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      const dataDir = codexDataDir(home);
+      const line = `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n`;
+      await writeFile(configPath, line + line + LEGACY_CONFIG);
+      await writeFile(catalogPath, '{"models":[{"slug":"auto"}]}');
+      const edited = '{"models":[{"slug":"auto","context_window":12345}]}';
+      await enableCodexFireworks({
+        home, configPath, catalogPath, dataDir, apiKey: KEY, preserveCustomCodexCatalog: true,
+        resolveConfigOptions: async () => {
+          await writeFile(catalogPath, edited);
+          return {};
+        },
+      });
+      const picker = JSON.parse(await readFile(catalogPath, "utf8"));
+      assert.ok(picker.models.some((row) => row.context_window === 12345));
+      await disableCodexFireworks({ home, configPath, catalogPath, dataDir });
+      assert.equal(await readFile(catalogPath, "utf8"), edited);
+    }));
+  });
+
+  it("repairs duplicate keys without expanding a picker with too many rows", async () => {
+    await withTempHome("codex-row-limit-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const line = `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n`;
+      await writeFile(configPath, line + line + LEGACY_CONFIG);
+      const raw = JSON.stringify({ models: Array(5000).fill({}) });
+      await writeFile(codexCatalogPath(home), raw);
+      const [note, warning] = await reapplyCodexOnUpgrade(home);
+      assert.equal(note, CODEX_DUPLICATE_KEY_REPAIR_NOTE);
+      assert.match(warning, /upgrade limit/);
+      assert.equal(parseToml(await readFile(configPath, "utf8")).root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+      assert.equal(await migrateCodexCatalogConstantsOnUpgrade(home), false);
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      assert.equal(await readFile(codexCatalogPath(home), "utf8"), raw);
+    }));
+  });
+
+  it("repairs duplicate root catalog keys for a managed picker", async () => {
+    await withTempHome("codex-duplicate-catalog-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const line = `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n`;
+      await writeFile(configPath, line + line + LEGACY_CONFIG);
+      await writeFile(codexCatalogPath(home), '{"models":[{"slug":"auto"}]}');
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_DUPLICATE_KEY_REPAIR_NOTE]);
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+      const { models } = JSON.parse(await readFile(codexCatalogPath(home), "utf8"));
+      assert.ok(models.some((row) => row.slug === root.model));
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+    }));
+  });
+
+  for (const duplicate of [false, true]) {
+    it(`repairs ${duplicate ? "duplicate keys" : "legacy headers"} without rewriting an oversized picker`, async () => {
+      await withTempHome("codex-large-picker-", async (home) => inHome(home, async () => {
+        await seedLegacyCodex(home);
+        const configPath = codexConfigPath(home);
+        const managed = codexCatalogPath(home);
+        const config = duplicate ? LEGACY_CONFIG.replace("[model_providers.fireworks-ai]",
+          '[model_providers.fireworks-ai]\nname = "Duplicate"') : LEGACY_CONFIG;
+        await writeFile(configPath, `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n${config}`);
+        await writeFile(managed, "");
+        await truncate(managed, CODEX_CATALOG_MAX_BYTES + 1);
+
+        const [note, warning] = await reapplyCodexOnUpgrade(home);
+        assert.equal(note, duplicate ? CODEX_DUPLICATE_KEY_REPAIR_NOTE : CODEX_SIGN_IN_UPGRADE_NOTE);
+        assert.ok(warning.includes(JSON.stringify(managed)));
+        assert.match(warning, /safely read/);
+        const { root, tables } = parseToml(await readFile(configPath, "utf8"));
+        assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+        assert.equal(tables["model_providers.fireworks-ai"].env_http_headers, undefined);
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+        assert.equal(fs.statSync(managed).size, CODEX_CATALOG_MAX_BYTES + 1);
+      }));
+    });
+  }
+
+  it("applies the saved picker group when it differs from the new file's group", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHome("codex-picker-group-", async (home) => {
+      const catalogPath = codexCatalogPath(home);
+      await mkdir(path.dirname(catalogPath), { recursive: true });
+      const handle = await fs.promises.open(catalogPath, "w", 0o600);
+      const info = await handle.stat().finally(() => handle.close());
+      const gid = info.gid === 0 ? 1 : 0;
+      const chown = t.mock.method(Object.getPrototypeOf(handle), "chown", async () => {});
+      await writeCodexCatalogFile(catalogPath, { models: [] }, { mode: 0o640, gid });
+      assert.equal(chown.mock.callCount(), 1);
+      assert.deepEqual(chown.mock.calls[0].arguments, [info.uid, gid]);
+    });
+  });
+
+  it("preserves group access through the catalog migrations, repair and disconnect", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("codex-picker-mode-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const catalogPath = codexCatalogPath(home);
+      const line = `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n`;
+      await writeFile(configPath, line + LEGACY_CONFIG);
+      await writeFile(catalogPath, '{"models":[{"slug":"example-model"}]}');
+      await fs.promises.chmod(catalogPath, 0o640);
+      const before = await fs.promises.stat(catalogPath);
+      const checkAccess = async () => {
+        const after = await fs.promises.stat(catalogPath);
+        assert.equal(after.gid, before.gid);
+        assert.equal(after.mode & 0o777, before.mode & 0o777);
+      };
+      assert.equal(await migrateCodexCatalogConstantsOnUpgrade(home), true);
+      await checkAccess();
+      assert.equal(await ensureAutoCatalogEntry("codex", home, { isRunning: () => false }), true);
+      await checkAccess();
+      const original = await readFile(catalogPath, "utf8");
+      await writeFile(configPath, line + line + LEGACY_CONFIG);
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_DUPLICATE_KEY_REPAIR_NOTE]);
+      await checkAccess();
+      await disableCodexFireworks({ home, configPath, catalogPath, dataDir: codexDataDir(home) });
+      await checkAccess();
+      assert.equal(await readFile(catalogPath, "utf8"), original);
+    }));
+  });
+
+  for (const contents of ["[]", '{"models":']) {
+    it(`rebuilds an invalid managed picker containing ${contents}`, async (t) => {
+      await withTempHome("codex-invalid-picker-", async (home) => inHome(home, async () => {
+        await seedLegacyCodex(home);
+        await reapplyCodexOnUpgrade(home);
+        const configPath = codexConfigPath(home);
+        const raw = await readFile(configPath, "utf8");
+        const config = contents === "[]" ? raw : raw.replace(/^image_generation = .*\n/m, "");
+        await writeFile(configPath, `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n${config}`);
+        await writeFile(codexCatalogPath(home), contents);
+        const warn = t.mock.method(console, "warn", () => {});
+        assert.equal(await ensureAutoCatalogEntry("codex", home, { isRunning: () => false }), false);
+        assert.equal(warn.mock.callCount(), 1);
+        assert.match(warn.mock.calls[0].arguments[0], /Codex model catalog.*invalid/i);
+        assert.ok(warn.mock.calls[0].arguments[0].includes(JSON.stringify(codexCatalogPath(home))));
+        assert.equal(await migrateCodexCatalogConstantsOnUpgrade(home), false);
+        await reapplyCodexOnUpgrade(home);
+        const { models } = JSON.parse(await readFile(codexCatalogPath(home), "utf8"));
+        const { root, tables } = parseToml(await readFile(configPath, "utf8"));
+        assert.equal(tables.features.image_generation, false);
+        assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+        assert.ok(models.some((row) => row.slug === root.model));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      }));
+    });
+  }
+
+  it("reports a skipped picker only once across Auto backfill and the quiet repair", async (t) => {
+    await withTempHome("codex-skip-warning-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      await writeFile(codexConfigPath(home), `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n${LEGACY_CONFIG}`);
+      await writeFile(codexCatalogPath(home), JSON.stringify({ models: Array(5000).fill({}) }));
+      const logged = [];
+      const warn = t.mock.method(console, "warn", () => {});
+      const { notes } = await finalizeInstallOrUpgrade({
+        home,
+        log: (line) => logged.push(line),
+        ensureDeps: () => {},
+        rename: async () => [],
+        reprobe: async () => ({ migrated: false }),
+        refreshCatalog: async () => {},
+        migrate: (h) => runHarnessForwardMigrations(h, { autoCatalog: { isRunning: () => false } }),
+        reconcile: async () => [],
+        claudeKeyHelper: async () => [],
+        providerKeys: async () => [],
+      });
+      assert.ok(notes.includes(CODEX_SIGN_IN_UPGRADE_NOTE));
+      const warnings = logged.filter((line) => line.includes("upgrade limit"));
+      assert.equal(warnings.length, 1);
+      assert.ok(warnings[0].includes(JSON.stringify(codexCatalogPath(home))));
+      assert.equal(warn.mock.callCount(), 0);
+    }));
+  });
+
+  it("repairs legacy headers without following a symlinked picker", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHome("codex-linked-picker-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const target = path.join(home, "custom.json");
+      const contents = '{"models":[{"slug":"custom-model"}]}';
+      await writeFile(target, contents);
+      await fs.promises.symlink(target, codexCatalogPath(home));
+      await writeFile(configPath, `model_catalog_json = "${CODEX_CATALOG_TOML_REF}"\n${LEGACY_CONFIG}`);
+
+      const warn = t.mock.method(console, "warn", () => {});
+      assert.equal(await ensureAutoCatalogEntry("codex", home, { isRunning: () => false }), false);
+      assert.equal(warn.mock.callCount(), 1);
+      assert.match(warn.mock.calls[0].arguments[0], /Codex model catalog.*read/i);
+      assert.ok(warn.mock.calls[0].arguments[0].includes(JSON.stringify(codexCatalogPath(home))));
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_SIGN_IN_UPGRADE_NOTE, warn.mock.calls[0].arguments[0]]);
+      const { root, tables } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(tables["model_providers.fireworks-ai"].env_http_headers, undefined);
+      assert.equal(root.model_catalog_json, CODEX_CATALOG_TOML_REF);
+      assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      assert.equal(await fs.promises.readlink(codexCatalogPath(home)), target);
+      assert.equal(await readFile(target, "utf8"), contents);
+    }));
+  });
+
+  it("keeps a custom pin saved while Codex quits instead of an earlier upgrade default", async () => {
+    await withTempHome("codex-late-picker-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      const configPath = codexConfigPath(home);
+      const custom = path.join(home, "custom.json");
+      const updated = LEGACY_CONFIG.replace(/^model = .*$/m, `model_catalog_json = ${JSON.stringify(custom)}\nmodel = "custom-model"`);
+      await enableCodexFireworks({
+        home, configPath, dataDir: codexDataDir(home), catalogPath: codexCatalogPath(home),
+        apiKey: KEY, modelId: "auto", preserveCustomCodexCatalog: true,
+        beforeWrite: () => writeFile(configPath, updated),
+      });
+      const { root } = parseToml(await readFile(configPath, "utf8"));
+      assert.equal(root.model_catalog_json, custom);
+      assert.equal(root.model, "custom-model");
+    }));
+  });
+
+  it("refreshes a tilde-referenced picker with a relative home", async () => {
+    await withTempHome("codex-relative-home-", async (home) => inHome(home, async () => {
+      await seedLegacyCodex(home);
+      await cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot([mockServerlessModel()]));
+      try {
+        await reapplyCodexOnUpgrade(home);
+        const relative = path.relative(process.cwd(), home);
+        const catalogPath = codexCatalogPath(home);
+        await writeFile(catalogPath, '{"models":[{"slug":"auto"}]}');
+        assert.deepEqual(await reapplyCodexOnUpgrade(relative), [CODEX_AUTO_SLUG_NOTE]);
+        const { models } = JSON.parse(await readFile(catalogPath, "utf8"));
+        assert.ok(!models.some((row) => row.slug === "auto"));
+        const { root } = parseToml(await readFile(codexConfigPath(home), "utf8"));
+        assert.ok(models.some((row) => row.slug === root.model));
+        assert.deepEqual(await reapplyCodexOnUpgrade(relative), []);
+      } finally {
+        setServerlessCatalogSnapshot(null);
+      }
+    }));
   });
 
   it("does not upgrade an explicit image preference", async () => {

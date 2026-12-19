@@ -1,6 +1,25 @@
 {
   "releases": [
     {
+      "version": "0.12.10",
+      "highlights": [
+        "Models: Provider models your Fireworks account can route (Claude, GPT and Gemini, including models on your own provider keys) now appear in harness pickers and in `nexus model list` under `PROVIDER MODELS`, and `--model` accepts them. Claude Desktop keeps its current lineup. Plans limited to Nexus Auto still show only Auto.",
+        "Models: Pin Gemini 4 Neon with `--model gemini-4-neon` in any harness, and route Nexus Auto through Google Vertex with `nexus auto --providers fireworks,vertex` (`--providers vertex` alone uses Vertex only). Then run your harness's `on` command again, such as `nexus claude on`, to apply it; Claude Desktop picks it up on its own. Both run through your Fireworks key, with no Google credential needed. Cursor can't carry the Auto provider choice.",
+        "Claude Code 2.1.287 or newer: New `nexus feedback on` turns on short Good/Bad surveys every few turns in Nexus Auto sessions, pausing after 4 answers in a rolling hour (`--cooldown <minutes>` changes the window). Surveys need the Nexus mod that `nexus claude on` installs, and each answer sends the rating with its session ID to Fireworks, like `/rate`. `nexus feedback off` turns them off and `nexus feedback status` shows the current state. Nexus Auto sessions also show a dismissible `/rate good|bad` tip at most once an hour; `NEXUS_RATE_REMINDER=0` hides the tip and the surveys.",
+        "Claude Code: `nexus claude on` and `nexus update` add a `/retry` command that asks Claude to re-check and redo its last response, with optional guidance (`/retry focus on the failing test`). `nexus claude off` and `nexus uninstall` remove it, and a `retry.md` command of your own is left alone."
+      ],
+      "improvements": [
+        "Company SSO: New keys expire after 7 days, and `nexus status` shows the date when Fireworks reports it. Keys for Nexus accounts are limited to Nexus. If Nexus can't verify your account, sign-in leaves your existing key in place.",
+        "Expired keys: `nexus login` offers to replace a key it knows has expired when verification fails. `nexus logout` no longer asks to revoke a key it knows has already expired.",
+        "Codex on macOS: `nexus codex on` reads the model list from a Homebrew-installed Codex instead of falling back to a short fixed GPT list. If Nexus gets no model list because an installed Codex fails its ownership or permission checks, it says the GPT models shown may be out of date.",
+        "Pi: On plans limited to Nexus Auto, when Pi's default model is Auto, Pi's `/model` picker now shows only Auto for Fireworks instead of models the plan would refuse.",
+        "OpenCode: Signing in no longer reports a failed key sync when OpenCode already uses your current Fireworks key.",
+        "OpenCode: Removing a saved Anthropic or OpenAI key (`nexus auto --unset`, `nexus configure --unset` or `nexus logout`) also removes its copies from OpenCode model rows whose endpoint you edited. If OpenCode's settings can't be updated, the key is still removed from Nexus, and running the same command again once they can be finishes the cleanup.",
+        "Codex: Automatic upgrades keep your custom `model_catalog_json` and the model you picked from it, instead of switching the picker back to Nexus's generated catalog.",
+        "Help: `nexus <command> <subcommand> --help`, such as `nexus codex status --help`, now shows that command's help instead of another command's."
+      ]
+    },
+    {
       "version": "0.12.9",
       "highlights": [
         "Claude Code: `nexus claude usage` snapshots (`--last-n`, `--plain`, `--verbose`) split their totals into Fireworks-billed, billed by your provider (BYOK, Bedrock), and combined, so you can compare the Fireworks share with your Fireworks dashboard. `--json` reports the split as `billingTotals`. The live meter still shows the combined total only.",

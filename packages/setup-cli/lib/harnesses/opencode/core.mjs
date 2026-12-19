@@ -24,8 +24,11 @@ import {
   isAutoModelId,
   isAutoInstantModelId,
   isFirerouterModelPattern,
+  isGemini4NeonModelId,
   isRetiredModelId,
+  isThirdPartyModelId,
   normalizeModelId,
+  NEXUS_AUTO_MODEL_ID,
   shortFireworksModelRef,
   FIREWORKS_OPENAI_BASE_URL,
 } from "../../fireworks/model-id.mjs";
@@ -46,21 +49,23 @@ import {
 import { lookupCachedContextLength } from "../../fireworks/serverless-catalog-cache.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
 import { readRawSnapshotIfExists, writeRawSnapshot } from "../../io/raw-snapshot.mjs";
-import { NEXUS_PROVIDERS_HEADER, RETIRED_ROUTING_PREFERENCE_HEADER, omitHeaders } from "../../firerouter/core.mjs";
+import { ANTHROPIC_BYOK_HEADER, NEXUS_PROVIDERS_HEADER, OPENAI_BYOK_HEADER, RETIRED_ROUTING_PREFERENCE_HEADER, omitHeaders } from "../../firerouter/core.mjs";
 import {
   isFireworksShapedKey,
   MISSING_FIREWORKS_API_KEY_MESSAGE,
 } from "../../keys/key-type.mjs";
-import { isHarnessEnabled } from "../../config/global-config.mjs";
+import { AUTO_PROVIDER_KEY_HEADERS } from "../../config/auto-providers.mjs";
+import { isHarnessEnabled, providerKeyFingerprint, readGlobalConfig } from "../../config/global-config.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { hasFireconnectAttributionHeader, mergeFireconnectTelemetryHeaders } from "../../telemetry/request-headers.mjs";
-import { dropOpencodeProvider, isMirroredOpencodeV2Provider, mirrorOpencodeV2Providers } from "./providers-v2.mjs";
+import { dropOpencodeProvider, isMirroredOpencodeV2Provider, mirrorOpencodeV2Providers, opencodeV1RoutedModelMetadata } from "./providers-v2.mjs";
 import { installOpencodePlugin, removeOpencodePlugin } from "./nexus-plugin.mjs";
 import {
   FIREWORKS_PROVIDER_ID,
   FIREWORKS_PROVIDER_IDS,
   LEGACY_FIREWORKS_PROVIDER_IDS,
   NATIVE_FIREWORKS_PROVIDER_ID,
+  readConfigFile,
   remapRetiredFireworksProviderId,
 } from "./nexus-plugin/ultrafast.mjs";
 import { DATA_DIRNAME, LEGACY_DATA_DIRNAME } from "../../system/data-dir.mjs";
@@ -145,6 +150,8 @@ export async function restoreOpencodeSnapshot({ configPath, backupPath, backup, 
 }
 
 export const OPENCODE_CONFIG_RELATIVE_PATH = ".config/opencode/opencode.json";
+/** The largest OpenCode config Nexus reads for status or key cleanup. */
+export const OPENCODE_CONFIG_MAX_BYTES = 16 * 1024 * 1024;
 export const OPENCODE_DATA_RELATIVE_DIR = ".nexus/opencode";
 export const OPENCODE_API_KEY_ENV_REF = "{env:FIREWORKS_API_KEY}";
 export const OPENCODE_FIREWORKS_PROVIDER_ID = FIREWORKS_PROVIDER_ID;
@@ -209,6 +216,9 @@ export function opencodeNeedsProviderModelOverride(modelId) {
   if (!modelId || typeof modelId !== "string") {
     return false;
   }
+  if (isGemini4NeonModelId(modelId)) {
+    return true;
+  }
   const canonical = fullFireworksResourceId(modelId);
   const registryStatus = modelsDevRegistryStatus(canonical);
   if (registryStatus === "present") {
@@ -241,7 +251,7 @@ export function opencodeNeedsProviderModelOverride(modelId) {
 
 function isModelsDevDuplicate(id) {
   const canonical = fullFireworksResourceId(id);
-  return canonical !== id && modelsDevRegistryStatus(canonical) === "present";
+  return canonical !== id && !isGemini4NeonModelId(id) && modelsDevRegistryStatus(canonical) === "present";
 }
 
 /**
@@ -261,6 +271,7 @@ export function withoutModelsDevDuplicates(models) {
  * @returns {string}
  */
 export function opencodeConfigModelRef(modelId) {
+  if (isGemini4NeonModelId(modelId)) return shortFireworksModelRef(modelId).toLowerCase();
   const stored = shortFireworksModelRef(normalizeModelId(modelId));
   if (opencodeNeedsProviderModelOverride(stored)) {
     return stored;
@@ -762,6 +773,17 @@ function withoutOpencodeFireworksPrefix(ref) {
   return id ? ref.slice(id.length + 1) : ref;
 }
 
+function opencodeNeonKey(ref) {
+  const bare = normalizeModelId(withoutOpencodeFireworksPrefix(ref));
+  return isGemini4NeonModelId(bare) ? opencodeConfigModelRef(bare) : undefined;
+}
+
+function opencodeAutoRouteId(wireId) {
+  if (typeof wireId === "string" && wireId.trim().toLowerCase() === NEXUS_AUTO_MODEL_ID) return canonicalAutoModelId("auto");
+  const routerSlug = typeof wireId === "string" && /^accounts\/fireworks\/routers\/([^/]+)$/i.exec(wireId)?.[1];
+  return canonicalAutoModelId(routerSlug || wireId);
+}
+
 function homeFromDataDir(dataDir, platform = process.platform) {
   const base = path.basename(dataDir);
   const parentBase = path.basename(path.dirname(dataDir));
@@ -868,7 +890,7 @@ function removedOpencodeProviderIds(before, after, ids) {
  * @param {string[]} fromIds
  * @param {Record<string, any>} [rows]
  */
-function retargetOpencodeModelOverrides(before, after, fromIds, rows = {}) {
+function retargetOpencodeModelOverrides(before, after, fromIds, rows = {}, pickerKey = opencodeConfigModelRef) {
   if (before.disabled_providers?.includes?.(OPENCODE_FIREWORKS_PROVIDER_ID)) return { config: after, keys: [] };
   const ids = removedOpencodeProviderIds(before, after, fromIds)
     .filter((id) => isOpencodeProviderAllowed(before, id));
@@ -878,7 +900,7 @@ function retargetOpencodeModelOverrides(before, after, fromIds, rows = {}) {
     const written = opencodeOverrideModelKey(ref);
     const key = Object.hasOwn(rows, written) && !isRetiredModelId(written)
       ? written
-      : opencodeConfigModelRef(dropRetiredModelId(written));
+      : pickerKey(dropRetiredModelId(written));
     if (!key) return ref;
     keys.push(key);
     return `${OPENCODE_FIREWORKS_PROVIDER_ID}/${key}`;
@@ -912,10 +934,10 @@ export function retireOpencodeModelOverrides(config, id) {
 
 function splitOpencodeFireworksProvider(config, legacyIds) {
   const selectedId = opencodeConfiguredFireworksProviderId(config);
-  const { api: _api, env: _env, ...existing } = config.provider?.[OPENCODE_FIREWORKS_PROVIDER_ID]
-    ?? (legacyIds.includes(selectedId) ? config.provider[selectedId] : undefined)
-    ?? {};
-  return { existing, base: legacyIds.reduce(dropOwnedOpencodeProvider, config) };
+  const priorId = config.provider?.[OPENCODE_FIREWORKS_PROVIDER_ID] || !legacyIds.includes(selectedId)
+    ? OPENCODE_FIREWORKS_PROVIDER_ID : selectedId;
+  const { api: priorApi, env: _env, ...existing } = config.provider?.[priorId] ?? {};
+  return { existing, priorId, priorApi, base: legacyIds.reduce(dropOwnedOpencodeProvider, config) };
 }
 
 function opencodeFireworksProvider(existing, options, models) {
@@ -937,6 +959,32 @@ function authoredOpencodeRow(ref, modelId, prior) {
     ...buildOpencodeModelEntry(modelId),
     ...preservedOpencodeEffort(prior),
   }, OPENCODE_FIREWORKS_NPM);
+}
+
+function withoutOpencodeRowRouting(entry, { keepHeaders = false } = {}) {
+  const { id: _id, provider: _provider, headers, options, ...row } = entry;
+  const kept = keepHeaders && headers !== undefined ? { ...row, headers } : row;
+  if (!isPlainOpencodeObject(options)) return kept;
+  const { baseURL: _baseURL, apiKey: _apiKey, headers: optionHeaders, ...settings } = options;
+  if (keepHeaders && optionHeaders !== undefined) settings.headers = optionHeaders;
+  return Object.keys(settings).length ? { ...kept, options: settings } : kept;
+}
+
+function isFireworksOpencodeUrl(url) {
+  return typeof url === "string"
+    && isFireworksInferenceUrl(url.replace(/\/+$/, ""), OPENCODE_FIREWORKS_BASE_URL);
+}
+
+function isFireworksOpencodeModel(row, provider, priorApi, v2Row, v2Provider, priorId) {
+  const urls = [
+    row?.options?.baseURL, row?.provider?.api, provider?.options?.baseURL, priorApi,
+    v2Row?.settings?.baseURL, v2Provider?.settings?.baseURL,
+  ].filter((url) => url != null && (typeof url !== "string" || url.trim()));
+  const sdk = row?.provider?.npm ?? provider?.npm;
+  const v2Sdk = v2Row?.package ?? v2Provider?.package;
+  return (urls.length ? urls.every(isFireworksOpencodeUrl) : LEGACY_FIREWORKS_PROVIDER_IDS.includes(priorId))
+    && (!sdk || sdk === OPENCODE_FIREWORKS_NPM)
+    && (!v2Sdk || v2Sdk === `aisdk:${OPENCODE_FIREWORKS_NPM}`);
 }
 
 export function migrateOpencodeFireworksProvider(config, catalogModelIds) {
@@ -1013,7 +1061,8 @@ export async function enableOpencodeFireworks({
 
   // A plain re-`on` drops a carried-over FireRouter selection to `auto`;
   // (a FireRouter `--model` is rejected at admission, so `modelId` is never one from the CLI).
-  const resolvedModel = normalizeModelId(modelId || dropRetiredModelId(currentModelId) || defaultMainModel());
+  const requestedModel = modelId || dropRetiredModelId(currentModelId) || defaultMainModel();
+  const resolvedModel = opencodeNeonKey(requestedModel) ?? normalizeModelId(requestedModel);
   const storedModel = shortFireworksModelRef(resolvedModel);
 
   const location = resolveOpencodeBackupLocation(dataDir, configPath, { home });
@@ -1032,14 +1081,50 @@ export async function enableOpencodeFireworks({
   }
 
   const legacyIds = nexusOpencodeProviderIds(config).filter((id) => LEGACY_FIREWORKS_PROVIDER_IDS.includes(id));
-  const { existing, base: fireworksBase } = splitOpencodeFireworksProvider(config, legacyIds);
+  const { existing, priorId, priorApi, base: fireworksBase } = splitOpencodeFireworksProvider(config, legacyIds);
+  const priorV2 = config.providers?.[priorId];
+  const explicitNeonKey = modelId ? opencodeNeonKey(modelId) : undefined;
+  const routedAliases = new Map(Object.entries((priorV2 ? priorV2.models : existing.models) ?? {})
+    .filter(([key, row]) => {
+      const wireId = priorV2 ? row?.modelID : row?.id;
+      return key !== explicitNeonKey && opencodeNeonKey(key)
+        && typeof wireId === "string"
+        && (opencodeAutoRouteId(wireId) || /^(?:accounts\/[^/]+\/(?:models|deployments|routers)\/)?[\w.-]+$/i.test(wireId))
+        && !opencodeNeonKey(wireId)
+        && isFireworksOpencodeModel(existing.models?.[key], existing, priorApi, priorV2?.models?.[key], priorV2, priorId);
+    }).map(([key, row]) => [key, priorV2 ? row.modelID : row.id]));
+  const currentKey = currentModelId && opencodeConfiguredFireworksProviderId(config) === priorId
+    && opencodeOverrideModelKey(config.model);
+  const neonCatalogKey = (key) => {
+    const neon = opencodeNeonKey(key);
+    return routedAliases.has(neon) ? `accounts/fireworks/models/${neon}` : neon;
+  };
+  const neonPickerKey = (key) => {
+    const neon = opencodeNeonKey(key);
+    return neon && (routedAliases.has(key) || (key !== neon && routedAliases.has(neon)) ? key : neon);
+  };
+  const selectedKey = !modelId && currentKey && (routedAliases.has(currentKey) || opencodeNeonKey(currentKey))
+    ? neonPickerKey(currentKey)
+    : neonCatalogKey(resolvedModel) ?? opencodeConfigModelRef(resolvedModel);
   const separated = legacyIds.reduce((next, id) => scrubRetainedLegacyOpencodeProvider(next, config, id), fireworksBase);
   const dropped = dropOwnedOpencodeProvider(separated, OPENCODE_AZURE_PROVIDER_ID);
   // Overrides on a retired router move to `auto`, as the model does.
   const { config: retargeted, keys: overrideKeys } = retargetOpencodeModelOverrides(
-    config, dropped, legacyIds, existing.models ?? {},
+    config, dropped, legacyIds, { ...existing.models, ...priorV2?.models },
+    (key) => (key && neonPickerKey(key)) || opencodeConfigModelRef(key),
   );
-  const base = retireOpencodeModelOverrides(retargeted, OPENCODE_FIREWORKS_PROVIDER_ID);
+  const neonOverrideAliases = new Map();
+  const base = mapOpencodeModelOverrides(
+    retireOpencodeModelOverrides(retargeted, OPENCODE_FIREWORKS_PROVIDER_ID),
+    (ref) => {
+      if (opencodeOverrideProviderId(retargeted, ref) !== OPENCODE_FIREWORKS_PROVIDER_ID) return ref;
+      const written = opencodeOverrideModelKey(ref);
+      const key = neonPickerKey(written);
+      if (!key || key === written) return ref;
+      neonOverrideAliases.set(written, key);
+      return `${OPENCODE_FIREWORKS_PROVIDER_ID}/${key}`;
+    },
+  );
   // FireRouter BYOK header (x-anthropic-api-key) lets the gateway pass hard
   // requests through to Anthropic. Drop any stale one when none is supplied
   // (e.g. switching firerouter → a direct model). x-openai-api-key is dropped
@@ -1065,8 +1150,9 @@ export async function enableOpencodeFireworks({
     ...(byokHeaders ?? {}),
   };
   const storedApiKey = resolvedEffective;
+  const residency = activeAccountResidency("opencode");
   const nextOptions = withOpencodeResidencyOptions(
-    { ...(existing.options ?? {}), apiKey: storedApiKey }, activeAccountResidency("opencode"),
+    { ...(existing.options ?? {}), apiKey: storedApiKey }, residency,
   );
   if (Object.keys(nextHeaders).length > 0) {
     nextOptions.headers = nextHeaders;
@@ -1076,18 +1162,16 @@ export async function enableOpencodeFireworks({
   // The registerable set carries bare `auto` (see catalogWithAutomaticAuto);
   // keep it alongside the accounts/ rows so the picker can offer it.
   const catalog = catalogModelIds.filter(
-    (id) => typeof id === "string" && (id.startsWith("accounts/") || isAutoModelId(id)),
+    (id) => typeof id === "string" && (id.startsWith("accounts/") || isAutoModelId(id) || isThirdPartyModelId(id)),
   );
   const buildModels = (ids, priorModels) => {
     /** @type {Record<string, { name: string, modalities?: { input: string[] }, reasoning?: boolean, reasoning_options?: object[], variants?: Record<string, object> }>} */
     const out = {};
     for (const id of ids) {
       const normalized = normalizeModelId(id);
-      const stored = opencodeConfigModelRef(normalized);
+      const stored = neonPickerKey(id) ?? opencodeConfigModelRef(normalized);
       if (stored) {
         const prior = priorModels[stored] ?? priorModels[opencodeProviderModelKey(normalized)];
-        // OpenCode rejects the whole file over one malformed value, so only
-        // effort settings it can load carry over; the rest is rebuilt.
         // Nexus authors this row, so it carries the reasoning flag unless
         // the carried-over settings or the provider SDK say otherwise.
         out[stored] = authoredOpencodeRow(stored, normalized, prior);
@@ -1100,62 +1184,177 @@ export async function enableOpencodeFireworks({
   // the catalog serves are re-rendered from it (name, context limits, cost
   // all drift), other kept rows stay verbatim.
   const keyOf = (id) => {
+    const neon = neonPickerKey(id);
+    if (neon) return neon;
     const key = opencodeProviderModelKey(id);
+    if (isGemini4NeonModelId(key)) return fullFireworksResourceId(id);
     return key ? fullFireworksResourceId(key) : "";
   };
   const prior = { ...(existing.models ?? {}) };
+  const neonRows = (models) => {
+    const rows = new Map();
+    for (const [alias, row] of Object.entries(models ?? {})) {
+      const key = neonPickerKey(alias);
+      if (key && (key === alias || !rows.has(key))) rows.set(key, row);
+    }
+    return rows;
+  };
+  const legacyNeonRows = neonRows(prior);
+  const nativeNeonRows = neonRows(priorV2?.models);
+  for (const alias of Object.keys(prior)) {
+    const key = neonPickerKey(alias);
+    if (key && key !== alias) delete prior[alias];
+  }
+  const trustedNeonRoutes = new Map();
+  for (const key of new Set([...legacyNeonRows.keys(), ...nativeNeonRows.keys()])) {
+    const row = legacyNeonRows.get(key);
+    const v2Row = nativeNeonRows.get(key);
+    const active = priorV2 ? v2Row : row;
+    if (isPlainOpencodeObject(active) && isFireworksOpencodeModel(row, existing, priorApi, v2Row, priorV2, priorId)) {
+      const wireId = routedAliases.get(key);
+      const legacyMetadata = isPlainOpencodeObject(row) && (!wireId || row.id === wireId)
+        ? withoutOpencodeRowRouting(row) : {};
+      if (priorV2 && wireId) delete legacyMetadata.status;
+      const activeRow = priorV2 ? {
+        ...legacyMetadata,
+        ...(wireId ? opencodeV1RoutedModelMetadata(active) : {}),
+        family: active.family,
+        interleaved: typeof active.compatibility?.reasoningField === "string"
+          ? { field: active.compatibility.reasoningField } : undefined,
+        id: active.modelID,
+        options: active.compatibility?.supportsThinkingBlockBinding === false
+          ? { ...active.settings, thinking: { ...active.settings?.thinking, blockBinding: false } }
+          : active.settings,
+        headers: active.headers,
+        variants: undefined,
+        ...(Array.isArray(active.variants) ? {
+          variants: Object.fromEntries(active.variants
+            .filter((variant) => typeof variant?.id === "string" && isPlainOpencodeObject(variant.settings))
+            .map(({ id, settings }) => [id, settings])),
+        } : {}),
+      } : active;
+      const clean = withoutOpencodeRowRouting(activeRow, { keepHeaders: true });
+      prior[key] = { ...(wireId ? {} : authoredOpencodeRow(key, key)), ...Object.fromEntries(
+        Object.entries(clean).filter(([, value]) => value !== undefined),
+      ) };
+      trustedNeonRoutes.set(key, {
+        headers: clean.headers,
+        options: clean.options,
+        variants: clean.variants,
+        family: clean.family,
+        interleaved: clean.interleaved,
+        wireId,
+        wasAuto: Boolean(opencodeAutoRouteId(activeRow.id)),
+      });
+    } else {
+      prior[key] = authoredOpencodeRow(key, key);
+    }
+  }
   // Legacy builds wrote several keys for one model (full id, provider
   // prefix, short slug); each is kept or pruned with its model.
   const priorIds = new Set(Object.keys(prior).map(keyOf));
-  const served = new Set(catalog.map(fullFireworksResourceId));
+  const served = new Set(catalog.map((id) => neonCatalogKey(id) ?? fullFireworksResourceId(id)));
   const ids = planModelList({
     currentIds: [...priorIds],
     freshIds: [...served],
     catalogAvailable,
     freshInstall: priorIds.size === 0,
-    selectedId: keyOf(storedModel),
-    keepUnserved: (id) => isAutoModelId(id) && !isAutoInstantModelId(id),
+    selectedId: routedAliases.has(selectedKey) ? selectedKey : keyOf(storedModel),
+    keepUnserved: (id) => routedAliases.has(id) || isGemini4NeonModelId(id) || (isAutoModelId(id) && !isAutoInstantModelId(id)),
   });
   const keep = new Set(ids);
   const models = {
     ...Object.fromEntries(Object.entries(prior).filter(([key]) => keep.has(keyOf(key)))),
     // Fresh entries overwrite kept rows (metadata refresh) and fill the gaps.
-    ...buildModels(ids.filter((id) => (catalogAvailable && served.has(id)) || !priorIds.has(id)), prior),
+    ...buildModels(ids.filter((id) => !routedAliases.has(id)
+      && ((catalogAvailable && served.has(id)) || !priorIds.has(id))), prior),
   };
-  const selectedKey = opencodeConfigModelRef(resolvedModel);
-  const selectedAliases = Object.keys(models).filter((id) => id !== selectedKey && keyOf(id) === keyOf(selectedKey));
-  const selectedPrior = models[selectedKey] ?? models[opencodeProviderModelKey(resolvedModel)]
-    ?? models[keyOf(selectedKey)] ?? models[selectedAliases[0]];
+  const selectedNeon = opencodeNeonKey(selectedKey);
+  const selectedPrior = models[selectedKey] ?? (selectedNeon ? undefined : (
+    models[opencodeProviderModelKey(resolvedModel)] ?? models[keyOf(selectedKey)]
+    ?? models[Object.keys(models).find((id) => keyOf(id) === keyOf(selectedKey))]
+  ));
   const selectedFullId = keyOf(selectedKey);
   if (selectedFullId !== selectedKey && selectedFullId.startsWith("accounts/")) {
     delete models[selectedFullId];
   }
   for (const [id, entry] of Object.entries(models)) {
-    const canonical = isModelsDevDuplicate(id) ? fullFireworksResourceId(id) : id;
+    const canonical = !routedAliases.has(id) && isModelsDevDuplicate(id) ? fullFireworksResourceId(id) : id;
     if (id !== canonical) {
       models[canonical] ??= authoredOpencodeRow(canonical, canonical, entry);
       delete models[id];
     }
-    models[canonical] = withOpencodeReasoningEffort(canonical, models[canonical], OPENCODE_FIREWORKS_NPM);
+    if (!routedAliases.has(canonical)) {
+      models[canonical] = withOpencodeReasoningEffort(canonical, models[canonical], OPENCODE_FIREWORKS_NPM);
+    }
   }
   // The model being enabled may be a catalog-missing model the reasoning
   // table does not list yet; its row is Nexus-managed on this path even
   // when a previous release wrote it without the flag.
-  models[selectedKey] = withAuthoredOpencodeReasoningEffort(selectedKey,
-    models[selectedKey] ?? authoredOpencodeRow(selectedKey, resolvedModel, selectedPrior),
-    OPENCODE_FIREWORKS_NPM);
+  if (!routedAliases.has(selectedKey)) {
+    models[selectedKey] = withAuthoredOpencodeReasoningEffort(selectedKey,
+      models[selectedKey] ?? authoredOpencodeRow(selectedKey, resolvedModel, selectedPrior),
+      OPENCODE_FIREWORKS_NPM);
+  }
   // Overrides on this provider keep their row: one the catalog plan pruned
   // comes back from the prior config (it may map a custom name), without a
   // row-level SDK, so the Nexus key only goes to this provider's SDK. Keys
   // just moved off a legacy Nexus provider with no row get a Nexus one.
-  const movedKeys = new Set(overrideKeys);
-  for (const key of new Set([...overrideKeys, ...opencodeOverrideModelKeys(base, OPENCODE_FIREWORKS_PROVIDER_ID)])) {
+  const movedKeys = new Set([...overrideKeys.map((key) => neonOverrideAliases.get(key) ?? key), ...neonOverrideAliases.values()]);
+  for (const key of new Set([...movedKeys, ...opencodeOverrideModelKeys(base, OPENCODE_FIREWORKS_PROVIDER_ID)])) {
     if (Object.hasOwn(models, key)) continue;
     if (isPlainOpencodeObject(prior[key])) {
       const { provider: _sdk, ...row } = prior[key];
       models[key] = row;
-    } else if (movedKeys.has(key)) {
+    } else if (movedKeys.has(key) || neonPickerKey(key)) {
       models[key] = authoredOpencodeRow(key, normalizeModelId(key));
+    }
+  }
+  let autoAliasHeaders;
+  let excludedProviderHeaders;
+  for (const [key, row] of Object.entries(models)) {
+    const neon = opencodeNeonKey(key);
+    if (neon && isPlainOpencodeObject(row)) {
+      const { input } = resolveFireworksCatalog(neon);
+      const { headers, options, variants, family, interleaved, wireId: savedWireId = neon, wasAuto } =
+        trustedNeonRoutes.get(key) ?? {};
+      const autoRouter = opencodeAutoRouteId(savedWireId);
+      const wireId = autoRouter && !isAutoInstantModelId(autoRouter) ? autoRouter : savedWireId;
+      const clean = withoutOpencodeRowRouting(row, { keepHeaders: true });
+      models[key] = {
+        ...clean,
+        ...(headers ? { headers } : {}),
+        ...(options ? { options } : {}),
+        ...(variants ? { variants } : {}),
+        ...(family !== undefined ? { family } : {}),
+        ...(interleaved !== undefined ? { interleaved } : {}),
+        ...(wireId === key ? {} : { id: wireId }),
+        ...(routedAliases.has(key) ? {} : { modalities: { ...row.modalities, input } }),
+      };
+      if (autoRouter || !wasAuto) {
+        if (!autoAliasHeaders) {
+          const current = Object.fromEntries(Object.entries(nextHeaders).map(([name, value]) => [name.toLowerCase(), value]));
+          const scope = current[NEXUS_PROVIDERS_HEADER];
+          const providers = scope ? scope.toLowerCase().split(",").map((id) => id.trim())
+            : home ? (await readGlobalConfig(home)).auto.providers : null;
+          excludedProviderHeaders = Object.fromEntries(Object.entries(AUTO_PROVIDER_KEY_HEADERS)
+            .filter(([provider]) => providers && !providers.includes(provider))
+            .map(([, header]) => [header, ""]));
+          autoAliasHeaders = {
+            ...Object.fromEntries(Object.values(AUTO_PROVIDER_KEY_HEADERS).map((header) => [header, current[header]])),
+            ...excludedProviderHeaders,
+            [NEXUS_PROVIDERS_HEADER]: scope ?? "",
+          };
+        }
+        const headersToSync = autoRouter ? autoAliasHeaders : excludedProviderHeaders;
+        if (Object.keys(headersToSync).length) {
+          models[key] = withOpencodeAutoAliasHeaders(models[key], headersToSync);
+        }
+      } else {
+        models[key] = withOpencodeAutoAliasHeaders(models[key], {
+          [NEXUS_PROVIDERS_HEADER]: "", [ANTHROPIC_BYOK_HEADER]: "", [OPENAI_BYOK_HEADER]: "",
+        });
+      }
     }
   }
   const hasLiteralSecret = Boolean(storedApiKey)
@@ -1344,31 +1543,184 @@ export async function refreshOpencodeGatewayKey({ configPath, fireworksKey }) {
   return true;
 }
 
+function hasDifferentOpencodeFireworksKey(entries, key) {
+  const pending = [...entries];
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === "string") {
+      for (const [candidate] of value.matchAll(/fw_[!-~]*/g)) {
+        if (candidate !== key) return true;
+      }
+    } else if (value && typeof value === "object") {
+      for (const child of Object.values(value)) pending.push(child);
+    }
+  }
+  return false;
+}
+
+export async function opencodeHoldsKey(configPath, fireworksKey) {
+  const key = fireworksKey?.trim();
+  if (!key) return false;
+  const config = await readConfigFile(configPath).then(JSON.parse).catch(() => null);
+  if (!isPlainOpencodeObject(config)) return false;
+  const id = opencodeWritableFireworksProviderId(config);
+  if (!id || nexusOpencodeProviderIds(config).some((other) => other !== id && other !== OPENCODE_AZURE_PROVIDER_ID)) {
+    return false;
+  }
+  if (FIREWORKS_PROVIDER_IDS.some((other) => other !== id && config.providers?.[other]
+    && (other === OPENCODE_FIREWORKS_PROVIDER_ID || hasFireconnectAttributionHeader(config.providers[other].headers)))) {
+    return false;
+  }
+  const gateway = config.provider[id];
+  const v2 = config.providers?.[id];
+  const modelId = opencodeOverrideModelKey(config.model);
+  const model = gateway.models?.[modelId];
+  const v2ModelSettings = v2?.models?.[modelId]?.settings;
+  const endpoints = [
+    gateway.api, gateway.options?.baseURL, v2?.settings?.baseURL,
+    model?.provider?.api, model?.options?.baseURL, v2ModelSettings?.baseURL,
+  ].filter((endpoint) => endpoint !== undefined);
+  return gateway.options?.apiKey === key
+    && !hasDifferentOpencodeFireworksKey([gateway, v2], key)
+    && [model?.options?.apiKey, v2ModelSettings?.apiKey].every((override) => override === undefined || override === key)
+    && endpoints.length > 0
+    && endpoints.every(isFireworksOpencodeUrl);
+}
+
+function withOpencodeAutoAliasHeaders(row, current) {
+  const managed = Object.keys(current);
+  const sync = (entry) => {
+    const userHeaders = omitHeaders(entry?.headers, managed);
+    if (!userHeaders) return entry;
+    const { headers: _previous, ...rest } = entry;
+    const headers = { ...userHeaders };
+    for (const [name, value] of Object.entries(entry.headers)) {
+      const header = name.toLowerCase();
+      if (managed.includes(header) && current[header] === undefined) headers[header] = value;
+    }
+    for (const [name, value] of Object.entries(current)) {
+      if (value) headers[name] = value;
+    }
+    return Object.keys(headers).length ? { ...rest, headers } : rest;
+  };
+  return {
+    ...sync(row),
+    ...(row.options ? { options: sync(row.options) } : {}),
+    ...(isPlainOpencodeObject(row.variants) ? {
+      variants: Object.fromEntries(Object.entries(row.variants).map(([key, variant]) => [key, sync(variant)])),
+    } : {}),
+  };
+}
+
+function withoutSavedOpencodeHeaders(entry, headerNames, savedHeaders) {
+  let headers;
+  if (savedHeaders) {
+    if (!isPlainOpencodeObject(entry?.headers)) return entry;
+    const entries = Object.entries(entry.headers);
+    const kept = entries.filter(([name, value]) => {
+      const key = name.toLowerCase();
+      return !headerNames.includes(key) || !Object.hasOwn(savedHeaders, key) || typeof value !== "string"
+        || !savedHeaders[key].includes(providerKeyFingerprint(value));
+    });
+    if (kept.length === entries.length) return entry;
+    headers = Object.fromEntries(kept);
+  } else {
+    headers = omitHeaders(entry?.headers, headerNames);
+    if (!headers) return entry;
+  }
+  const { headers: _dropped, ...rest } = entry;
+  return Object.keys(headers).length ? { ...rest, headers } : rest;
+}
+
+function withoutSavedOpencodeVariantHeaders(variants, headerNames, savedHeaders) {
+  if (Array.isArray(variants)) {
+    const next = variants.map((variant) => {
+      const direct = withoutSavedOpencodeHeaders(variant, headerNames, savedHeaders);
+      const settings = withoutSavedOpencodeHeaders(variant?.settings, headerNames, savedHeaders);
+      return settings === variant?.settings ? direct : { ...direct, settings };
+    });
+    return next.some((variant, index) => variant !== variants[index]) ? next : variants;
+  }
+  if (!isPlainOpencodeObject(variants)) return variants;
+  const next = Object.entries(variants).map(([key, entry]) => [key, withoutSavedOpencodeHeaders(entry, headerNames, savedHeaders)]);
+  return next.some(([key, entry]) => entry !== variants[key]) ? Object.fromEntries(next) : variants;
+}
+
+function isTrustedOpencodeKeyTarget(provider, id, schema, row) {
+  return schema === "settings"
+    ? isFireworksOpencodeModel(undefined, undefined, provider.api, row, provider, id)
+    : isFireworksOpencodeModel(row, provider, provider.api, undefined, undefined, id);
+}
+
+function scrubOpencodeModelHeaders(provider, id, optionsKey, headerNames, savedHeaders) {
+  if (!headerNames.length) return provider;
+  let models;
+  for (const [key, row] of Object.entries(provider?.models ?? {})) {
+    if (!isPlainOpencodeObject(row)) continue;
+    const trusted = isTrustedOpencodeKeyTarget(provider, id, optionsKey, row);
+    if (!trusted && !savedHeaders) continue;
+    const match = trusted ? undefined : savedHeaders;
+    const direct = withoutSavedOpencodeHeaders(row, headerNames, match);
+    const options = withoutSavedOpencodeHeaders(row[optionsKey], headerNames, match);
+    const variants = withoutSavedOpencodeVariantHeaders(row.variants, headerNames, match);
+    if (direct === row && options === row[optionsKey] && variants === row.variants) continue;
+    models ??= { ...provider.models };
+    models[key] = {
+      ...direct,
+      ...(options === row[optionsKey] ? {} : { [optionsKey]: options }),
+      ...(variants === row.variants ? {} : { variants }),
+    };
+  }
+  return models ? { ...provider, models } : provider;
+}
+
 /**
- * Drop saved provider keys from the gateway provider's
- * `options.headers`, after `nexus auto --unset anthropic-api-key` / `--unset openai-api-key`.
- * @param {{ configPath: string, headerNames: string[] }} opts
+ * Drop saved provider keys after `nexus auto --unset`, including headers
+ * carried over on Neon rows and Auto aliases.
+ * @param {{ configPath: string, headerNames: string[], savedHeaders?: Record<string, string[]> }} opts
+ *   savedHeaders: header name → fingerprints of the saved keys a copy may hold
  * @returns {Promise<boolean>} whether opencode.json changed
  */
-export async function removeOpencodeSavedProviderKeys({ configPath, headerNames }) {
+export async function removeOpencodeSavedProviderKeys({ configPath, headerNames, savedHeaders }) {
   const config = await readJsonIfExists(configPath);
-  const id = opencodeOwnedFireworksProviderId(config);
-  if (!id) return false;
-  const gateway = config.provider?.[id];
-  const v2 = config.providers?.[id];
-  const headers = omitHeaders(gateway?.options?.headers, headerNames);
-  const v2Headers = id === OPENCODE_FIREWORKS_PROVIDER_ID || hasFireconnectAttributionHeader(v2?.headers)
-    ? omitHeaders(v2?.headers, headerNames)
-    : null;
-  if (!headers && !v2Headers) return false;
-  if (headers) {
-    const { headers: _dropped, ...options } = gateway.options;
-    config.provider[id] = { ...gateway, options: Object.keys(headers).length ? { ...options, headers } : options };
+  const providerKeys = headerNames.map((name) => name.toLowerCase())
+    .filter((name) => [ANTHROPIC_BYOK_HEADER, OPENAI_BYOK_HEADER].includes(name));
+  const ids = providerKeys.length ? nexusOpencodeProviderIds(config).filter((id) => id !== OPENCODE_AZURE_PROVIDER_ID)
+    : [opencodeOwnedFireworksProviderId(config)];
+  let changed = false;
+  for (const id of ids) {
+    const gateway = config.provider?.[id];
+    if (!gateway) continue;
+    const trusted = isTrustedOpencodeKeyTarget(gateway, id, "options");
+    const legacyPreference = !gateway.api && !gateway.options?.baseURL
+      ? headerNames.filter((name) => name.toLowerCase() === RETIRED_ROUTING_PREFERENCE_HEADER)
+      : [];
+    const options = withoutSavedOpencodeHeaders(gateway.options,
+      savedHeaders ? providerKeys : trusted ? headerNames : legacyPreference, trusted ? undefined : savedHeaders);
+    const next = scrubOpencodeModelHeaders(options === gateway.options ? gateway : { ...gateway, options },
+      id, "options", trusted || savedHeaders ? providerKeys : [], savedHeaders);
+    if (next !== gateway) {
+      config.provider[id] = next;
+      changed = true;
+    }
   }
-  if (v2Headers) {
-    const { headers: _dropped, ...entry } = v2;
-    config.providers[id] = Object.keys(v2Headers).length ? { ...entry, headers: v2Headers } : entry;
+  for (const [providerId, provider] of Object.entries(config.providers ?? {})) {
+    if (providerId !== OPENCODE_FIREWORKS_PROVIDER_ID
+      && !(LEGACY_FIREWORKS_PROVIDER_IDS.includes(providerId) && hasFireconnectAttributionHeader(provider?.headers))) continue;
+    if (!isPlainOpencodeObject(provider)) continue;
+    const trusted = isTrustedOpencodeKeyTarget(provider, providerId, "settings");
+    if (!trusted && !savedHeaders) continue;
+    const match = trusted ? undefined : savedHeaders;
+    const direct = withoutSavedOpencodeHeaders(provider, savedHeaders ? providerKeys : headerNames, match);
+    const settings = withoutSavedOpencodeHeaders(provider.settings, providerKeys, match);
+    const next = scrubOpencodeModelHeaders(settings === provider.settings ? direct : { ...direct, settings },
+      providerId, "settings", providerKeys, savedHeaders);
+    if (next !== provider) {
+      config.providers[providerId] = next;
+      changed = true;
+    }
   }
+  if (!changed) return false;
   await writeOpencodeConfig(configPath, config, { mode: 0o600 });
   return true;
 }

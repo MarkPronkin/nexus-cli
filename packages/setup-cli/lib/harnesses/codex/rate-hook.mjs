@@ -25,11 +25,15 @@ import { HARNESS } from "../../harness/id.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { writeJson } from "../../io/json.mjs";
 import { ensurePrivateParent } from "../../io/private-files.mjs";
+import {
+  isWindowsUncPath,
+  readSmallRegularTextNoFollow,
+  WINDOWS_LOCAL_DEVICE_DRIVE_RE,
+} from "../../io/safe-read.mjs";
 import { isFireworksShapedKey } from "../../keys/key-type.mjs";
 import { verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
 import {
   raceWithDeadline,
-  readSmallRegularTextNoFollow,
   readStoredRateKeyReadOnly,
   resolveRateAccountId,
   resolveStoredRateKeyOutcome,
@@ -81,14 +85,7 @@ export function resolveCodexRateHookOptIn({ flag = undefined, env = process.env,
 }
 
 const NEXUS_KEY_EXPORT_SCRIPT = fileURLToPath(new URL("../../../bin/nexus-key-export.mjs", import.meta.url));
-const WINDOWS_LOCAL_DEVICE_DRIVE_RE = /^[\\/]{2}[.?][\\/][A-Za-z]:(?:[\\/]|$)/;
-
-export function isWindowsUncPath(value, platform = process.platform) {
-  if (platform !== "win32" || typeof value !== "string") return false;
-  const trimmed = value.trimStart();
-  if (!/^[\\/]{2}/.test(trimmed)) return false;
-  return !WINDOWS_LOCAL_DEVICE_DRIVE_RE.test(trimmed);
-}
+export { isWindowsUncPath };
 
 const CODEX_HOOKS_MAX_BYTES = 512 * 1024;
 const CODEX_HOOKS_REMOVE_MAX_BYTES = 4 * 1024 * 1024;

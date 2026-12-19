@@ -32,7 +32,8 @@ import {
   tryReadKeychainSecret,
 } from "../../keys/api-key.mjs";
 import { loadServerlessCatalog } from "../../fireworks/models.mjs";
-import { isFirerouterModelPattern } from "../../fireworks/model-specs.mjs";
+import { canonicalRequestedModelId, GEMINI_4_NEON_MODEL_ID, isGemini4NeonModelId, normalizeModelId, shortFireworksModelRef } from "../../fireworks/model-id.mjs";
+import { isFirerouterModelPattern, resolveFireworksModelLabel } from "../../fireworks/model-specs.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { copyPrivateTree, ensurePrivateParent, restoreTreeModes, writePrivateFileAtomic } from "../../io/private-files.mjs";
 import { printBody, printNote } from "../../cli/messages.mjs";
@@ -688,14 +689,21 @@ async function writeManualModels(home, list) {
  */
 export async function customModelEntry(home, shortId, { catalogIds, usedNames } = {}) {
   const cache = (await readJson(path.join(home, ".nexus", "catalog-cache.json")))?.snapshot?.entries ?? [];
-  const hit = cache.find((e) => e?.shortId === shortId || e?.id === shortId || e?.baseModelId?.endsWith(`/${shortId}`));
-  if (!hit) return null;
-  const label = hit.displayName ?? shortId;
+  const neon = isGemini4NeonModelId(shortId);
+  const hit = cache.find((e) => e?.shortId === shortId || e?.id === shortId || e?.baseModelId?.endsWith(`/${shortId}`)
+    || (neon && (isGemini4NeonModelId(e?.shortId) || isGemini4NeonModelId(e?.id))));
+  const route = neon ? shortFireworksModelRef(shortId).toLowerCase() : hit?.shortId;
+  if (!route) return null;
+  const label = hit?.displayName ?? resolveFireworksModelLabel(route) ?? route;
   const tier = /kimi|opus|fable|max/i.test(label) ? "opus"
     : /flash|mini|haiku/i.test(label) ? "haiku" : "sonnet";
   const catalog = await readJson(path.join(claudeDesktopDataDir(home), "catalog", "catalog.json"));
-  const pool = (catalogIds ?? (catalog?.surfaces?.chat?.model_selector_config ?? [])
-    .flatMap((c) => c?.models ?? []).map((m) => m?.id).filter(Boolean));
+  const selector = catalog?.surfaces?.chat?.model_selector_config;
+  const pool = catalogIds ?? (Array.isArray(selector) ? selector : [])
+    .flatMap((c) => c?.models ?? []).map((m) => m?.id).filter(Boolean);
+  if (!pool.length) {
+    throw new Error("Claude Desktop's signed model catalog is unavailable. An eligible picker ID is required to add a model. Try again when Claude's catalog is reachable.");
+  }
   const state = await readProfileState(home);
   const lib = configLibraryDir(home);
   const profile = state?.profileId ? await readJson(profilePath(lib, state.profileId)) : null;
@@ -711,15 +719,20 @@ export async function customModelEntry(home, shortId, { catalogIds, usedNames } 
   const bare = pool.filter((id) => !used.has(id));
   const prefixed = pool.filter((id) => !used.has(`anthropic/${id}`)).map((id) => `anthropic/${id}`);
   const name = bare[0] ?? prefixed[0];
-  if (!name) return null;
+  if (!name) {
+    if (route === GEMINI_4_NEON_MODEL_ID) {
+      throw new Error("Claude Desktop has no free signed picker IDs. Remove a saved model before adding another.");
+    }
+    return null;
+  }
   return {
     entry: { name, labelOverride: label, anthropicFamilyTier: tier, isFamilyDefault: false },
-    map: [name, hit.shortId],
-    shortId: hit.shortId,
+    map: [name, route],
+    shortId: route,
   };
 }
 
-export async function loadDesktopLineup({ apiKey, signedCatalogPath }) {
+export async function loadDesktopLineup({ apiKey, signedCatalogPath, reservedNames }) {
   await refreshSignedCatalog(signedCatalogPath);
   let entries = [];
   let catalogError = null;
@@ -732,8 +745,8 @@ export async function loadDesktopLineup({ apiKey, signedCatalogPath }) {
   } catch (error) {
     catalogError = error;
   }
-  const full = serverlessLineup(entries, await readJson(signedCatalogPath));
-  const curated = full ? null : servedStaticLineup(entries);
+  const full = serverlessLineup(entries, await readJson(signedCatalogPath), reservedNames);
+  const curated = full ? null : servedStaticLineup(entries, reservedNames);
   return {
     full: Boolean(full),
     models: full?.models ?? curated.models,
@@ -1341,6 +1354,9 @@ async function enableProfileLaneSteps(home, {
   if (!SUPPORTED_PLATFORMS.includes(process.platform)) {
     throw new Error("Claude Desktop support requires macOS or Linux.");
   }
+  const requestedModel = isGemini4NeonModelId(normalizeModelId(model))
+    ? canonicalRequestedModelId(model)
+    : model?.trim();
   const key = await resolveFireworksKeyWithSource({ home });
   if (!key.key) {
     throw keyStoreUnreadableError()
@@ -1361,33 +1377,35 @@ async function enableProfileLaneSteps(home, {
   ensurePrivateParent(path.join(dataDir, ".entry"));
   const shimUrl = `http://127.0.0.1:${port}`;
 
+  const storedCustomModels = await readManualModels(home);
+  // FireRouter customs added by an earlier release are dropped, not
+  // re-registered: FireRouter selections are retired (see model admission).
+  const customModels = storedCustomModels.filter((m) => !isFirerouterModelPattern(m?.shortId ?? ""));
+
   // Full serverless line-up: auto plus one picker entry per -latest router
   // alias, paired with a unique signed-catalog id (tier-matched when the pool
   // allows) so every entry gets descriptions and an effort menu.
   const { models, modelMap, entries: catalogEntries, catalogError } = await loadDesktopLineup({
     apiKey: key.key,
     signedCatalogPath: path.join(dataDir, "catalog", "catalog.json"),
+    reservedNames: customModels.map((m) => m.name),
   });
   printBody("Setting up Fireworks for Claude Desktop…");
 
-  const storedCustomModels = await readManualModels(home);
-  // FireRouter customs added by an earlier release are dropped, not
-  // re-registered: FireRouter selections are retired (see model admission).
-  const customModels = storedCustomModels.filter((m) => !isFirerouterModelPattern(m?.shortId ?? ""));
   if (customModels.length !== storedCustomModels.length) {
     await writeManualModels(home, customModels);
   }
-  if (model) {
-    const pair = await customModelEntry(home, model, { usedNames: models.map((m) => m.name) });
-    if (!pair) throw catalogError ?? new Error(modelNotAvailableMessage(model));
+  const savedNeon = isGemini4NeonModelId(requestedModel)
+    && customModels.some((m) => m.shortId === GEMINI_4_NEON_MODEL_ID);
+  if (requestedModel && !savedNeon) {
+    const pair = await customModelEntry(home, requestedModel, { usedNames: models.map((m) => m.name) });
+    if (!pair) throw catalogError ?? new Error(modelNotAvailableMessage(requestedModel));
     if (!customModels.some((m) => m.shortId === pair.shortId)) {
       customModels.push({ shortId: pair.shortId, name: pair.entry.name, label: pair.entry.labelOverride, tier: pair.entry.anthropicFamilyTier });
       await writeManualModels(home, customModels);
     }
   }
 
-  // Saved customs stay on disk; the picker lists only the ones the catalog
-  // serves (see isCustomModelOffered). Their routes stay mapped.
   const offeredCustomModels = customModels.filter((m) => isCustomModelOffered(m, catalogEntries));
 
   // Names only (profile-state and the summary); syncProfileConnectors below
@@ -1432,7 +1450,7 @@ async function enableProfileLaneSteps(home, {
   // write to Desktop; `off` clears it only after restoring.
   await markHarnessEnabled(home);
 
-    const stateModelMap = {
+  const stateModelMap = {
     ...modelMap,
     models: { ...(modelMap.models ?? {}), ...Object.fromEntries(customModels.map((m) => [m.name, m.shortId])) },
   };

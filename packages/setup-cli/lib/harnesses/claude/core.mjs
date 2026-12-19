@@ -1,9 +1,14 @@
 import { ensurePrivateParent } from "../../io/private-files.mjs";
-import { unlink } from "node:fs/promises";
+import { lstat, realpath, unlink } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 
+import { readGlobalConfig } from "../../config/global-config.mjs";
+import { HARNESS } from "../../harness/id.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
 import { readRawSnapshotIfExists, writeRawSnapshot } from "../../io/raw-snapshot.mjs";
+import { isWindowsUncPath, readSmallRegularJsonIfExists } from "../../io/safe-read.mjs";
+import { sanitizeSingleLine } from "../../ui/sanitize.mjs";
 
 import {
   applyClaudeCodeContextPolicy,
@@ -40,6 +45,7 @@ import {
 } from "../../keys/key-type.mjs";
 import {
   buildFireconnectTelemetryHeaders,
+  hasFireconnectAttributionHeaderLine,
   hasFireconnectTelemetryHeaderLine,
   mergeFireconnectTelemetryHeaderLines,
   stripFireconnectTelemetryHeaderLines,
@@ -55,13 +61,23 @@ import {
   claudeRateHookCommand,
   hasNexusRateHook,
   hasUserOwnedClaudeRateCommand,
-  installClaudeRateCommand,
-  removeClaudeRateCommand,
+  installClaudeRateCommandWithStatus,
+  legacyClaudeRateCommandBaseDir,
+  RATE_COMMAND_FILE,
+  removeClaudeRateCommandInDirWithStatus,
   stripClaudeRateHook,
   withClaudeRateHook,
 } from "./rate-hook.mjs";
+import { claudeCommandBaseDir, claudeCommandPathInDir, isUserClaudeConfigDir } from "./managed-command.mjs";
+import {
+  claudeRetryCommandPath,
+  installClaudeRetryCommandWithStatus,
+  removeClaudeRetryCommandInDirWithStatus,
+  RETRY_COMMAND_FILE,
+} from "./retry-command.mjs";
 import {
   buildFireconnectModelPickerOptions,
+  isClaudeNeonPickerModel,
   isFireconnectModelPicker,
   stripFireconnectModelPicker,
   withFireconnectModelPicker,
@@ -314,6 +330,183 @@ export function providerStatusFromEnv(env) {
     return "custom";
   }
   return "default";
+}
+
+/**
+ * Whether `settings` is routed through Nexus (default/US Fireworks URL, or a
+ * custom `--base-url` carrying explicit Nexus ownership markers such as our
+ * rate hook, Nexus/FireConnect attribution header, or apiKeyHelper).
+ */
+export function isNexusRoutedClaudeSettings(settings, state = {}) {
+  const env = settings?.env ?? {};
+  const baseUrl = typeof env.ANTHROPIC_BASE_URL === "string" ? env.ANTHROPIC_BASE_URL.trim() : "";
+  if (!baseUrl) {
+    return false;
+  }
+  if (providerStatusFromEnv(env) === "fireworks") {
+    return true;
+  }
+  const headers = env.ANTHROPIC_CUSTOM_HEADERS;
+  return hasNexusRateHook(settings)
+    || hasFireconnectAttributionHeaderLine(headers)
+    || isNexusApiKeyHelper(settings?.apiKeyHelper, state);
+}
+
+function recordedCommandPaths(state, field) {
+  if (!Array.isArray(state?.[field])) {
+    return [];
+  }
+  return state[field]
+    .filter((entry) => typeof entry === "string" && entry.trim() && !isWindowsUncPath(entry))
+    .map((entry) => path.resolve(entry))
+    .filter((entry) => !isWindowsUncPath(entry));
+}
+
+function commandBaseDirFromRecordedPath(recordedPath, expectedFileName) {
+  if (typeof recordedPath !== "string" || !recordedPath.trim() || isWindowsUncPath(recordedPath)) {
+    return "";
+  }
+  const resolved = path.resolve(recordedPath);
+  if (isWindowsUncPath(resolved)) {
+    return "";
+  }
+  const fileName = path.basename(resolved);
+  const commandsDir = path.dirname(resolved);
+  const commandsDirName = path.basename(commandsDir);
+  const matchesFile = process.platform === "win32"
+    ? fileName.toLowerCase() === expectedFileName.toLowerCase()
+    : fileName === expectedFileName;
+  const matchesCommands = process.platform === "win32"
+    ? commandsDirName.toLowerCase() === "commands"
+    : commandsDirName === "commands";
+  if (!matchesFile || !matchesCommands) {
+    return "";
+  }
+  const baseDir = path.dirname(commandsDir);
+  return isWindowsUncPath(baseDir) ? "" : baseDir;
+}
+
+function recordedCommandBaseDirs(state) {
+  const dirs = [];
+  for (const p of recordedCommandPaths(state, "retryCommandPaths")) {
+    const dir = commandBaseDirFromRecordedPath(p, RETRY_COMMAND_FILE);
+    if (dir && !isWindowsUncPath(dir)) dirs.push(dir);
+  }
+  for (const p of recordedCommandPaths(state, "rateCommandPaths")) {
+    const dir = commandBaseDirFromRecordedPath(p, RATE_COMMAND_FILE);
+    if (dir && !isWindowsUncPath(dir)) dirs.push(dir);
+  }
+  return [...new Set(dirs)];
+}
+
+async function canonicalDir(dir) {
+  if (!dir || isWindowsUncPath(dir)) {
+    return "";
+  }
+  const resolved = path.resolve(dir);
+  if (isWindowsUncPath(resolved)) {
+    return "";
+  }
+  return realpath(resolved).catch(() => resolved);
+}
+
+async function isSymlinkPath(filePath) {
+  if (!filePath || isWindowsUncPath(filePath)) {
+    return false;
+  }
+  const resolved = path.resolve(filePath);
+  if (isWindowsUncPath(resolved)) {
+    return false;
+  }
+  try {
+    return (await lstat(resolved)).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+async function hasCanonicalRecordedPathForDir(state, field, expectedFileName, targetCanonicalDir) {
+  if (!targetCanonicalDir) {
+    return false;
+  }
+  for (const entry of recordedCommandPaths(state, field)) {
+    const dir = commandBaseDirFromRecordedPath(entry, expectedFileName);
+    if (dir && await canonicalDir(dir) === targetCanonicalDir) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasManagedClaudeRetryEvidence(state, retryPath) {
+  if (!state || typeof state !== "object") {
+    return false;
+  }
+  const resolved = retryPath ? path.resolve(retryPath) : "";
+  if (Array.isArray(state.retryCommandPaths)) {
+    return Boolean(resolved) && recordedCommandPaths(state, "retryCommandPaths").includes(resolved);
+  }
+  return state.retryCommandInstalled === true;
+}
+
+export function nextManagedClaudeRateState(state, ratePath, { managed, keepOnFailure = false }) {
+  const resolved = ratePath ? path.resolve(ratePath) : "";
+  const set = new Set(recordedCommandPaths(state, "rateCommandPaths"));
+  if (managed && resolved) {
+    set.add(resolved);
+  } else if (!keepOnFailure && resolved) {
+    set.delete(resolved);
+  }
+  const paths = [...set];
+  return {
+    rateCommandPaths: paths.length > 0 ? paths : undefined,
+  };
+}
+
+export function nextManagedClaudeRetryState(state, retryPath, { managed, keepOnFailure = false }) {
+  const resolved = retryPath ? path.resolve(retryPath) : "";
+  const existing = Array.isArray(state?.retryCommandPaths)
+    ? recordedCommandPaths(state, "retryCommandPaths")
+    : (state?.retryCommandInstalled === true && resolved ? [resolved] : []);
+  const set = new Set(existing);
+  if (managed && resolved) {
+    set.add(resolved);
+  } else if (!keepOnFailure && resolved) {
+    set.delete(resolved);
+  }
+  const paths = [...set];
+  return {
+    retryCommandInstalled: paths.length > 0 ? true : undefined,
+    retryCommandPaths: paths.length > 0 ? paths : undefined,
+  };
+}
+
+async function pruneManagedClaudeCommandState(
+  state,
+  { cleanedRateCanonicalDirs = new Set(), cleanedRetryCanonicalDirs = new Set(), clearedLegacyRetry = false } = {},
+) {
+  const remainingRate = [];
+  for (const entry of recordedCommandPaths(state, "rateCommandPaths")) {
+    const dir = commandBaseDirFromRecordedPath(entry, RATE_COMMAND_FILE);
+    if (!dir || !cleanedRateCanonicalDirs.has(await canonicalDir(dir))) {
+      remainingRate.push(entry);
+    }
+  }
+  const remainingRetry = [];
+  for (const entry of recordedCommandPaths(state, "retryCommandPaths")) {
+    const dir = commandBaseDirFromRecordedPath(entry, RETRY_COMMAND_FILE);
+    if (!dir || !cleanedRetryCanonicalDirs.has(await canonicalDir(dir))) {
+      remainingRetry.push(entry);
+    }
+  }
+  const keepLegacy = !Array.isArray(state?.retryCommandPaths)
+    && state?.retryCommandInstalled === true
+    && !clearedLegacyRetry;
+  return {
+    rateCommandPaths: remainingRate.length > 0 ? remainingRate : undefined,
+    retryCommandInstalled: (remainingRetry.length > 0 || keepLegacy) ? true : undefined,
+    retryCommandPaths: remainingRetry.length > 0 ? remainingRetry : undefined,
+  };
 }
 
 /**
@@ -863,6 +1056,7 @@ export function buildFireworksProviderEnv(env, {
  * @param {{
  *   currentModel?: unknown,
  *   selectedPickerModel?: string,
+ *   neonPickerModel?: string,
  *   mapping: Record<string, string>,
  *   registerablePickerIds?: string[],
  * }} args
@@ -871,10 +1065,12 @@ export function buildFireworksProviderEnv(env, {
 export function resolveClaudeDefaultModel({
   currentModel,
   selectedPickerModel = "",
+  neonPickerModel = "",
   mapping,
   registerablePickerIds = [],
 }) {
   if (selectedPickerModel) {
+    if (neonPickerModel && isClaudeNeonPickerModel(selectedPickerModel)) return neonPickerModel;
     // `--model` selects the same row it ensures in /model, matching the
     // other picker harnesses. Tier env slots remain native/unpinned.
     return shortFireworksModelRef(claudeCodeModelId(selectedPickerModel));
@@ -882,7 +1078,7 @@ export function resolveClaudeDefaultModel({
   if (isClaudeNativeModel(mapping.main)) {
     // Native main (the default, or an explicit `native` sentinel): the
     // top-level `model` field is Claude Code's saved /model default.
-    // A selection the current picker serves (catalog row, auto*) stays;
+    // A selection the current picker serves (catalog row, auto*) or Neon stays;
     // anything else — no selection, a native tier id like `opus`, a stale
     // pin, or a FireRouter selection carried over from an earlier `on` —
     // would send an unservable model id to the gateway, so the `auto` mix
@@ -895,7 +1091,9 @@ export function resolveClaudeDefaultModel({
     const savedDefault = typeof currentModel === "string"
       ? shortFireworksModelRef(currentModel)
       : "";
-    return savedDefault && !isRetiredModelId(savedDefault) && servablePickerModels.has(savedDefault)
+    if (isClaudeNeonPickerModel(savedDefault)) return savedDefault;
+    return savedDefault && !isRetiredModelId(savedDefault)
+      && servablePickerModels.has(savedDefault)
       ? currentModel
       : shortFireworksModelRef(claudeCodeModelId(AUTO_MODEL_ID));
   }
@@ -987,6 +1185,7 @@ export function buildFireworksSettings(settings, {
     next = withFireconnectModelPicker(next, registerablePickerIds, {
       refresh: refreshPicker,
       catalogServed,
+      selectedPickerModel,
       // This run's --model and the saved default both survive a refresh
       // (as the upgrade migration already protects the saved default);
       // retired defaults (FireRouter, auto-instant) are not protected —
@@ -1001,6 +1200,7 @@ export function buildFireworksSettings(settings, {
     next.model = resolveClaudeDefaultModel({
       currentModel: next.model,
       selectedPickerModel,
+      neonPickerModel: isClaudeNeonPickerModel(next.model) ? next.model : "",
       mapping,
       registerablePickerIds,
     });
@@ -1021,9 +1221,35 @@ export function buildFireworksSettings(settings, {
   return { settings: next, token };
 }
 
+function summarizeCommandInstallError(error) {
+  const code = typeof error?.code === "string" ? sanitizeSingleLine(error.code) : "";
+  const rawMessage = error instanceof Error ? error.message : String(error ?? "");
+  const message = sanitizeSingleLine(rawMessage);
+  return { code, message };
+}
+
+function formatCommandRemoveError(commandPath, error, safeRecovery) {
+  if (error?.code === "NEXUS_UNTRUSTED_PERMISSIONS" && typeof error?.untrustedPath === "string" && error.untrustedPath) {
+    return `Could not remove ${sanitizeSingleLine(commandPath)} because directory ${sanitizeSingleLine(error.untrustedPath)} has untrusted permissions or ownership; fix that directory's permissions or ownership (for example chmod go-w) and re-run ${safeRecovery}.`;
+  }
+  const code = typeof error?.code === "string" ? sanitizeSingleLine(error.code) : "";
+  if (code === "EACCES" || code === "EPERM") {
+    return `Could not remove ${sanitizeSingleLine(commandPath)}; fix its permissions and re-run ${safeRecovery}.`;
+  }
+  const rawMessage = error instanceof Error ? error.message : String(error ?? "");
+  const message = sanitizeSingleLine(rawMessage);
+  const cause = message && code && !message.includes(code)
+    ? `${code}: ${message}`
+    : (message || code);
+  return cause
+    ? `Could not remove ${sanitizeSingleLine(commandPath)} (${cause}); re-run ${safeRecovery}.`
+    : `Could not remove ${sanitizeSingleLine(commandPath)}; re-run ${safeRecovery}.`;
+}
+
 export async function enableFireworksProvider({
   settingsPath,
   dataDir,
+  home = "",
   effectiveApiKey,
   baseUrl = fireworksInferenceUrl(FIREWORKS_BASE_URL, activeAccountResidency("claude")),
   mapping = resolveClaudeModelMapping(),
@@ -1043,6 +1269,7 @@ export async function enableFireworksProvider({
   keyHelperCommand = "",
   keyHelperOptIn = undefined,
   keyHelperOverSignIn = undefined,
+  env: processEnv = process.env,
 }) {
  const backupPath = providerBackupPath(dataDir);
  const settings = await readJsonIfExists(settingsPath);
@@ -1063,7 +1290,7 @@ export async function enableFireworksProvider({
     : existingBackup;
 
   await ensureCatalogForClaudeCodeContext({ apiKey: effectiveApiKey });
-  const skipRateHook = await hasUserOwnedClaudeRateCommand(settingsPath);
+  const skipRateHook = await hasUserOwnedClaudeRateCommand(settingsPath, { home, env: processEnv });
 
   const built = buildFireworksSettings(settings, {
     apiKey: effectiveApiKey,
@@ -1116,27 +1343,612 @@ export async function enableFireworksProvider({
     await writeJson(statePath, { ...state, ...keyHelperChoice });
   }
   await writeJson(settingsPath, next, { mode: 0o600 });
+  const commandOpts = { home, env: processEnv };
   let rateCommandInstallFailed = false;
+  let rateCommandInstallError = null;
+  let rateCommandManaged = false;
   if (hasNexusRateHook(next)) {
     try {
-      await installClaudeRateCommand(settingsPath);
-    } catch {
+      const rateInstall = await installClaudeRateCommandWithStatus(settingsPath, commandOpts);
+      rateCommandManaged = rateInstall.managed;
+      if (rateInstall.reason === "symlink-dir") {
+        console.warn(
+          `Warning: skipped installing /rate command in symlinked directory ${sanitizeSingleLine(rateInstall.settingsDir)}.`,
+        );
+      }
+    } catch (error) {
       rateCommandInstallFailed = true;
+      rateCommandInstallError = summarizeCommandInstallError(error);
     }
   }
+  const rateCommandState = nextManagedClaudeRateState(state, claudeRateCommandPath(settingsPath, commandOpts), {
+    managed: rateCommandManaged,
+    keepOnFailure: rateCommandInstallFailed,
+  });
+  const isRouted = isNexusRoutedClaudeSettings(next, state);
+  let retryCommandInstallFailed = false;
+  let retryCommandInstallError = null;
+  let retryCommandManaged = false;
+  if (isRouted) {
+    try {
+      const retryInstall = await installClaudeRetryCommandWithStatus(settingsPath, commandOpts);
+      retryCommandManaged = retryInstall.managed;
+      if (retryInstall.reason === "symlink-dir") {
+        console.warn(
+          `Warning: skipped installing /retry command in symlinked directory ${sanitizeSingleLine(retryInstall.settingsDir)}.`,
+        );
+      }
+    } catch (error) {
+      retryCommandInstallFailed = true;
+      retryCommandInstallError = summarizeCommandInstallError(error);
+    }
+  }
+  const retryCommandState = isRouted
+    ? nextManagedClaudeRetryState(state, claudeRetryCommandPath(settingsPath, commandOpts), {
+      managed: retryCommandManaged,
+      keepOnFailure: retryCommandInstallFailed,
+    })
+    : {};
   await writeJson(statePath, {
     ...state,
     retiredTelemetryOptOuts: true,
     authMode: keyHelperCommand ? "apiKeyHelper" : "customHeader",
     keyType: "fireworks",
     managedApiKeyHelper: keyHelperCommand || undefined,
+    ...rateCommandState,
+    ...retryCommandState,
     ...keyHelperChoice,
     fireworksApiKey: undefined,
   });
-  return { token, settings: next, rateCommandInstallFailed };
+  return {
+    token,
+    settings: next,
+    rateCommandInstallFailed,
+    rateCommandInstallError,
+    retryCommandInstallFailed,
+    retryCommandInstallError,
+  };
 }
 
-export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabled = false }) {
+async function hasOtherRoutedClaudeProfileSharingCommandsDir({
+  home,
+  settingsPath,
+  targetDir = "",
+  env = process.env,
+}) {
+  if (!home || isWindowsUncPath(home) || !settingsPath || isWindowsUncPath(settingsPath)) {
+    return false;
+  }
+  const rawTargetDir = targetDir || claudeCommandBaseDir(settingsPath, { home, env });
+  if (!rawTargetDir || isWindowsUncPath(rawTargetDir)) {
+    return false;
+  }
+  const canonicalTargetDir = await canonicalDir(rawTargetDir);
+  if (!canonicalTargetDir) {
+    return false;
+  }
+  const resolvedSelf = path.resolve(settingsPath);
+  if (isWindowsUncPath(resolvedSelf)) {
+    return false;
+  }
+  let config = null;
+  try {
+    config = await readGlobalConfig(home);
+  } catch {
+    console.warn(
+      "Warning: could not read global config while checking shared Claude commands directory; continuing without custom profile list.",
+    );
+  }
+  const entry = config?.harnesses?.[HARNESS.CLAUDE];
+  const rawDefaultSettings = userSettingsPath(home);
+  const rawDefaultDataDir = resolveDataDir({ home });
+  const defaultSettingsPath = rawDefaultSettings && !isWindowsUncPath(rawDefaultSettings)
+    ? path.resolve(rawDefaultSettings)
+    : "";
+  const defaultDataDir = rawDefaultDataDir && !isWindowsUncPath(rawDefaultDataDir)
+    ? path.resolve(rawDefaultDataDir)
+    : "";
+  /** @type {Map<string, Set<string>>} */
+  const candidates = new Map();
+  if (defaultSettingsPath && !isWindowsUncPath(defaultSettingsPath)) {
+    candidates.set(
+      defaultSettingsPath,
+      new Set(defaultDataDir && !isWindowsUncPath(defaultDataDir) ? [defaultDataDir] : []),
+    );
+  }
+  for (const overrides of entry?.customPaths ?? []) {
+    const filePath = overrides?.settingsPath;
+    if (typeof filePath !== "string" || !filePath.trim() || isWindowsUncPath(filePath)) {
+      continue;
+    }
+    const resolved = path.resolve(filePath);
+    if (isWindowsUncPath(resolved)) {
+      continue;
+    }
+    const rawDataDir = typeof overrides?.dataDir === "string" ? overrides.dataDir.trim() : "";
+    let dataDir = "";
+    if (rawDataDir) {
+      if (!isWindowsUncPath(rawDataDir)) {
+        const resolvedDataDir = path.resolve(rawDataDir);
+        if (!isWindowsUncPath(resolvedDataDir)) {
+          dataDir = resolvedDataDir;
+        }
+      }
+    } else if (defaultDataDir && !isWindowsUncPath(defaultDataDir)) {
+      dataDir = defaultDataDir;
+    }
+    let dirs = candidates.get(resolved);
+    if (!dirs) {
+      dirs = new Set();
+      candidates.set(resolved, dirs);
+    }
+    if (dataDir) {
+      dirs.add(dataDir);
+    }
+  }
+  candidates.delete(resolvedSelf);
+
+  for (const [otherSettingsPath, otherDataDirs] of candidates) {
+    if (isWindowsUncPath(otherSettingsPath)) {
+      continue;
+    }
+    const otherBaseDir = claudeCommandBaseDir(otherSettingsPath, { home, env });
+    const otherCurrentDir = otherBaseDir && !isWindowsUncPath(otherBaseDir)
+      ? await canonicalDir(otherBaseDir)
+      : "";
+    let sharesDir = Boolean(otherCurrentDir) && otherCurrentDir === canonicalTargetDir;
+    let otherStateForAuth = {};
+    if (!sharesDir) {
+      for (const otherDataDir of otherDataDirs) {
+        if (!otherDataDir || isWindowsUncPath(otherDataDir)) {
+          continue;
+        }
+        const otherState = await readSmallRegularJsonIfExists(providerStatePath(otherDataDir)).catch(() => ({}));
+        for (const recordedDir of recordedCommandBaseDirs(otherState)) {
+          if (await canonicalDir(recordedDir) === canonicalTargetDir) {
+            sharesDir = true;
+            otherStateForAuth = otherState;
+            break;
+          }
+        }
+        if (sharesDir) break;
+      }
+    }
+    if (!sharesDir) {
+      continue;
+    }
+    try {
+      const otherSettings = await readSmallRegularJsonIfExists(otherSettingsPath);
+      if (isNexusRoutedClaudeSettings(otherSettings, otherStateForAuth)) {
+        return true;
+      }
+    } catch (error) {
+      if (error?.code === "EACCES" || error?.code === "EPERM") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Remove the managed `/rate` and `/retry` slash-command assets before restoring
+ * or unrouting settings so an interrupted `off` never strands them on an unrouted
+ * profile. Propagates unlink failures so settings remain routed and retryable
+ * instead of silently stranding managed files.
+ * @param {string} settingsPath
+ * @param {Record<string, any>} [settings]
+ * @param {{
+ *   home?: string,
+ *   state?: Record<string, any>,
+ *   ignoreSharedSiblings?: boolean,
+ *   requireRateRead?: boolean,
+ *   requireRetryRead?: boolean,
+ *   recoveryCommand?: string,
+ *   env?: NodeJS.ProcessEnv,
+ * }} [options]
+ */
+export async function removeManagedClaudeCommands(
+  settingsPath,
+  settings = {},
+  {
+    home = "",
+    state = {},
+    ignoreSharedSiblings = false,
+    requireRateRead = undefined,
+    requireRetryRead = undefined,
+    recoveryCommand = "nexus claude off",
+    env = process.env,
+  } = {},
+) {
+  if (!settingsPath || isWindowsUncPath(settingsPath)) {
+    return {
+      cleanedRateCanonicalDirs: new Set(),
+      cleanedRetryCanonicalDirs: new Set(),
+      clearedLegacyRetry: false,
+    };
+  }
+  const commandOpts = { home, env };
+  const rawCurrentDir = claudeCommandBaseDir(settingsPath, commandOpts);
+  const currentDir = rawCurrentDir && !isWindowsUncPath(rawCurrentDir) ? path.resolve(rawCurrentDir) : "";
+  const legacyRateDir = legacyClaudeRateCommandBaseDir(settingsPath, commandOpts);
+  const recordedDirs = recordedCommandBaseDirs(state);
+
+  /** @type {Map<string, { rawDir: string, isCurrent: boolean, isLegacy: boolean, isRecorded: boolean, removeRate: boolean, removeRetry: boolean }>} */
+  const targets = new Map();
+  const addTarget = async (
+    rawDir,
+    { isCurrent = false, isLegacy = false, isRecorded = false, removeRate = false, removeRetry = false },
+  ) => {
+    if (!rawDir || isWindowsUncPath(rawDir)) return;
+    const resolved = path.resolve(rawDir);
+    if (isWindowsUncPath(resolved)) return;
+    const canon = await canonicalDir(resolved);
+    if (!canon) return;
+    const existing = targets.get(canon);
+    if (existing) {
+      if (await isSymlinkPath(existing.rawDir) && !await isSymlinkPath(resolved)) {
+        existing.rawDir = resolved;
+      }
+      existing.isCurrent ||= isCurrent;
+      existing.isLegacy ||= isLegacy;
+      existing.isRecorded ||= isRecorded;
+      existing.removeRate ||= removeRate;
+      existing.removeRetry ||= removeRetry;
+    } else {
+      targets.set(canon, {
+        rawDir: resolved,
+        isCurrent,
+        isLegacy,
+        isRecorded,
+        removeRate,
+        removeRetry,
+      });
+    }
+  };
+
+  if (currentDir) {
+    await addTarget(currentDir, { isCurrent: true, removeRate: true, removeRetry: true });
+  }
+  for (const recordedDir of recordedDirs) {
+    await addTarget(recordedDir, { isRecorded: true, removeRate: true, removeRetry: true });
+  }
+  if (legacyRateDir) {
+    await addTarget(legacyRateDir, { isLegacy: true, removeRate: true });
+  }
+
+  const safeRecovery = sanitizeSingleLine(recoveryCommand);
+  const hasRateHook = hasNexusRateHook(settings);
+  const hasLegacyRetryFlag = !Array.isArray(state?.retryCommandPaths) && state?.retryCommandInstalled === true;
+  let removedRate = false;
+  const cleanedRateCanonicalDirs = new Set();
+  const cleanedRetryCanonicalDirs = new Set();
+  let clearedLegacyRetry = false;
+
+  for (const [canon, target] of targets) {
+    if (
+      !ignoreSharedSiblings
+      && await hasOtherRoutedClaudeProfileSharingCommandsDir({
+        home,
+        settingsPath,
+        targetDir: target.rawDir,
+        env,
+      })
+    ) {
+      continue;
+    }
+    const ratePath = claudeCommandPathInDir(target.rawDir, RATE_COMMAND_FILE);
+    const retryPath = claudeCommandPathInDir(target.rawDir, RETRY_COMMAND_FILE);
+    const hasRecordedRate = await hasCanonicalRecordedPathForDir(state, "rateCommandPaths", RATE_COMMAND_FILE, canon);
+    const hasRecordedRetry = await hasCanonicalRecordedPathForDir(state, "retryCommandPaths", RETRY_COMMAND_FILE, canon);
+    const needRateRead = requireRateRead !== undefined
+      ? (target.isLegacy && !target.isCurrent && !target.isRecorded ? requireRateRead && !removedRate : requireRateRead)
+      : (
+        hasRecordedRate
+        || (hasRateHook && (target.isCurrent || target.isRecorded || (target.isLegacy && !removedRate)))
+      );
+    const needRetryRead = requireRetryRead !== undefined
+      ? requireRetryRead
+      : (hasRecordedRetry || (target.isCurrent && hasLegacyRetryFlag));
+
+    const allowSettingsDirSymlink = isUserClaudeConfigDir(target.rawDir, { home, env });
+    if (target.removeRate) {
+      let rateResult;
+      try {
+        rateResult = await removeClaudeRateCommandInDirWithStatus(target.rawDir, {
+          requireManagedRead: needRateRead,
+          allowSettingsDirSymlink,
+        });
+      } catch (error) {
+        throw new Error(formatCommandRemoveError(ratePath, error, safeRecovery), { cause: error });
+      }
+      if (rateResult.reason === "symlink-dir") {
+        console.warn(
+          `Warning: skipped removing /rate command in symlinked directory ${sanitizeSingleLine(target.rawDir)}.`,
+        );
+      }
+      if (rateResult.removed) {
+        removedRate = true;
+      }
+      if (rateResult.verifiedClean) {
+        cleanedRateCanonicalDirs.add(canon);
+      }
+    }
+    if (target.removeRetry) {
+      let retryResult;
+      try {
+        retryResult = await removeClaudeRetryCommandInDirWithStatus(target.rawDir, {
+          requireManagedRead: needRetryRead,
+          allowSettingsDirSymlink,
+        });
+      } catch (error) {
+        throw new Error(formatCommandRemoveError(retryPath, error, safeRecovery), { cause: error });
+      }
+      if (retryResult.reason === "symlink-dir") {
+        console.warn(
+          `Warning: skipped removing /retry command in symlinked directory ${sanitizeSingleLine(target.rawDir)}.`,
+        );
+      }
+      if (retryResult.verifiedClean) {
+        cleanedRetryCanonicalDirs.add(canon);
+        if (target.isCurrent) {
+          clearedLegacyRetry = true;
+        }
+      }
+    }
+  }
+
+  return {
+    cleanedRateCanonicalDirs,
+    cleanedRetryCanonicalDirs,
+    clearedLegacyRetry,
+  };
+}
+
+/**
+ * Remove Nexus-managed `/rate` and `/retry` slash-command files for recorded
+ * custom Claude `--settings-path` entries during uninstall, respecting any
+ * excluded or still-routed default command scope.
+ */
+export async function removeCustomClaudeCommands(
+  home,
+  {
+    defaultSettingsPath = "",
+    excludeCommandDirs = [],
+    skipDefaultIfRouted = false,
+    recoveryCommand = "nexus uninstall",
+    env = process.env,
+  } = {},
+) {
+  if (!home || isWindowsUncPath(home)) {
+    return false;
+  }
+  const entry = (await readGlobalConfig(home))?.harnesses?.[HARNESS.CLAUDE];
+  const customPaths = Array.isArray(entry?.customPaths) ? entry.customPaths : [];
+  if (customPaths.length === 0) {
+    return false;
+  }
+  const rawDefaultSettings = defaultSettingsPath || userSettingsPath(home);
+  const resolvedDefaultSettings = rawDefaultSettings && !isWindowsUncPath(rawDefaultSettings)
+    ? path.resolve(rawDefaultSettings)
+    : "";
+  const excluded = new Set(
+    (await Promise.all(
+      excludeCommandDirs
+        .filter((dir) => typeof dir === "string" && dir.trim() && !isWindowsUncPath(dir))
+        .map((dir) => canonicalDir(dir)),
+    )).filter(Boolean),
+  );
+  if (skipDefaultIfRouted && resolvedDefaultSettings && !isWindowsUncPath(resolvedDefaultSettings)) {
+    const rawDefaultBase = claudeCommandBaseDir(resolvedDefaultSettings, { home, env });
+    const defaultDir = rawDefaultBase ? await canonicalDir(rawDefaultBase) : "";
+    if (defaultDir) {
+      try {
+        const defaultSettings = await readSmallRegularJsonIfExists(resolvedDefaultSettings);
+        if (isNexusRoutedClaudeSettings(defaultSettings)) {
+          excluded.add(defaultDir);
+        }
+      } catch (error) {
+        if (error?.code === "EACCES" || error?.code === "EPERM") {
+          excluded.add(defaultDir);
+        }
+      }
+    }
+  }
+  const rawDefaultDataDir = resolveDataDir({ home });
+  const defaultDataDir = rawDefaultDataDir && !isWindowsUncPath(rawDefaultDataDir)
+    ? path.resolve(rawDefaultDataDir)
+    : "";
+  const defaultState = defaultDataDir && !isWindowsUncPath(defaultDataDir)
+    ? await readSmallRegularJsonIfExists(providerStatePath(defaultDataDir)).catch(() => ({}))
+    : {};
+  const stateCache = new Map(defaultDataDir ? [[defaultDataDir, defaultState]] : []);
+  const loadState = async (dataDir) => {
+    if (dataDir && isWindowsUncPath(dataDir)) {
+      return {};
+    }
+    const resolved = dataDir ? path.resolve(dataDir) : defaultDataDir;
+    if (!resolved || isWindowsUncPath(resolved)) {
+      return {};
+    }
+    if (stateCache.has(resolved)) {
+      return stateCache.get(resolved);
+    }
+    const loaded = await readSmallRegularJsonIfExists(providerStatePath(resolved)).catch(() => ({}));
+    stateCache.set(resolved, loaded);
+    return loaded;
+  };
+
+  /** @type {Map<string, { rawDir: string, removeRate: boolean, removeRetry: boolean, requireRateRead: boolean, requireLegacyRateRead: boolean, requireRetryRead: boolean }>} */
+  const groups = new Map();
+  const addGroup = async (
+    rawDir,
+    { removeRate = false, removeRetry = false, requireRateRead = false, requireLegacyRateRead = false, requireRetryRead = false },
+  ) => {
+    if (!rawDir || isWindowsUncPath(rawDir)) return;
+    const resolved = path.resolve(rawDir);
+    if (isWindowsUncPath(resolved)) return;
+    const canon = await canonicalDir(resolved);
+    if (!canon || excluded.has(canon)) {
+      return;
+    }
+    const existing = groups.get(canon);
+    if (existing) {
+      if (await isSymlinkPath(existing.rawDir) && !await isSymlinkPath(resolved)) {
+        existing.rawDir = resolved;
+      }
+      existing.removeRate ||= removeRate;
+      existing.removeRetry ||= removeRetry;
+      existing.requireRateRead ||= requireRateRead;
+      existing.requireLegacyRateRead ||= requireLegacyRateRead;
+      existing.requireRetryRead ||= requireRetryRead;
+    } else {
+      groups.set(canon, {
+        rawDir: resolved,
+        removeRate,
+        removeRetry,
+        requireRateRead,
+        requireLegacyRateRead,
+        requireRetryRead,
+      });
+    }
+  };
+
+  for (const overrides of customPaths) {
+    if (
+      typeof overrides?.settingsPath !== "string"
+      || !overrides.settingsPath.trim()
+      || isWindowsUncPath(overrides.settingsPath)
+    ) {
+      continue;
+    }
+    const customSettingsPath = path.resolve(overrides.settingsPath);
+    if (isWindowsUncPath(customSettingsPath)) {
+      continue;
+    }
+    const rawCustomDataDir = typeof overrides?.dataDir === "string" ? overrides.dataDir.trim() : "";
+    const hasUncDataDir = Boolean(rawCustomDataDir) && isWindowsUncPath(rawCustomDataDir);
+    const customDataDir = rawCustomDataDir && !hasUncDataDir ? path.resolve(rawCustomDataDir) : "";
+    const itemSettings = await readSmallRegularJsonIfExists(customSettingsPath).catch(() => ({}));
+    const itemState = hasUncDataDir || (customDataDir && isWindowsUncPath(customDataDir))
+      ? {}
+      : await loadState(customDataDir);
+    const hasRateHook = hasNexusRateHook(itemSettings);
+    const itemHasLegacyRetry = !Array.isArray(itemState?.retryCommandPaths) && itemState?.retryCommandInstalled === true;
+    const defaultHasLegacyRetry = !Array.isArray(defaultState?.retryCommandPaths) && defaultState?.retryCommandInstalled === true;
+
+    const rawCurrentDir = claudeCommandBaseDir(customSettingsPath, { home, env });
+    if (rawCurrentDir && !isWindowsUncPath(rawCurrentDir)) {
+      const currentDir = path.resolve(rawCurrentDir);
+      const currentCanon = await canonicalDir(currentDir);
+      if (currentCanon) {
+        await addGroup(currentDir, {
+          removeRate: true,
+          removeRetry: true,
+          requireRateRead: hasRateHook
+            || await hasCanonicalRecordedPathForDir(itemState, "rateCommandPaths", RATE_COMMAND_FILE, currentCanon)
+            || await hasCanonicalRecordedPathForDir(defaultState, "rateCommandPaths", RATE_COMMAND_FILE, currentCanon),
+          requireRetryRead: itemHasLegacyRetry
+            || defaultHasLegacyRetry
+            || await hasCanonicalRecordedPathForDir(itemState, "retryCommandPaths", RETRY_COMMAND_FILE, currentCanon)
+            || await hasCanonicalRecordedPathForDir(defaultState, "retryCommandPaths", RETRY_COMMAND_FILE, currentCanon),
+        });
+      }
+    }
+
+    for (const recordedDir of recordedCommandBaseDirs(itemState)) {
+      const recordedCanon = await canonicalDir(recordedDir);
+      if (recordedCanon) {
+        await addGroup(recordedDir, {
+          removeRate: true,
+          removeRetry: true,
+          requireRateRead: hasRateHook
+            || await hasCanonicalRecordedPathForDir(itemState, "rateCommandPaths", RATE_COMMAND_FILE, recordedCanon),
+          requireRetryRead: await hasCanonicalRecordedPathForDir(itemState, "retryCommandPaths", RETRY_COMMAND_FILE, recordedCanon),
+        });
+      }
+    }
+
+    const legacyRateDir = legacyClaudeRateCommandBaseDir(customSettingsPath, { home, env });
+    if (legacyRateDir) {
+      await addGroup(legacyRateDir, {
+        removeRate: true,
+        requireLegacyRateRead: hasRateHook,
+      });
+    }
+  }
+
+  if (groups.size === 0) {
+    return false;
+  }
+
+  const safeRecovery = sanitizeSingleLine(recoveryCommand);
+  let removedAny = false;
+  let firstError = null;
+  for (const group of groups.values()) {
+    const ratePath = claudeCommandPathInDir(group.rawDir, RATE_COMMAND_FILE);
+    const retryPath = claudeCommandPathInDir(group.rawDir, RETRY_COMMAND_FILE);
+    const allowSettingsDirSymlink = isUserClaudeConfigDir(group.rawDir, { home, env });
+    try {
+      let removedRateHere = false;
+      if (group.removeRate) {
+        let rateResult;
+        try {
+          rateResult = await removeClaudeRateCommandInDirWithStatus(group.rawDir, {
+            requireManagedRead: group.requireRateRead || (group.requireLegacyRateRead && !removedAny),
+            allowSettingsDirSymlink,
+          });
+        } catch (error) {
+          throw new Error(formatCommandRemoveError(ratePath, error, safeRecovery), { cause: error });
+        }
+        if (rateResult.reason === "symlink-dir") {
+          console.warn(
+            `Warning: skipped removing /rate command in symlinked directory ${sanitizeSingleLine(group.rawDir)}.`,
+          );
+        }
+        removedRateHere = rateResult.removed;
+      }
+      let removedRetryHere = false;
+      if (group.removeRetry) {
+        let retryResult;
+        try {
+          retryResult = await removeClaudeRetryCommandInDirWithStatus(group.rawDir, {
+            requireManagedRead: group.requireRetryRead,
+            allowSettingsDirSymlink,
+          });
+        } catch (error) {
+          throw new Error(formatCommandRemoveError(retryPath, error, safeRecovery), { cause: error });
+        }
+        if (retryResult.reason === "symlink-dir") {
+          console.warn(
+            `Warning: skipped removing /retry command in symlinked directory ${sanitizeSingleLine(group.rawDir)}.`,
+          );
+        }
+        removedRetryHere = retryResult.removed;
+      }
+      if (removedRateHere || removedRetryHere) {
+        removedAny = true;
+      }
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (firstError) {
+    throw firstError;
+  }
+  return removedAny;
+}
+
+export async function disableFireworksProvider({
+  settingsPath,
+  dataDir,
+  home = "",
+  wasEnabled = false,
+  ignoreSharedSiblings = false,
+  removeCustomClaudeCommands: shouldRemoveCustomClaudeCommands = false,
+  recoveryCommand = "nexus claude off",
+  env: processEnv = process.env,
+}) {
   const backupPath = providerBackupPath(dataDir);
   const statePath = providerStatePath(dataDir);
   const state = await readJsonIfExists(statePath);
@@ -1146,37 +1958,72 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
   const status = providerStatusFromEnv(env);
   const hasSnapshot = backup.snapshot !== undefined;
   const hasBackup = Boolean(backup.values);
+  const hasNexusState = Boolean(
+    state.authMode
+    || state.managedApiKeyHelper
+    || state.retryCommandInstalled
+    || (Array.isArray(state.retryCommandPaths) && state.retryCommandPaths.length > 0)
+    || (Array.isArray(state.rateCommandPaths) && state.rateCommandPaths.length > 0),
+  );
+  const hasNexusManagedArtifact = hasNexusRateHook(settings)
+    || isNexusApiKeyHelper(settings?.apiKeyHelper, state);
 
-  if (!wasEnabled && !hasBackup && !hasSnapshot && status !== "fireworks") {
+  if (
+    !wasEnabled
+    && !hasBackup
+    && !hasSnapshot
+    && !hasNexusState
+    && status !== "fireworks"
+    && !hasNexusManagedArtifact
+  ) {
+    if (shouldRemoveCustomClaudeCommands) {
+      await removeCustomClaudeCommands(home, {
+        defaultSettingsPath: settingsPath,
+        skipDefaultIfRouted: true,
+        recoveryCommand,
+        env: processEnv,
+      });
+    }
     return;
   }
 
-  // Validate snapshot ownership before removing shared directory assets so a
-  // rejected disconnect never deletes another profile's managed `/rate` file.
+  // Validate snapshot ownership before removing custom or shared directory assets so a
+  // rejected disconnect or uninstall never deletes another profile's managed `/rate` or `/retry` file.
   if (hasSnapshot) {
     assertSnapshotBackupMatchesPath({ settingsPath, backupPath, backup });
   }
 
-  // Remove the managed `/rate` slash-command asset before restoring settings
-  // so an interrupted `off` never strands it on an unrouted profile. Propagate
-  // unlink failures so settings remain routed and retryable instead of silently
-  // stranding the managed file.
-  try {
-    await removeClaudeRateCommand(settingsPath, {
-      requireManagedRead: hasNexusRateHook(settings),
+  if (shouldRemoveCustomClaudeCommands) {
+    await removeCustomClaudeCommands(home, {
+      defaultSettingsPath: settingsPath,
+      recoveryCommand,
+      env: processEnv,
     });
-  } catch (error) {
-    throw new Error(
-      `Could not remove ${claudeRateCommandPath(settingsPath)}; fix its permissions and re-run nexus claude off.`,
-      { cause: error },
-    );
   }
+
+  const {
+    cleanedRateCanonicalDirs,
+    cleanedRetryCanonicalDirs,
+    clearedLegacyRetry,
+  } = await removeManagedClaudeCommands(settingsPath, settings, {
+    home,
+    state,
+    ignoreSharedSiblings,
+    recoveryCommand,
+    env: processEnv,
+  });
+  const retryCommandState = await pruneManagedClaudeCommandState(state, {
+    cleanedRateCanonicalDirs,
+    cleanedRetryCanonicalDirs,
+    clearedLegacyRetry,
+  });
 
   // Preferred path: restore the raw settings snapshot byte-for-byte.
   if (hasSnapshot) {
     await restoreSettingsSnapshotBackup({ settingsPath, backupPath, backup });
     await writeJson(statePath, {
       ...state,
+      ...retryCommandState,
       authMode: undefined,
       keyType: undefined,
       managedApiKeyHelper: undefined,
@@ -1229,6 +2076,7 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
     await writeJson(settingsPath, nextSettings);
     await writeJson(statePath, {
       ...state,
+      ...retryCommandState,
       authMode: state.authMode === "apiKeyHelper" ? undefined : state.authMode,
       keyType: undefined,
       managedApiKeyHelper: undefined,
@@ -1265,6 +2113,7 @@ export async function disableFireworksProvider({ settingsPath, dataDir, wasEnabl
 
   await writeJson(statePath, {
     ...state,
+    ...retryCommandState,
     authMode: undefined,
     keyType: undefined,
     managedApiKeyHelper: undefined,

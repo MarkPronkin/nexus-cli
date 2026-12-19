@@ -80,7 +80,7 @@ import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.m
  *   the catalog check.
  * @property {(modelId: string) => boolean} [validatesRequestedModel]
  *   Whether the profile's enable step owns validation for this model.
- * @property {(args: { ctx: object, paths: object, apiKeyRef: string, effectiveKey: string, modelId: string, residency?: string, byokHeaders: Record<string,string>, telemetryHeaders: Record<string,string>, flags: object }) => Promise<{ model: string, modelsAdded?: string[] }>} enable
+ * @property {(args: { ctx: object, paths: object, apiKeyRef: string, effectiveKey: string, modelId: string, residency?: string, byokHeaders: Record<string,string>, telemetryHeaders: Record<string,string>, flags: object }) => Promise<{ model: string, modelsAdded?: string[], unverifiedSelection?: boolean, catalogWarning?: string }>} enable
  * @property {(ctx: import("./types.mjs").HarnessContext, effectiveKey: string) => Promise<void>} [envHookOn]
  * @property {(args: { ctx: object, paths: object, result: object, reusedExistingKey: boolean }) => void} [printConnected]
  *   Full success-output override (default: connected + restartHint).
@@ -213,7 +213,12 @@ export async function engineOn(profile, ctx) {
   }
   // An upgrade's re-`on` reports through its own note.
   if (ctx.quiet) {
-    return result.unverifiedSelection ? { unverifiedSelection: true } : undefined;
+    const { unverifiedSelection, catalogWarning } = result;
+    if (!unverifiedSelection && !catalogWarning) return;
+    return {
+      ...(unverifiedSelection && { unverifiedSelection }),
+      ...(catalogWarning && { catalogWarning }),
+    };
   }
 
   if (!autoHarnessSupported(profile.id)

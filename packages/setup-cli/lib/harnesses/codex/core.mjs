@@ -76,7 +76,7 @@ import {
   removeCustomCodexRateHooks,
 } from "./rate-hook.mjs";
 import { applyCachedBoostToPet, codexUltrafastCacheWarning } from "./ultrafast.mjs";
-import { readSmallRegularTextNoFollow } from "../../ratings/hook-auth.mjs";
+import { readSmallRegularTextNoFollow } from "../../io/safe-read.mjs";
 import { hasCodexUltrafast } from "./ultrafast-patch.mjs";
 import { codexNexusKeyExport, codexUsesKeyExport, isNexusCodexKeyExportArgv } from "./key-export.mjs";
 import { FIREWORKS_API_KEY_KEYCHAIN_REF, readGlobalConfig } from "../../config/global-config.mjs";
@@ -139,6 +139,38 @@ export function codexActiveCatalogPath(home, configPath, doc, fallback = codexCa
   if (ref === CODEX_CATALOG_TOML_REF) return codexCatalogPath(home);
   const isolated = codexPrivateCatalogPath(configPath);
   return ref === isolated ? isolated : fallback;
+}
+
+function managedPickerPath(home, configPath, ref) {
+  const shared = codexCatalogPath(home);
+  if (ref === CODEX_CATALOG_TOML_REF || ref === path.resolve(shared)) return shared;
+  const isolated = codexPrivateCatalogPath(configPath);
+  return ref === isolated ? isolated : "";
+}
+
+const UNREADABLE_PICKER = "Nexus could not safely read the file. Check its permissions, type and size.";
+
+export function codexCatalogWarning(file, reason) {
+  return `Warning: Skipped the Codex model catalog at ${JSON.stringify(file)}. ${reason}`;
+}
+
+// A custom or unsafe picker is opaque. Preserve its pin and reference so
+// provider repairs can proceed without reading or replacing the picker.
+export async function readCodexUpgradeCatalog(home, configPath, doc) {
+  const ref = doc.root.model_catalog_json;
+  if (typeof ref !== "string" || !ref.trim()) return {};
+  const managedPath = managedPickerPath(home, configPath, ref);
+  if (!managedPath) return { preservedRef: ref };
+  const snapshot = await readUpgradeCatalogSnapshot(managedPath);
+  if (!snapshot) {
+    return { managedPath, preservedRef: ref, skipReason: UNREADABLE_PICKER };
+  }
+  const parsed = parseManagedCodexCatalog(snapshot);
+  // Tiny rows can expand substantially when stamped with model metadata.
+  if (parsed.catalog?.models.length > CODEX_CATALOG_MAX_ROWS) {
+    return { managedPath, preservedRef: ref, skipReason: `The file exceeds the upgrade limit of ${CODEX_CATALOG_MAX_ROWS} models.` };
+  }
+  return { managedPath, snapshot, ...parsed };
 }
 
 function catalogForBackup(home, configPath, catalogPath, backup) {
@@ -725,16 +757,21 @@ async function stripManagedRoutingFromConfig(configPath, raw, doc, repaired, cat
   return false;
 }
 
-async function writeCodexCatalogFile(catalogPath, catalog) {
-  await writeJson(catalogPath, catalog, { mode: 0o600 });
+export async function writeCodexCatalogFile(catalogPath, catalog, snapshot) {
+  await writeJson(catalogPath, catalog, { mode: snapshot?.mode ?? 0o600, gid: snapshot?.gid });
 }
 
-/**
- * @param {string} catalogPath
- * @returns {Promise<{ exists: boolean, catalog: { models: unknown[] } | null }>}
- */
-async function readManagedCodexCatalog(catalogPath) {
-  const { existed, raw } = await readRawIfExists(catalogPath);
+export const CODEX_CATALOG_MAX_BYTES = 16 * 1024 * 1024;
+const CODEX_CATALOG_MAX_ROWS = 4096;
+
+async function readUpgradeCatalogSnapshot(catalogPath) {
+  const file = await readSmallRegularTextNoFollow(catalogPath, CODEX_CATALOG_MAX_BYTES);
+  if (file.status === "missing") return { existed: false, raw: "" };
+  if (file.status !== "ok") return null;
+  return { existed: true, raw: file.content, mode: file.mode, gid: file.gid };
+}
+
+function parseManagedCodexCatalog({ existed, raw }) {
   let catalog = null;
   try {
     const parsed = JSON.parse(raw);
@@ -790,18 +827,66 @@ export function codexGatewayBaseUrl() {
   return fireworksInferenceUrl(CODEX_FIREWORKS_BASE_URL, activeAccountResidency("codex"));
 }
 
-async function readCodexSelection({ home, configPath, catalogPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget }) {
+// A stripped repair loses the root routing too. Recover just the picker and
+// pin from complete root statements, never from strings or nested tables.
+function pickerBeforeRepair(raw, home, configPath) {
+  const root = {};
+  const customRefs = new Set();
+  for (const part of statements(raw, { recoverAssignment: isDuplicateProviderHeadersLine })) {
+    if (part.header) break;
+    for (const key of ["model_catalog_json", "model_provider", "model"]) {
+      if (!Object.hasOwn(part.doc.root, key)) continue;
+      const value = part.doc.root[key];
+      if (key === "model_catalog_json" && typeof value === "string" && value.trim()
+        && !managedPickerPath(home, configPath, value)) {
+        customRefs.add(value);
+      }
+      // Conflicting assignments are ambiguous only for this key.
+      root[key] = Object.hasOwn(root, key) && root[key] !== value ? undefined : value;
+    }
+  }
+  // A single user choice takes precedence over a leftover generated line.
+  if (customRefs.size === 1) root.model_catalog_json = customRefs.values().next().value;
+  return { root };
+}
+
+async function readCodexSelection({
+  home, configPath, catalogPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget, preserveCustomCodexCatalog,
+}) {
   const original = await readRawSnapshotIfExists(configPath);
-  const { raw: currentRaw, doc } = readCodexConfigDoc(configPath, original.raw);
+  const { raw: currentRaw, doc, repair } = readCodexConfigDoc(configPath, original.raw);
   const snapshot = { ...original, raw: currentRaw };
+  const picker = preserveCustomCodexCatalog && repair === "stripped" ? pickerBeforeRepair(original.raw, home, configPath) : doc;
+  const upgrade = preserveCustomCodexCatalog ? await readCodexUpgradeCatalog(home, configPath, picker) : null;
   // A live picker can predate per-profile catalogs. Only follow the two
   // paths derived from the home and profile, even if the backup is gone.
-  if (home && catalogPath && (fireconnectManaged(doc) || disconnectCodexGateway(doc))) {
+  if (upgrade?.managedPath) {
+    catalogPath = upgrade.managedPath;
+  } else if (!upgrade && home && catalogPath && (fireconnectManaged(doc) || disconnectCodexGateway(doc))) {
     catalogPath = codexActiveCatalogPath(home, configPath, doc, catalogPath);
   }
-  const referencesManagedCatalog = catalogPath && snapshotReferencesFireworksCatalog(snapshot.raw, codexCatalogRef(home, catalogPath));
-  const { exists: hasManagedCatalogFile, catalog: managedCatalog, unreadable: managedCatalogUnreadable } = referencesManagedCatalog
-    ? await readManagedCodexCatalog(catalogPath).catch((error) => {
+  // Read an old shared picker for model continuity, but never rebuild it
+  // in place while another profile uses it.
+  let isolate = !upgrade?.preservedRef && home && catalogPath && path.resolve(catalogPath) === path.resolve(codexCatalogPath(home))
+    && await catalogReferencedByOtherConfig(catalogPath, configPath, home);
+  let catalogWarning = upgrade?.skipReason && codexCatalogWarning(upgrade.managedPath, upgrade.skipReason);
+  let preservedRef = upgrade?.preservedRef;
+  let upgradeSnapshot = upgrade?.snapshot;
+  if (upgrade && !preservedRef && catalogPath && (isolate || !upgradeSnapshot)) {
+    const destination = isolate ? codexPrivateCatalogPath(configPath) : catalogPath;
+    upgradeSnapshot = await readUpgradeCatalogSnapshot(destination);
+    if (!upgradeSnapshot) {
+      catalogWarning = codexCatalogWarning(destination, UNREADABLE_PICKER);
+      // Even an unusable destination must not block a provider repair.
+      preservedRef = typeof picker.root.model_catalog_json === "string" ? picker.root.model_catalog_json : "";
+      isolate = false;
+    }
+  }
+  const referencesManagedCatalog = upgrade ? Boolean(upgrade.managedPath) && preservedRef === undefined
+    : catalogPath && snapshotReferencesFireworksCatalog(snapshot.raw, codexCatalogRef(home, catalogPath));
+  let active = upgrade ?? {};
+  if (!upgrade && referencesManagedCatalog) {
+    active = await readRawIfExists(catalogPath).then(parseManagedCodexCatalog).catch((error) => {
       if (fireconnectManaged(doc) && ["EACCES", "EPERM", "EISDIR", "ENOTDIR"].includes(error.code)) {
         if (modelId && codexModelRef(modelId) === CODEX_DEFAULT_MODEL) {
           return { exists: false, catalog: null, unreadable: true };
@@ -810,21 +895,26 @@ async function readCodexSelection({ home, configPath, catalogPath, catalogAvaila
           + recoveryTarget + ".", { cause: error });
       }
       throw error;
-    })
-    : { exists: false, catalog: null, unreadable: false };
+    });
+  }
+  const { exists: hasManagedCatalogFile, catalog: managedCatalog, unreadable: managedCatalogUnreadable } = active;
   const managedModels = managedCatalog?.models ?? [];
 
   // Only reuse the current model when the gateway provider is already active —
   // switching from Foundry must not carry over a Foundry deployment name and
   // mangle it into accounts/fireworks/models/<deployment>.
-  const currentGatewayModel = fireconnectManagedVariant(doc) === "fireworks"
-    ? codexCurrentModelId(doc)
-    : "";
+  const gateway = repair === "stripped" && preservedRef
+    ? picker.root.model_provider === CODEX_FIREWORKS_PROVIDER_ID
+    : fireconnectManagedVariant(doc) === "fireworks";
+  const pin = gateway && typeof picker.root.model === "string" ? picker.root.model : "";
+  const currentGatewayModel = codexModelRef(pin);
   // A plain re-`on` (no explicit model) drops a carried-over FireRouter
   // selection to `auto`. A FireRouter `--model` is rejected at admission, so
   // `modelId` is never a FireRouter route from the CLI.
+  // Only the owner of a custom picker can choose a replacement row.
+  const preservedPin = preservedRef && !modelId && currentGatewayModel;
   const storedModel = shortFireworksModelRef(
-    modelId || dropRetiredModelId(currentGatewayModel || "") || defaultMainModel(),
+    modelId || preservedPin || dropRetiredModelId(currentGatewayModel) || defaultMainModel(),
   );
   const savedFireworksModel = !catalogAvailable && (!modelId || !catalogSnapshot) && managedModels.some((row) =>
     codexModelRef(row?.slug) === storedModel && isCodexFireworksPickerRow(row));
@@ -838,11 +928,14 @@ async function readCodexSelection({ home, configPath, catalogPath, catalogAvaila
       + "To switch, run " + recoveryTarget + ".");
   }
   const exclusionReason = codexModelExclusionReason(storedModel);
-  if (exclusionReason) {
+  if (exclusionReason && !preservedPin) {
     throw new Error(exclusionReason);
   }
-  return { doc, snapshot, sourceCatalogPath: catalogPath, originalRaw: original.raw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog, managedModels,
-    managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection };
+  // The custom picker may have only the original spelling (e.g. bare auto).
+  const modelSlug = preservedPin ? pin : codexModelSlug(storedModel);
+  return { doc, snapshot, preservedRef, modelSlug, isolate, upgradeSnapshot, sourceCatalogPath: catalogPath, originalRaw: original.raw,
+    referencesManagedCatalog, hasManagedCatalogFile, managedCatalog, managedModels, managedCatalogUnreadable,
+    currentGatewayModel, storedModel, unverifiedSelection, catalogWarning };
 }
 
 function isPathWithin(base, target) {
@@ -861,6 +954,7 @@ export async function enableCodexFireworks({
   effectiveApiKey = "",
   modelId,
   catalogPath = "",
+  preserveCustomCodexCatalog = false,
   catalog = null,
   catalogSnapshot = null,
   catalogAvailable = false,
@@ -882,24 +976,35 @@ export async function enableCodexFireworks({
   // Explicit selections can be rejected before waiting for Codex to quit.
   // Do not reuse that preflight state: Codex can save settings as it exits.
   const backupPath = codexBackupPath(dataDir, configPath);
-  const selectionOptions = { home, configPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget };
+  // An automatic re-on has no explicit model. Codex may have saved a new
+  // selection while quitting, after the command resolved its default.
+  if (preserveCustomCodexCatalog) modelId = "";
+  const selectionOptions = { home, configPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget, preserveCustomCodexCatalog };
   if (beforeWrite && modelId) {
     const picker = catalogForBackup(home, configPath, catalogPath, readCodexBackup(backupPath, home) ?? {});
     await readCodexSelection({ ...selectionOptions, catalogPath: picker });
   }
   await beforeWrite?.();
+  // Option resolution may wait on the gateway. Capture the selection and
+  // its recovery snapshot together after that wait.
+  let optionsSource;
+  if (preserveCustomCodexCatalog && resolveConfigOptions) {
+    optionsSource = (await readRawSnapshotIfExists(configPath)).raw;
+    const { doc, raw } = readCodexConfigDoc(configPath, optionsSource);
+    ({ anthropicKey, ultrafast, keyExport } = await resolveConfigOptions(doc, raw));
+  }
   const existingBackup = readCodexBackup(backupPath, home) ?? {};
-  const { doc, snapshot, sourceCatalogPath, originalRaw, referencesManagedCatalog, hasManagedCatalogFile, managedCatalog,
-    managedModels, managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection } = await readCodexSelection({
+  const { doc, snapshot, preservedRef, modelSlug, isolate, upgradeSnapshot, sourceCatalogPath, originalRaw,
+    referencesManagedCatalog, hasManagedCatalogFile, managedCatalog,
+    managedModels, managedCatalogUnreadable, currentGatewayModel, storedModel, unverifiedSelection, catalogWarning } = await readCodexSelection({
     ...selectionOptions, catalogPath: catalogForBackup(home, configPath, catalogPath, existingBackup),
   });
-  // Read an old shared picker for model continuity, but never rebuild it
-  // in place while another profile uses it. Leave the peer's config alone.
-  const isolate = home && sourceCatalogPath && path.resolve(sourceCatalogPath) === path.resolve(codexCatalogPath(home))
-    && await catalogReferencedByOtherConfig(sourceCatalogPath, configPath, home);
+  if (optionsSource !== undefined && optionsSource !== originalRaw) {
+    throw new Error("Codex settings changed during upgrade. Retry the upgrade.");
+  }
   catalogPath = isolate ? codexPrivateCatalogPath(configPath) : sourceCatalogPath;
-  const catalogRef = codexCatalogRef(home, catalogPath);
-  if (resolveConfigOptions) {
+  const catalogRef = preservedRef ?? codexCatalogRef(home, catalogPath);
+  if (!preserveCustomCodexCatalog && resolveConfigOptions) {
     ({ anthropicKey, ultrafast, keyExport } = await resolveConfigOptions(doc, snapshot.raw));
   }
 
@@ -923,7 +1028,7 @@ export async function enableCodexFireworks({
   const routing = {
     providerId: CODEX_FIREWORKS_PROVIDER_ID,
     baseUrl,
-    modelId: codexModelSlug(storedModel),
+    modelId: modelSlug,
     apiKey: resolvedEffective,
     literalAuth: true,
     chatgptLogin: true,
@@ -956,7 +1061,8 @@ export async function enableCodexFireworks({
   // Only snapshot pre-Fireconnect config. If routing is already active but the
   // backup file is gone, the original cannot be recovered — re-on must not
   // snapshot the Fireworks config or off would restore routing.
-  const shouldSnapshot = !hasBackup && !ownsCodexRouting(doc);
+  const shouldSnapshot = !hasBackup && preservedRef === undefined && !ownsCodexRouting(doc);
+  const snapshotPicker = () => upgradeSnapshot ?? readRawSnapshotIfExists(catalogPath);
 
   if (shouldSnapshot) {
     // When the backup is gone after a manual switch, the dormant picker
@@ -965,7 +1071,7 @@ export async function enableCodexFireworks({
     const stripDormant = disconnectCodexGateway(doc);
     const dormantPicker = stripDormant && referencesManagedCatalog && !isolate;
     const catalogSnapshot = catalogPath && !dormantPicker
-      ? await readRawSnapshotIfExists(catalogPath)
+      ? await snapshotPicker()
       : { existed: false, raw: "" };
     ensurePrivateParent(backupPath);
     await writeJson(backupPath, {
@@ -988,7 +1094,7 @@ export async function enableCodexFireworks({
     if (isolate) {
       existingBackup.sharedCatalogSnapshot = existingBackup.catalogSnapshot;
       existingBackup.catalogPath = catalogPath;
-      existingBackup.catalogSnapshot = await readRawSnapshotIfExists(catalogPath);
+      existingBackup.catalogSnapshot = await snapshotPicker();
     }
     await writeJson(backupPath, { ...existingBackup, lastWrittenModel: routing.modelId }, { mode: 0o600 });
   }
@@ -1007,7 +1113,9 @@ export async function enableCodexFireworks({
   let catalogWritten = false;
   let catalogModelsWritten = [];
   let catalogToWrite = null;
-  if (catalog && catalogPath && !managedCatalogUnreadable) {
+  if (preservedRef !== undefined) {
+    effectiveCatalogPath = preservedRef;
+  } else if (catalog && catalogPath && !managedCatalogUnreadable) {
     // Earlier releases' bare `auto` row becomes `nexus/auto` before the
     // refresh, so it isn't kept beside the fresh `nexus/auto` row.
     // Shared list policy: a managed catalog tracks the account's catalog on
@@ -1039,7 +1147,8 @@ export async function enableCodexFireworks({
     }
     catalogModelsWritten = nextCatalog.models.map((entry) => entry.slug).filter(Boolean).map(codexModelRef);
   } else if (hasManagedCatalogFile || (unverifiedSelection && referencesManagedCatalog)) {
-    const nextModels = withCodexConstantFields(withCodexAutoRows(withCodexSignInRows(modelId
+    const addSelection = modelId || (preserveCustomCodexCatalog && storedModel === CODEX_DEFAULT_MODEL);
+    const nextModels = withCodexConstantFields(withCodexAutoRows(withCodexSignInRows(addSelection
       ? addCodexSelectedModel(keptManagedModels, null, storedModel)
       : keptManagedModels)));
     const nextCatalog = {
@@ -1061,22 +1170,24 @@ export async function enableCodexFireworks({
   const switchingFromPrunedRow = !isolate && catalogToWrite && currentGatewayModel && currentGatewayModel !== storedModel
     && managedModels.some((row) => codexModelRef(row?.slug) === currentGatewayModel && isUnverifiedCodexSignInRow(row))
     && !codexCatalogContainsModel(catalogToWrite, currentGatewayModel);
+  // Only carry permissions forward for an in-place refresh of the active catalog.
+  const pickerPermissions = referencesManagedCatalog && !isolate ? upgradeSnapshot : undefined;
   if (switchingFromPrunedRow) {
     // Keep the old pick until its replacement is pinned, and make the new pick
     // available before changing the pin.
     if (effectiveCatalogPath && !codexCatalogContainsModel(managedCatalog, storedModel)) {
       const replacement = catalogToWrite.models.find((row) => codexModelRef(row?.slug) === storedModel);
-      await writeCodexCatalogFile(catalogPath, { ...managedCatalog, models: [...managedModels, replacement] });
+      await writeCodexCatalogFile(catalogPath, { ...managedCatalog, models: [...managedModels, replacement] }, pickerPermissions);
     }
   } else if (catalogToWrite) {
-    await writeCodexCatalogFile(catalogPath, catalogToWrite);
+    await writeCodexCatalogFile(catalogPath, catalogToWrite, pickerPermissions);
   }
   await mkdir(path.dirname(configPath), { recursive: true });
   if (nextRaw !== originalRaw) {
     await writeCodexConfig(configPath, nextRaw, { mode: 0o600 });
   }
   if (switchingFromPrunedRow) {
-    await writeCodexCatalogFile(catalogPath, catalogToWrite);
+    await writeCodexCatalogFile(catalogPath, catalogToWrite, pickerPermissions);
   }
   if (!modelId && fireconnectManaged(doc) && doc.root.model_catalog_json && !nextCatalogPath) {
     console.log("Warning: Nexus removed model_catalog_json because it could not use that picker for the current Codex model.");
@@ -1188,6 +1299,7 @@ export async function enableCodexFireworks({
     catalogWritten,
     removedProviderKeys,
     unverifiedSelection,
+    ...(catalogWarning && { catalogWarning }),
     rateHook: Boolean(rateHook),
     rateHookStatus,
     rateHookInstalled,
@@ -1356,7 +1468,8 @@ export async function disableCodexFireworks({ configPath, dataDir, home = "", ca
 
   const stripped = await stripManagedRoutingFromConfig(configPath, snapshot.raw, doc, repaired, catalogPath);
   const currentSnapshot = stripped ? await readRawIfExists(configPath) : snapshot;
-  if (!snapshotReferencesFireworksCatalog(currentSnapshot.raw, catalogRef)) {
+  // A surviving custom reference gives us no ownership of the inactive file.
+  if (!readTomlDoc(currentSnapshot.raw).root.model_catalog_json) {
     await unlinkCatalogIfExists(catalogPath, configPath, home);
   }
   return stripped ? "stripped" : "noop";

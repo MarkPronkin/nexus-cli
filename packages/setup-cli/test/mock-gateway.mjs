@@ -46,6 +46,44 @@ const server = createServer((req, res) => {
     res.end();
     return;
   }
+  // Provider models the account can route: only for keys marked
+  // "thirdparty". "thirdparty-down" answers 503, a lookup with no answer.
+  if (/^\/v1\/accounts\/[^/]+\/thirdPartyModels(\?|$)/.test(req.url ?? "")) {
+    const auth = req.headers.authorization ?? "";
+    if (auth.includes("thirdparty-down")) {
+      res.writeHead(503);
+      res.end();
+      return;
+    }
+    if (auth.includes("thirdparty")) {
+      const row = (modelId, providerType, extra = {}) => ({
+        name: `accounts/acct-test/thirdPartyModels/tpm-${modelId}-${providerType}`,
+        modelId,
+        providerType,
+        aliases: [],
+        bound: true,
+        ...extra,
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        thirdPartyModels: [
+          row("claude-example-2", "PROVIDER_TYPE_ANTHROPIC", { vendor: "anthropic", displayName: "Claude Example 2", contextLength: 200_000 }),
+          row("claude-example-2", "PROVIDER_TYPE_BEDROCK", { vendor: "anthropic", displayName: "Claude Example 2", contextLength: 1_000_000 }),
+          row("claude-example-1", "PROVIDER_TYPE_ANTHROPIC", { vendor: "anthropic", displayName: "Claude Example 1", contextLength: 200_000 }),
+          row("claude-example-1[1m]", "PROVIDER_TYPE_ANTHROPIC", { vendor: "anthropic", contextLength: 1_000_000 }),
+          row("gpt-0-example", "PROVIDER_TYPE_OPENAI", { vendor: "openai", displayName: "GPT Example", contextLength: 400_000 }),
+          row("gemini-example-1", "PROVIDER_TYPE_VERTEX", { vendor: "google", contextLength: 1_000_000 }),
+          row("claude-example-unbound", "PROVIDER_TYPE_ANTHROPIC", { vendor: "anthropic", bound: false }),
+          row("gpt-0-unbound", "PROVIDER_TYPE_OPENAI", { vendor: "openai", bound: false }),
+          row("grok-example", "PROVIDER_TYPE_GROK", { vendor: "xai" }),
+        ],
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+    return;
+  }
   // Serverless catalog (flat format) — only for keys marked "cataloged", so
   // specs can choose between the online path (catalog registers) and the
   // default offline path (404 below → catalogUnavailable) per test key.

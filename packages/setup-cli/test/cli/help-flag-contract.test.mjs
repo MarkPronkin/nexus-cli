@@ -74,4 +74,11 @@ describe("harness help flag contract", () => {
     assert.equal(advertises(help, "anthropic-api-key"), false);
     assert.equal(advertises(help, "openai-api-key"), false);
   });
+
+  it("falls back to the top-level help for a topic that is only an inherited object key", () => {
+    const topLevel = helpTextFor("");
+    for (const topic of ["constructor", "toString", "__proto__"]) {
+      assert.equal(helpTextFor(topic), topLevel, topic);
+    }
+  });
 });

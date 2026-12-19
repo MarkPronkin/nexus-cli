@@ -43,12 +43,9 @@ export {
   isLegacyLiteralConfigRef,
 } from "./config-ref.mjs";
 
-/** Where Nexus users create API keys, and the default when the account kind isn't known. */
 export const NEXUS_KEYS_URL = "https://nexus.fireworks.ai/settings/api-keys";
-/** The same page on the Fireworks Platform, for known Platform accounts. */
 export const FIREWORKS_KEYS_URL = "https://app.fireworks.ai/settings/users/api-keys";
 
-/** An https URL from the environment, or null when unset or not https. */
 function httpsUrlFromEnv(value) {
   try {
     const url = new URL(String(value ?? "").trim());
@@ -59,11 +56,6 @@ function httpsUrlFromEnv(value) {
 }
 
 /**
- * The API-keys page for an account: known Platform accounts manage keys on
- * the Platform, everyone else (and an unknown account) on the Nexus site.
- * Platform accounts use the page of an https NEXUS_WEB_APP_URL when it is
- * set. Nexus and unknown accounts use an https NEXUS_KEYS_URL when it is set,
- * whatever the web app. Anything else keeps the production pages.
  * @param {"nexus"|"platform"|"unknown"|undefined} accountType
  * @param {NodeJS.ProcessEnv} [env]
  */
@@ -76,10 +68,6 @@ export function keysUrlFor(accountType, env = process.env) {
 }
 
 /**
- * A note for a sign-in against a non-production web app (an https
- * `webAppUrl` other than production) when `keysUrl` (NEXUS_KEYS_URL) isn't
- * an https URL: Nexus key links would otherwise point at production without saying so.
- * "" when there is nothing to say.
  * @param {string | undefined} webAppUrl
  * @param {string | undefined} keysUrl
  */
@@ -93,8 +81,6 @@ export function keysUrlOverrideNote(webAppUrl, keysUrl) {
 }
 
 /**
- * The API-keys page for the key stored on this machine. Reads the saved
- * account kind; never throws (Nexus on any error).
  * @param {string} home
  */
 export async function keysUrlForHome(home) {
@@ -106,9 +92,6 @@ export async function keysUrlForHome(home) {
 }
 
 /**
- * One-line recovery copy for a failed key verification, shared by every
- * key-entry path so `login` and `<harness> on` phrase the same failure the same
- * way.
  * @param {import("./verify-api-key.mjs").VerifyResult} result
  * @param {{ interactive?: boolean, keysUrl?: string }} [options]
  */
@@ -138,12 +121,6 @@ function assertFireworksKeyShape(key) {
 }
 
 /**
- * Shape-check then strict-verify a Fireworks key before it is stored or baked
- * into a harness config, throwing a friendly one-line error on failure. Shared
- * by `login --api-key`/`--with-token` so non-interactive sign-ins validate
- * identically (a typo or dead key fails fast with a clear message instead of
- * a 401 surfacing later inside the tool). Returns the VerifyResult
- * on success so callers can print the resolved identity.
  * @param {string} key
  * @returns {Promise<import("./verify-api-key.mjs").VerifyResult>}
  */
@@ -159,10 +136,8 @@ export async function assertFireworksKeyUsable(key) {
 const ON_KEY_VERIFY_TIMEOUT_MS = 5000;
 
 /**
- * Stop `<harness> on` before it bakes an env or saved key that the gateway
- * rejects (deleted, revoked or expired) into a harness config, where it would only
- * surface later as a 401 inside the tool. Only a definitive 401/403 stops the
- * command; offline or an unexpected status keeps `on` working without network.
+ * Only a definitive 401/403 stops the command; offline or an unexpected status
+ * keeps `on` working without network.
  * @param {string} key
  * @param {{ harnessId?: string }} [options]
  */
@@ -179,12 +154,8 @@ export async function assertResolvedKeyNotRejected(key, { harnessId = "" } = {})
 }
 
 /**
- * Static description of where each harness reads its Fireworks key from at
- * runtime. Entries WITHOUT a `storage` field are keychain-backed (their
- * storage is filled in dynamically from the detected backend); entries WITH a
- * `storage` field use the IDE's own Electron safeStorage. FireRouter is just a
- * model on each harness's normal provider, so it reads the key from the same
- * place as any other model.
+ * Entries without `storage` are keychain-backed: their storage is filled in
+ * from the detected backend.
  */
 const HARNESS_KEY_SOURCE = {
   claude: {
@@ -230,7 +201,6 @@ const HARNESS_KEY_SOURCE = {
 };
 
 /**
- * Short label for where a harness reads its Fireworks key at runtime.
  * @param {string} harnessId
  */
 function harnessKeySourceLabel(harnessId) {
@@ -238,8 +208,6 @@ function harnessKeySourceLabel(harnessId) {
 }
 
 /**
- * Key-source label for per-harness status when the harness is routed through
- * Fireworks (or, for IDE harnesses, any non-none provider).
  * @param {string} harnessId
  * @param {string} provider
  * @param {{ whenFireworks?: boolean, authMode?: string }} [options]
@@ -265,9 +233,8 @@ export function shouldInstallShellEnvHook(stored) {
 }
 
 /**
- * Refetch the model catalog cache for `apiKey`'s account (bounded, never
- * throws). The cache lives under the process HOME, so a `home` that isn't
- * it (an in-process caller pointing elsewhere) is left alone.
+ * The cache lives under the process HOME, so a `home` that isn't it is left
+ * alone.
  * @param {string} home
  * @param {string} apiKey
  */
@@ -286,17 +253,14 @@ export async function refreshCatalogCacheForHome(home, apiKey) {
  *   that compose their own success block collect them instead.
  */
 export async function persistApiKeyToKeychain(home, apiKey, options = {}) {
-  // Refuse early with a friendly, actionable error when no backend can store a
-  // key (e.g. HOME unset on headless Linux). `setSecret` readback-verifies the
-  // write below; this guard just gives a clearer message before the attempt.
   const backend = options.backend ?? await detectSecretBackend(home);
   if (backend.backend === "unavailable" && (isKeyStorageForcedNull() || !plaintextSecretStoreAvailable(home))) {
     throw new Error(cannotStoreKeyMessage(backend.error));
   }
   const trimmed = apiKey?.trim() ?? "";
-  // Idempotent: if the store already holds this key (e.g. login just stored
-  // it), skip the write+readback to avoid a duplicate keychain round-trip.
-  // An unmarked macOS item will be replaced, so do not unlock it to compare.
+  // Skip the write when the store already holds this key, to avoid a duplicate
+  // keychain round-trip. An unmarked macOS item will be replaced, so do not
+  // unlock it to compare.
   const existing = await getSecret(home, { migrateMacItems: false });
   // A read error means a key may exist that rollback cannot put back, so it must not delete.
   const previousUnreadable = existing === MAC_SECRET_UNREAD || (!existing && getLastSecretReadError() !== null);
@@ -313,29 +277,23 @@ export async function persistApiKeyToKeychain(home, apiKey, options = {}) {
     config = await readGlobalConfig(home);
     await writeGlobalConfig(home, {
       apiKey: FIREWORKS_API_KEY_KEYCHAIN_REF,
-      // Keep the reference and its account metadata in the same config write.
-      // Unknown replacements cannot inherit the previous credential's kind;
-      // ordinary idempotent config repair preserves known metadata.
+      // Unknown replacements cannot inherit the previous credential's kind.
       ...(options.accountType !== undefined || keyChanged
         ? { accountType: options.accountType ?? "unknown" } : {}),
       harnesses: config.harnesses,
     });
-    // The minted-key record describes the credential the browser flow stored.
-    // Record a new mint right after the store, before the slow catalog refresh,
-    // so an interrupted save still leaves `logout` able to revoke it. Once a
-    // path stores a DIFFERENT key, `logout` must not offer to revoke the old one
-    // on its behalf. Only clear on a real change — an idempotent re-store of the
-    // same key (config repair, repeated `login --api-key`) must keep the record
-    // so a still-held minted key stays revocable.
+    // Record a new mint before the slow catalog refresh, so an interrupted save
+    // still leaves `logout` able to revoke it. Clear only on a real change: an
+    // idempotent re-store must keep the record so a still-held minted key stays
+    // revocable.
     if (options.mintedKey) {
       await writeMintedKeyState(home, { ...options.mintedKey, apiKey: trimmed });
     } else if (keyChanged || await mintedRecordIsForAnotherKey(home, trimmed)) {
       await clearMintedKeyState(home);
     }
   } catch (error) {
-    // A key that isn't both referenced and recorded is undone locally, so the
-    // previous key and its minted record keep working. Only the minted
-    // caller revokes its new key; pasted keys belong to the user.
+    // Only the minted caller revokes its new key; pasted keys belong to the
+    // user.
     if (secretReplaced) await restorePreviousKey(home, previousUnreadable ? MAC_SECRET_UNREAD : existing, config);
     throw error;
   }
@@ -346,11 +304,9 @@ export async function persistApiKeyToKeychain(home, apiKey, options = {}) {
     expireCatalogCache(home);
     await refreshCatalogCacheForHome(home, trimmed);
   }
-  // Re-point router configs that bake the key as a literal — AFTER the store
-  // succeeds, so no config ever points at a key that failed to persist. Runs
-  // even when the stored key didn't change: the baked copies can be stale
-  // independently of the keychain (that staleness is the 401 this exists to
-  // fix), and the sync is a cheap no-op when everything already matches.
+  // After the store succeeds, so no config points at a key that failed to
+  // persist. Runs even when the stored key didn't change: baked copies can be
+  // stale independently of the keychain.
   const onNote = options.onNote ?? ((line) => console.log(line));
   const { notes, unconfirmed } = await syncBakedKeys(home, trimmed, {
     previousKey: previousUnreadable ? "" : existing ?? "",
@@ -398,7 +354,6 @@ export async function persistApiKeyFromFlag(home, apiKey, options = {}) {
 }
 
 /**
- * Resolve stored config ref to a key value.
  * @param {string} stored
  * @param {string} [home]
  * @param {{ fresh?: boolean }} [options]
@@ -407,10 +362,8 @@ export async function resolveStoredApiKeyValue(stored, home, { fresh = false } =
   if (!stored) {
     return "";
   }
-  // A stored {env:FIREWORKS_API_KEY} ref is dead — env is not a credential
-  // source anymore; fall through to the keychain so a secret sitting beside
-  // the legacy ref still resolves (upgrade reconciliation will rewrite the
-  // ref on the next migration pass).
+  // A stored {env:FIREWORKS_API_KEY} ref is dead: fall through to the keychain
+  // so a secret beside the legacy ref still resolves.
   if (isEnvConfigRef(stored)) {
     return tryReadKeychainSecret(home, { fresh });
   }
@@ -429,15 +382,9 @@ export async function resolveStoredApiKeyValue(stored, home, { fresh = false } =
  */
 
 /**
- * THE single precedence definition for the active Fireworks key, so every
- * caller resolves it the same way and can report which source won:
- *   1. an explicit `--api-key` flag,
- *   2. the stored credential (keychain / encrypted file / plaintext, via the
- *      `config.json` ref).
- * `FIREWORKS_API_KEY` is deliberately not a source — `nexus login` is the
- * only key entry, and env-injected keys are ignored.
- * `resolveFireworksApiKeyValue` returns just the value; callers that need to
- * tell the user which key is in effect use `.source` here.
+ * The single precedence definition, shared by every caller: an explicit
+ * `--api-key` flag, then the stored credential. `FIREWORKS_API_KEY` is
+ * deliberately not a source: `nexus login` is the only key entry.
  * @param {{ apiKey?: string, home?: string, fresh?: boolean }} args
  * @returns {Promise<FireworksKeyResolution>}
  */
@@ -468,11 +415,8 @@ export async function resolveFireworksKeyWithSource({
 }
 
 /**
- * Whether `resolveFireworksKeyWithSource` would find a key, answered without
- * reading the stored one: the keychain is only asked whether the item exists
- * (see `hasSecret`), so status-style callers that report presence don't cost
- * the user a keychain prompt. Same precedence and config refs as the resolver;
- * it doesn't migrate a legacy literal (the next real resolve does).
+ * Only asks whether the keychain item exists, so presence checks don't cost the
+ * user a keychain prompt.
  * @param {{ apiKey?: string, home?: string }} args
  * @returns {Promise<boolean>}
  */
@@ -510,13 +454,6 @@ export async function resolveFireworksApiKeyValue({
 }
 
 /**
- * Interactive last resort for `<harness> on`: when no Fireworks key resolves
- * anywhere, ask for one on the TTY instead of failing — the Fireworks
- * counterpart of firerouter-core's Anthropic-key prompt. Persists the entered
- * key to the keychain so the prompt only ever happens once. Returns "" (the
- * caller throws its usual error) on non-interactive stdin, a missing home, or
- * after too many blank/malformed attempts.
- *
  * @param {string} home
  * @param {{ input?: { isTTY?: boolean }, readSecretFn?: typeof readSecret, verifyApiKey?: typeof verifyFireworksApiKey }} [options] test seams
  */
@@ -556,10 +493,8 @@ export async function promptForFireworksApiKey(home, options = {}) {
 }
 
 /**
- * Last-resort keychain read: the stored Fireworks key (trimmed) or "". Shared
- * by `exportFireworksApiKey`, `resolveHarnessOnApiKey`'s fallback, and stored
- * key resolution so the keychain-read logic lives in one place. A leftover
- * Fire Pass key reads as missing, so callers fall through to `login`.
+ * The one keychain read shared by export, `on` and stored-key resolution. A
+ * leftover Fire Pass key reads as missing, so callers fall through to `login`.
  * @param {string} home
  * @param {{ fresh?: boolean }} [options]
  * @returns {Promise<string>}
@@ -576,14 +511,8 @@ export async function tryReadKeychainSecret(home, { fresh = false } = {}) {
 export { exportFireworksApiKey } from "./export-key.mjs";
 
 /**
- * The stored key is unreachable because the encrypted key store can't be
- * decrypted with the current master key: that error (with its recovery
- * steps), or null. Reads themselves stay non-throwing; commands that need
- * the key call this after resolving nothing, to explain the miss instead of
- * reporting that no key exists. The record survives unrelated successful
- * reads in the same command (plaintext, cache, macOS probe) and is cleared
- * only by decrypting or writing the encrypted store, so a command can't be
- * misled either way: see `getLastKeyStoreUndecryptableError`.
+ * Reads stay non-throwing; commands that need the key call this after
+ * resolving nothing, to explain the miss instead of reporting no key.
  * @returns {import("./secret-store.mjs").KeyStoreUndecryptableError | null}
  */
 export function keyStoreUnreadableError() {
@@ -591,9 +520,8 @@ export function keyStoreUnreadableError() {
 }
 
 /**
- * Stop a sign-in before it creates a key that could not be stored: refuses
- * with {@link keyStoreUnreadableError} when the encrypted key store can't be
- * decrypted. Any other probe failure is left for the store step to report.
+ * Stops a sign-in before it creates a key that could not be stored. Any other
+ * probe failure is left for the store step to report.
  * @param {string} home
  */
 export async function assertKeyStoreReadable(home) {
@@ -618,7 +546,6 @@ export async function keyStatusSummary(home) {
   const perHarness = [];
   for (const [id, src] of Object.entries(HARNESS_KEY_SOURCE)) {
     const enabled = config.harnesses[id]?.enabled === true;
-    // Keychain-backed harnesses are the ones without a static `storage`.
     const storage = src.storage
       ? src.storage
       : keychainPresent
@@ -632,9 +559,7 @@ export async function keyStatusSummary(home) {
     });
   }
 
-  // Don't surface a legacy literal key in `nexus status` output — mask it. Only
-  // refs ({env:…}, {keychain:…}) and "(unset)" are reported verbatim; the kind
-  // is derivable from configRef by the caller.
+  // Mask a legacy literal key: only refs and "(unset)" are reported verbatim.
   const rawRef = config.apiKey || "";
   const configRef = isKeychainConfigRef(rawRef) || isEnvConfigRef(rawRef)
     ? rawRef

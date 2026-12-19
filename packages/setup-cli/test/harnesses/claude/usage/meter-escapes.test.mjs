@@ -5,7 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import { runUsageMeter } from "../../../../lib/harnesses/claude/usage/meter.mjs";
-import { sanitize } from "../../../../lib/ui/sanitize.mjs";
+import { hasControlChars, sanitize, sanitizeSingleLine } from "../../../../lib/ui/sanitize.mjs";
 
 const ESC = String.fromCharCode(27);
 const BEL = String.fromCharCode(7);
@@ -82,8 +82,14 @@ describe("usage meter strips terminal escapes from prompt text", () => {
     assert.deepEqual(leaking, [], "escapes in message.model reached the terminal");
   });
 
-  it("exports sanitize for direct checks", () => {
+  it("exports sanitize, hasControlChars, and sanitizeSingleLine for direct checks", () => {
     assert.equal(sanitize(`x${ESC}[2Jy`), "xy");
+    assert.equal(hasControlChars("safe/path"), false);
+    assert.equal(hasControlChars(`bad${ESC}[2J`), true);
+    assert.equal(hasControlChars("bad\npath"), true);
+    assert.equal(hasControlChars("bad\tpath"), true);
+    assert.equal(hasControlChars(null), false);
+    assert.equal(sanitizeSingleLine(`a${ESC}[31m\r\nb\tc`), "a??b?c");
   });
 
   it("shows per-request cache hit % from cache_read tokens", async () => {

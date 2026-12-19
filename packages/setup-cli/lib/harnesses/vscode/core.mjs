@@ -10,6 +10,7 @@ import {
   isAutoModelId,
   isAutoInstantModelId,
   isFirerouterModelPattern,
+  isGemini4NeonModelId,
   isRetiredModelId,
   fullFireworksResourceId,
   normalizeModelId,
@@ -928,9 +929,9 @@ export function computeVscodeModels(existing, resolvedModel, catalogModelIds = [
   }
   // Shared list policy (lib/harness/catalog-refresh.mjs); this function only
   // translates ids to rows. Kept rows are re-rendered from fresh entries
-  // (display metadata drifts as the serverless catalog evolves) but keep
-  // their request headers — the write-time header merge updates telemetry on
-  // top of them. An unavailable catalog keeps rows verbatim, except that a
+  // (display metadata drifts as the serverless catalog evolves), preserving
+  // request headers only from Fireworks rows. Foreign Neon rows are always
+  // rebuilt. Without a catalog, other rows are kept verbatim, except that a
   // Fireworks gateway row with no `thinking` or `supportsReasoningEffort` key
   // gains it (an offline re-`on` must fix old installs too; see
   // backfillVscodeThinking and backfillVscodeReasoningEffort).
@@ -940,15 +941,18 @@ export function computeVscodeModels(existing, resolvedModel, catalogModelIds = [
     catalogAvailable,
     freshInstall: !existing,
     selectedId: shortFireworksModelRef(resolvedModel),
-    keepUnserved: (id) => isAutoModelId(id) && !isAutoInstantModelId(id),
+    keepUnserved: (id) => isGemini4NeonModelId(id) || (isAutoModelId(id) && !isAutoInstantModelId(id)),
   });
   return ids.map((id) => {
     const previous = byId.get(id);
+    if (previous && isGemini4NeonModelId(id) && !isVscodeFireworksRow(previous)) {
+      return buildModelEntry(id);
+    }
     if (previous && !catalogAvailable) {
       return backfillVscodeReasoningEffort(backfillVscodeThinking(previous));
     }
     const fresh = buildModelEntry(id);
-    if (previous?.requestHeaders) {
+    if (previous?.requestHeaders && isVscodeFireworksRow(previous)) {
       fresh.requestHeaders = previous.requestHeaders;
     }
     // An explicit `thinking` on the kept row is the user's choice (an opt-out

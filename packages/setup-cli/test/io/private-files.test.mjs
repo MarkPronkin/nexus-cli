@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { constants } from "node:fs";
+import fsSync, { constants } from "node:fs";
 import fs, { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -41,6 +41,37 @@ test("async temps are exclusively opened with private mode before writing", posi
     assert.equal(checked, true);
   } finally {
     mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("readPrivateFileIfExists with maxBytes rejects a large file and never reads past the limit, even if it grew after fstat", posix, async (t) => {
+  const root = path.join(home, ".nexus");
+  const file = path.join(root, "backup.json");
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  await writeFile(file, "x".repeat(300 * 1024), { mode: 0o600 });
+  assert.equal(readPrivateFileIfExists(file, { root, maxBytes: 400 * 1024 }).length, 300 * 1024);
+  assert.throws(() => readPrivateFileIfExists(file, { root, maxBytes: 1024 }), /larger than 1024 bytes/);
+
+  const realFstat = fsSync.fstatSync;
+  const realRead = fsSync.readSync;
+  let bytesRead = 0;
+  const fstat = t.mock.method(fsSync, "fstatSync", (...args) => {
+    const info = realFstat(...args);
+    return Object.assign(Object.create(Object.getPrototypeOf(info)), info, { size: 0 });
+  });
+  const read = t.mock.method(fsSync, "readSync", (...args) => {
+    const count = realRead(...args);
+    bytesRead += count;
+    return count;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => readPrivateFileIfExists(file, { root, maxBytes: 100 * 1024 }), /larger than 102400 bytes/);
+    assert.ok(bytesRead <= 100 * 1024 + 1, `read ${bytesRead} bytes`);
+  } finally {
+    fstat.mock.restore();
+    read.mock.restore();
     syncBuiltinESMExports();
   }
 });

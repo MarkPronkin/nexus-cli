@@ -9,7 +9,13 @@ import { removeUninstallPaths } from "../../system/windows-uninstall.mjs";
 import { assertWindowsUninstallSafe } from "../../system/windows-uninstall-processes.mjs";
 import {
   DEFAULT_DATA_DIR,
+  providerStatePath,
+  removeCustomClaudeCommands,
+  removeManagedClaudeCommands,
+  resolveDataDir,
+  userSettingsPath,
 } from "../../harnesses/claude/core.mjs";
+import { isWindowsUncPath, readSmallRegularJsonIfExists } from "../../io/safe-read.mjs";
 import {
   OPENCODE_DATA_RELATIVE_DIR,
 } from "../../harnesses/opencode/core.mjs";
@@ -50,6 +56,18 @@ import { codexRecoveryInventory, harnessCustomConfigs } from "../../keys/sync.mj
 import { HARNESS, HARNESS_COMMANDS } from "../../harness/id.mjs";
 import { runConfigureCommand } from "./configure.mjs";
 import { runAutoCommand } from "./auto.mjs";
+import { runFeedbackCommand } from "./feedback.mjs";
+import {
+  DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW,
+  DEFAULT_FEEDBACK_COOLDOWN_MINUTES,
+  DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK,
+  DEFAULT_FEEDBACK_MAX_TURNS,
+  DEFAULT_FEEDBACK_MIN_TURNS,
+  DEFAULT_RATE_TIP_INTERVAL_MINUTES,
+  FEEDBACK_MODE_SUMMARY,
+  MAX_FEEDBACK_COOLDOWN_MINUTES,
+  MIN_FEEDBACK_COOLDOWN_MINUTES,
+} from "../../ratings/feedback-mode.mjs";
 import { runHarnessesCommand } from "./harnesses.mjs";
 import { runGlobalModelListCommand } from "./model.mjs";
 import { compareVersions, printReleaseNotesAfterUpgrade } from "../../system/release-notes.mjs";
@@ -533,7 +551,7 @@ export function printHelp(topic = "") {
       "Your account's model restrictions always apply first.",
       "",
       optBlock("Options", [
-        ["--providers <list>", "Providers auto may route to, comma-separated (fireworks means models hosted on Fireworks; the only one supported today)."],
+        ["--providers <list>", "Providers auto may route to, comma-separated: fireworks (Fireworks-hosted models), vertex (Google Vertex AI)."],
         ["--reset", "Remove the extra filter and go back to the default."],
         ["--anthropic-api-key <key>", "Save an Anthropic key so auto can use Anthropic models. Sent from every harness that can carry it; run `nexus <harness>` again to apply."],
         ["--openai-api-key <key>", "Save an OpenAI key so auto can use OpenAI models. Same reach as above."],
@@ -541,6 +559,44 @@ export function printHelp(topic = "") {
         ["--json", "Machine-readable output."],
         OPT_HOME,
       ]),
+    ),
+    feedback: helpLines(
+      `Usage: ${CLI_NAME} feedback [on|off|status] [options]`,
+      "",
+      FEEDBACK_MODE_SUMMARY,
+      "Off by default. Manual /rate always works even while feedback mode is off.",
+      "",
+      cmdBlock("Commands", [
+        ["on", "Enable 1-keystroke /rate surveys in Claude Code."],
+        ["off", "Disable active rating surveys immediately."],
+        ["status", "Show current feedback mode state and window activity (default)."],
+      ]),
+      "",
+      optBlock("Options", [
+        ["--cooldown <minutes>", `Cooldown window in minutes after answering ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} ratings, ${MIN_FEEDBACK_COOLDOWN_MINUTES}-${MAX_FEEDBACK_COOLDOWN_MINUTES} (default ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}). Tunable with \`on\` or bare \`feedback\` while on.`],
+        ["--json", "Machine-readable output."],
+        OPT_HOME,
+      ]),
+      "",
+      cmdBlock("Anti-fatigue rules", [
+        ["Random turns", `Prompts every ${DEFAULT_FEEDBACK_MIN_TURNS}-${DEFAULT_FEEDBACK_MAX_TURNS} random completed turns on Nexus Auto sessions (1: Good, 2: Bad, 0: Dismiss).`],
+        ["Hourly cap", `No cooldown between prompts until you answer ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} within --cooldown minutes (default ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}); no daily cap.`],
+        ["Ignore backoff", `After ${DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK} ignored surveys in a row, pauses surveys for --cooldown minutes (resets immediately on /rate).`],
+        ["Hourly /rate tip", `All Nexus Auto sessions also show a dismiss-only /rate good|bad tip every ${DEFAULT_RATE_TIP_INTERVAL_MINUTES} minutes (silence with NEXUS_RATE_REMINDER=0).`],
+      ]),
+      "",
+      cmdBlock("Environment", [
+        ["NEXUS_FEEDBACK_COOLDOWN_MIN", `Override cooldown minutes (${MIN_FEEDBACK_COOLDOWN_MINUTES}-${MAX_FEEDBACK_COOLDOWN_MINUTES}) for this shell.`],
+        ["NEXUS_RATE_REMINDER=0", "Silence all feedback reminders for this shell."],
+        ["NEXUS_RATINGS=0", "Disable /rate and all feedback reminders for this shell."],
+      ]),
+      "",
+      "Examples:",
+      `  ${CLI_NAME} feedback on`,
+      `  ${CLI_NAME} feedback on --cooldown 30`,
+      `  ${CLI_NAME} feedback --cooldown 90`,
+      `  ${CLI_NAME} feedback status --json`,
+      `  ${CLI_NAME} feedback off`,
     ),
     demo: demoHelpText(CLI_NAME, { deprecatedTopLevel: true }),
     uninstall: helpLines(
@@ -558,7 +614,7 @@ export function printHelp(topic = "") {
   // Factory's CLI is `droid`, so `nexus droid help` shows Factory's help.
   harnessHelp.droid = harnessHelp.factory;
 
-  if (topic && harnessHelp[topic]) {
+  if (topic && Object.hasOwn(harnessHelp, topic)) {
     console.log(colorizeHelp(harnessHelp[topic]));
     return;
   }
@@ -587,6 +643,7 @@ export function printHelp(topic = "") {
       ["models", "Alias for model list."],
       ["configure", "Set the provider (Fireworks or Microsoft Foundry)."],
       ["auto", "Customize the auto router: providers, and Anthropic and OpenAI keys."],
+      ["feedback", "Opt-in /rate feedback reminders for Claude Code."],
       ["update", "Update Nexus CLI."],
       ["upgrade", "Alias for update."],
       ["uninstall", "Remove Nexus CLI."],
@@ -1184,6 +1241,7 @@ async function restoreHarness(ctx, home, harnessId, force, { quiet = false, over
     force,
     quiet,
     restoreAllVscodeProfiles: harnessId === HARNESS.VSCODE,
+    removeCustomClaudeCommands: harnessId === HARNESS.CLAUDE,
     removeCustomCodexRateHooks: harnessId === HARNESS.CODEX,
   };
   try {
@@ -1305,7 +1363,15 @@ async function customConfigsToRestore(ctx, home) {
   const leave = [];
   for (const entry of all) {
     if (!known.has(entry.harnessId) || entry.harnessId === HARNESS.DEEPSEEK || entry.harnessId === HARNESS.CODEX) continue;
+    if (Object.values(entry.overrides).some((value) => isWindowsUncPath(value))) {
+      leave.push({ ...entry, reason: "unc" });
+      continue;
+    }
     const restorable = CUSTOM_PATH_RESTORE_HARNESSES.has(entry.harnessId);
+    if (!restorable && await customConfigHasNonRegularFile(entry.overrides)) {
+      leave.push({ ...entry, reason: "non-regular" });
+      continue;
+    }
     // A deleted config reads as unrouted, but its backup may hold the only
     // copy of the original: `off` puts that back, or does nothing when there
     // is no backup, so a restorable harness's missing config goes to `off`.
@@ -1316,6 +1382,15 @@ async function customConfigsToRestore(ctx, home) {
   }
   const codex = await codexRecoveryInventory(home, harnesses.codex?.customPaths);
   return { restore, leave, codex };
+}
+
+async function customConfigHasNonRegularFile(overrides) {
+  for (const [key, value] of Object.entries(overrides)) {
+    if (key === "dataDir" || typeof value !== "string" || !value) continue;
+    const info = await stat(value).catch(() => null);
+    if (info && !info.isFile()) return true;
+  }
+  return false;
 }
 
 /** Whether a custom config's file is gone (a dangling link counts as gone). */
@@ -1349,12 +1424,25 @@ async function customConfigRouted(adapter, harnessCtx) {
 
 /** One line per custom config uninstall left alone, so its key isn't forgotten. */
 function printCustomConfigsLeft(leave) {
-  for (const { harnessId, overrides } of leave) {
+  for (const { harnessId, overrides, reason } of leave) {
     const where = printable(Object.values(overrides)[0]);
-    console.log(
-      `Note: ${getHarness(harnessId).label} at ${where} still points at Fireworks. `
-      + "Nexus left it as it is, so nothing you changed there is lost: remove the Fireworks settings from it yourself.",
-    );
+    const label = getHarness(harnessId).label;
+    if (reason === "unc") {
+      console.log(
+        `Note: ${label} at ${where} is a Windows network path, so Nexus did not inspect or restore it. `
+        + "Remove any Fireworks settings from it yourself.",
+      );
+    } else if (reason === "non-regular") {
+      console.log(
+        `Note: ${label} at ${where} is not a regular file, so Nexus did not inspect or restore it. `
+        + "Remove any Fireworks settings from it yourself.",
+      );
+    } else {
+      console.log(
+        `Note: ${label} at ${where} still points at Fireworks. `
+        + "Nexus left it as it is, so nothing you changed there is lost: remove the Fireworks settings from it yourself.",
+      );
+    }
   }
 }
 
@@ -1760,6 +1848,33 @@ export async function runUninstallCommand(ctx, { cleanupPaths = removeUninstallP
     }
   }
 
+  if (offErrors.length === 0 && !defaultIds.includes(HARNESS.CLAUDE)) {
+    const defaultSettingsPath = userSettingsPath(home);
+    const defaultDataDir = resolveDataDir({ home });
+    try {
+      const [defaultSettings, defaultState] = await Promise.all([
+        readSmallRegularJsonIfExists(defaultSettingsPath).catch((error) => (
+          error?.code === "EACCES" || error?.code === "EPERM" ? Promise.reject(error) : {}
+        )),
+        readSmallRegularJsonIfExists(providerStatePath(defaultDataDir)),
+      ]);
+      await removeManagedClaudeCommands(defaultSettingsPath, defaultSettings, {
+        home,
+        state: defaultState,
+        ignoreSharedSiblings: true,
+        recoveryCommand: "nexus uninstall",
+      });
+      await removeCustomClaudeCommands(home, {
+        defaultSettingsPath,
+        skipDefaultIfRouted: true,
+        recoveryCommand: "nexus uninstall",
+      });
+    } catch (error) {
+      const adapter = getHarness(HARNESS.CLAUDE);
+      offErrors.push({ harnessId: HARNESS.CLAUDE, label: adapter.label, message: error.message });
+    }
+  }
+
   // A harness that failed to restore is still routed through Fireworks, and
   // its backup under ~/.nexus/<id> is the only way back. Stop before any
   // destructive cleanup so the backup, the config and the CLI survive for a
@@ -1853,6 +1968,11 @@ export async function runGlobalCommand(parsed, { runUpgrade = runUpgradeCommand,
 
   if (command === "auto") {
     await runAutoCommand(ctx);
+    return;
+  }
+
+  if (command === "feedback") {
+    await runFeedbackCommand(ctx, parsed.feedbackSubcommand ?? "");
     return;
   }
 

@@ -187,9 +187,10 @@ describe("fireconnect status", () => {
       assert.match(result.stdout, new RegExp(`Key expires:\\s+${days.slice(0, 10)} \\(in (3|4) days\\)`));
       assert.doesNotMatch(result.stdout, /Run nexus login to replace it/);
 
-      const soon = new Date(Date.now() + day / 2).toISOString();
+      const soon = new Date(Date.now() + day / 4).toISOString();
       await record(soon);
       result = await runCli(["status"], { home, env: gatewayEnv });
+      assert.match(result.stdout, new RegExp(`Key expires:\\s+${soon.slice(0, 10)} \\(in 6 hours\\)`));
       assert.match(result.stdout, new RegExp(`This machine's API key expires on ${soon.slice(0, 10)}\\. Run nexus login to replace it\\.`));
 
       // A record for some other key says nothing about this one.

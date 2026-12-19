@@ -50,32 +50,16 @@ import { createSecretFallbackHandlers, warnStaleSecretCopy } from "./secret-fall
 export const SECRET_SERVICE = "FireworksAI";
 export const SECRET_ACCOUNT = "fireworks-api-key";
 
-/**
- * Nexus-controlled storage override. Maps to cross-keychain's
- * `TS_KEYRING_BACKEND` (or an explicit native id) so the same backend is used
- * in this process and in any spawned `nexus key export` child.
- *   - `file`    → encrypted file backend (sandboxes / CI / no keychain)
- *   - `keychain`→ force the native OS keychain (error if none detected)
- *   - `null`    → explicit no-op backend (testing refusal paths)
- *   - unset     → auto: native keychain if available, else encrypted file, else error
- */
-
-/** cross-keychain's own backend-selection env (upstream). */
 const CROSS_KEYCHAIN_BACKEND_ENV = "TS_KEYRING_BACKEND";
 
-/** Backend ids cross-keychain exposes. */
 const NATIVE_BACKEND_IDS = ["native-macos", "macos", "native-windows", "windows", "native-linux", "secret-service"];
 const MACOS_BACKEND_IDS = ["native-macos", "macos"];
 const FILE_BACKEND_ID = "file";
 const NULL_BACKEND_ID = "null";
 
 /**
- * In-process cache of secure-backend reads, so repeated getSecret/hasSecret
- * calls within a single command trigger at most ONE OS-keychain prompt. macOS
- * (and unsigned CLIs generally) prompt on every keychain item access, so a
- * command that resolves the key several times would otherwise prompt several
- * times. Keyed by resolved home + account. Populated on successful reads and on
- * writes; invalidated on delete and cleared in resetSecretStoreForTests.
+ * macOS prompts on every keychain item access, so reads are cached to prompt at
+ * most once per command.
  * @type {Map<string, string | null>}
  */
 const secureReadCache = new Map();
@@ -90,10 +74,8 @@ let memoryBackend = null;
 /** @type {string | null} */
 let memoryStoreHomeOverride = null;
 
-/** Whether *we* set TS_KEYRING_BACKEND, so we can clean it up in tests. */
 let weSetCrossKeychainBackendEnv = false;
 
-/** The original TS_KEYRING_BACKEND value before we overrode it (for test reset). */
 let originalCrossKeychainBackendEnv = undefined;
 
 /** @type {Promise<typeof import("cross-keychain") | null> | null} */
@@ -103,9 +85,6 @@ let keychainModulePromise = null;
 let keychainModule = null;
 
 /**
- * Resolve the HOME to use for the memory store. Tests pass an explicit home
- * (the temp dir) so the memory file is written to the test sandbox, not the
- * real user home. Production calls omit the param and fall back to process.env.HOME.
  * @param {string} [home]
  * @returns {string}
  */
@@ -117,8 +96,7 @@ function resolveHome(home) {
 }
 
 /**
- * True when an explicit `--home` (or caller home arg) differs from process HOME.
- * Secure backends otherwise read/write via process.env.HOME / XDG, which would
+ * Secure backends read/write via process.env.HOME / XDG, which would
  * cross-contaminate sandboxed `--home` trees with the real user profile.
  * @param {string} resolvedHome
  */
@@ -134,7 +112,6 @@ const homeScopedContext = new AsyncLocalStorage();
 const homeScopedQueue = { tail: Promise.resolve() };
 
 /**
- * Align HOME/XDG with a `--home` override for secure-backend ops only.
  * @template T
  * @param {string} resolvedHome
  * @param {() => T | Promise<T>} fn
@@ -290,18 +267,11 @@ async function ensureMemoryStoreLoaded(home, account = SECRET_ACCOUNT) {
   }
 }
 
-/**
- * Use an in-memory secret store (tests).
- */
 export function useMemorySecretStore() {
   memoryBackend = new Map();
   memoryStoreHomeOverride = null;
 }
 
-/**
- * Reset secret store backend selection (tests). Also resets cross-keychain's
- * internal backend cache so XDG/path changes between tests take effect.
- */
 export function resetSecretStoreForTests() {
   memoryBackend = null;
   memoryStoreHomeOverride = null;
@@ -313,7 +283,6 @@ export function resetSecretStoreForTests() {
   secureReadCache.clear();
   void clearKeyStorageCache();
   if (weSetCrossKeychainBackendEnv) {
-    // Restore the original (or delete if it was unset) so test isolation is clean.
     if (originalCrossKeychainBackendEnv === undefined) {
       delete process.env[CROSS_KEYCHAIN_BACKEND_ENV];
     } else {
@@ -357,11 +326,7 @@ async function memoryHas(account = SECRET_ACCOUNT) {
 }
 
 /**
- * Lazily import cross-keychain once per process. On first failure, attempts
- * `npm install` in packages/setup-cli (repairs global/checkouts missing deps)
- * unless `allowDepInstall` is false (read-only hot paths like `/rate` hooks).
- * Returns null if the module still cannot be loaded so callers can fall back
- * to the built-in encrypted-file store.
+ * `allowDepInstall` is false on read-only hot paths like `/rate` hooks.
  * @param {{ allowDepInstall?: boolean }} [options]
  * @returns {Promise<typeof import("cross-keychain") | null>}
  */
@@ -399,8 +364,6 @@ async function loadKeychainModuleAttempt(retried = false, { allowDepInstall = tr
 }
 
 /**
- * Use the built-in encrypted-file store when cross-keychain is unavailable
- * but HOME/XDG paths are writable (same on-disk layout as cross-keychain file).
  * @returns {boolean}
  */
 function useBuiltinFileFallback() {
@@ -556,12 +519,10 @@ async function storeSecretInSecureBackend(value, home, account = SECRET_ACCOUNT)
       throw friendlySecretError(error, home);
     }
 
-    // The readback verifies backends that can accept a write yet store nothing
-    // (a locked/null backend, or a read-only file). But a native OS keychain
-    // that accepted setPassword without throwing is authoritative, and
-    // re-reading the item triggers a SECOND OS prompt — so skip the readback
-    // there and trust the successful write. File/null backends still verify
-    // (their reads never prompt).
+    // Readback catches backends that accept a write yet store nothing
+    // (locked/null backend, read-only file). A native keychain write is
+    // authoritative and re-reading triggers a second OS prompt, so skip it
+    // there.
     if ((await secureBackendKind(home)) !== "keychain") {
       let readback = null;
       try {
@@ -582,8 +543,8 @@ async function storeSecretInSecureBackend(value, home, account = SECRET_ACCOUNT)
     }
     lastReadError = null;
     lastUndecryptableError = null;
-    // Prime the read cache with the value we just wrote so any later
-    // getSecret/hasSecret in this command needs no further keychain access.
+    // Prime the read cache so later reads in this command need no keychain
+    // access.
     secureReadCache.set(secureCacheKey(resolvedHome, account), trimmed);
   });
 }
@@ -610,9 +571,8 @@ async function readSecretFromSecureBackend(
 ) {
   const resolvedHome = resolveHome(home);
   const cacheKey = secureCacheKey(resolvedHome, account);
-  // Serve repeated reads in the same command from cache so we prompt the OS
-  // keychain at most once per (home, account). Only successful reads are cached
-  // (see below), so a transient read error never gets memoized as "no key".
+  // Only successful reads are cached, so a transient read error is never
+  // memoized as "no key".
   if (secureReadCache.has(cacheKey)) {
     lastReadError = null;
     return secureReadCache.get(cacheKey);
@@ -678,10 +638,8 @@ async function readSecretFromSecureBackend(
 }
 
 /**
- * Whether the macOS keychain holds the item, answered without reading its
- * data (see macKeychainItemExists). null whenever the key may live elsewhere —
- * the encrypted file, another OS's keychain, a backend picked by
- * TS_KEYRING_BACKEND — or the lookup can't answer; callers then read instead.
+ * null when the key may live elsewhere or the probe cannot answer; callers
+ * then read instead.
  * @param {string} resolvedHome
  * @returns {Promise<boolean | null>}
  */
@@ -760,8 +718,6 @@ async function deleteSecretFromSecureBackend(home, account = SECRET_ACCOUNT) {
 }
 
 /**
- * Write the storage cache, clearing a corrupt or stale entry on failure.
- *
  * @param {string} home
  * @param {"keychain" | "file" | "plaintext"} storage
  * @param {string} [reason]
@@ -787,9 +743,7 @@ async function persistKeyStorageCache(home, storage, reason = "", options = {}) 
 }
 
 /**
- * After a successful secure-backend write, align cache and plaintext without
- * undoing the secure store. Cleanup is best-effort and must not throw.
- *
+ * Cleanup is best-effort and must not throw.
  * @param {string} resolvedHome
  * @param {string} [home]
  */
@@ -843,8 +797,7 @@ function useMemoryStore() {
 }
 
 /**
- * The last error observed by a read-side op (getSecret/hasSecret), so
- * `detectSecretBackend` can distinguish "no key stored" from "backend broken".
+ * Lets `detectSecretBackend` distinguish "no key stored" from "backend broken".
  * @type {Error | null}
  */
 let lastReadError = null;
@@ -857,12 +810,8 @@ export function getLastSecretReadError() {
 }
 
 /**
- * The encrypted key store this process last failed to decrypt, or null. Unlike
- * `lastReadError`, which every successful read-side op resets (a plaintext
- * copy, a cache hit, a macOS item probe), this is cleared only when the
- * encrypted store itself is decrypted or written: a later success for another
- * purpose can't hide it from the command that needs to explain a missing key,
- * and a decryptable store can never leave it set.
+ * Unlike `lastReadError`, cleared only when the encrypted store itself is
+ * decrypted or written, so a later unrelated successful read can't hide it.
  * @type {import("./builtin-file-secret-store.mjs").KeyStoreUndecryptableError | null}
  */
 let lastUndecryptableError = null;
@@ -875,8 +824,6 @@ export function getLastKeyStoreUndecryptableError() {
 }
 
 /**
- * Resolve the data root cross-keychain's file backend writes to, mirroring its
- * XDG/HOME resolution. Returns "" when HOME is unavailable on a non-Windows OS.
  * @returns {string}
  */
 function keychainFileDataRoot() {
@@ -892,7 +839,6 @@ function keychainFileDataRoot() {
 }
 
 /**
- * Friendly label for a native backend id.
  * @param {string} id
  * @returns {string}
  */
@@ -904,7 +850,6 @@ function nativeBackendLabel(id) {
 }
 
 /**
- * Pick the highest-priority native backend id from a list of supported backends.
  * @param {{ id: string, priority?: number }[]} backends
  * @returns {string | null}
  */
@@ -918,12 +863,7 @@ function pickNativeBackendId(backends) {
 }
 
 /**
- * Apply Nexus's backend override to cross-keychain by setting the
- * upstream `TS_KEYCHAIN_BACKEND` env before cross-keychain initializes its
- * active backend. The Nexus override ALWAYS wins over a pre-existing
- * `TS_KEYRING_BACKEND` (the user set NEXUS_KEY_STORAGE explicitly).
- * Throws (friendly) for `keychain`
- * when no native backend is detected.
+ * The Nexus override always wins over a pre-existing `TS_KEYRING_BACKEND`.
  * @param {typeof import("cross-keychain")} keychain
  */
 async function ensureBackendEnv(keychain, { readOnly = false } = {}) {
@@ -964,9 +904,6 @@ async function ensureBackendEnv(keychain, { readOnly = false } = {}) {
 }
 
 /**
- * Set cross-keychain's backend-selection env, capturing the original value once
- * so {@link resetSecretStoreForTests} can restore it. The Nexus override
- * always wins over a pre-existing `TS_KEYRING_BACKEND`.
  * @param {string} id
  */
 function applyCrossKeychainBackend(id) {
@@ -978,7 +915,6 @@ function applyCrossKeychainBackend(id) {
 }
 
 /**
- * Translate a cross-keychain / filesystem error into a friendly, actionable message.
  * @param {unknown} error
  * @param {string} home
  * @returns {Error}
@@ -1039,13 +975,6 @@ function friendlySecretError(error, home) {
 }
 
 /**
- * Detect the active secret backend for reporting (no writes, no key material).
- * Mirrors cross-keychain's selection: Nexus override → native keychain →
- * encrypted file → unavailable.
- *
- * `home` is only used for the in-memory test store's path; the file/keychain
- * backend location comes from cross-keychain (XDG_DATA_HOME / os.homedir()).
- *
  * @param {string} [home]
  * @returns {Promise<{
  *   backend: "keychain" | "file" | "memory" | "plaintext" | "unavailable",
@@ -1252,9 +1181,9 @@ export async function getSecret(
 }
 
 /**
- * Strictly read-only secret lookup for hot paths like `/rate` hooks.
- * Never installs dependencies, mutates macOS Keychain ACLs, clears storage
- * caches, chmods credential files/directories, or creates encrypted-store key files.
+ * Strictly read-only for hot paths like `/rate` hooks: never installs
+ * dependencies, mutates macOS Keychain ACLs, clears storage caches, chmods
+ * credential files, or creates encrypted-store key files.
  * @param {string} [home]
  * @param {{ fresh?: boolean }} [options]
  * @returns {Promise<string | null | typeof MAC_SECRET_UNREAD>}
@@ -1269,10 +1198,6 @@ export async function getSecretReadOnly(home, { fresh = false } = {}) {
 }
 
 /**
- * Store a secret. Readback-verifies the write so a locked/null backend that
- * accepts the write but returns nothing is surfaced as an error, not a silent
- * empty key.
- *
  * @param {string} value
  * @param {string} [home]
  */
@@ -1392,10 +1317,8 @@ export async function deleteSecret(home) {
 }
 
 /**
- * Delete the encrypted-file copy of a key that reprobe just stored in the
- * keychain, but only once the key reads back without it. If it doesn't (the
- * write landed in that same file, or the keychain dropped it), restore the
- * copy and record the file again: the key is never left without a copy.
+ * The copy is removed only once the key reads back without it; otherwise it is
+ * restored, so the key is never left without a copy.
  * @param {string} resolvedHome
  * @param {string} key
  * @returns {Promise<boolean>} true when the copy was removed
@@ -1413,13 +1336,8 @@ export async function retireFileFallbackCopy(resolvedHome, key) {
 }
 
 /**
- * Clear the cached storage choice and try secure storage again. Used by
- * `nexus update` and `NEXUS_REPROBE_KEY_STORAGE=1`. When a key sits in the
- * plaintext or encrypted-file fallback, attempts to move it back to the
- * keychain (or, from plaintext, to the encrypted file). An encrypted store the
- * current master key cannot decrypt is never replaced by plaintext here; it
- * comes back as `keyStoreError` for the caller to report.
- *
+ * An encrypted store the current master key cannot decrypt is never replaced by
+ * plaintext here; it comes back as `keyStoreError`.
  * @param {string} [home]
  * @returns {Promise<{ migrated: boolean, movedFrom?: "plaintext" | "file" | null, backend: Awaited<ReturnType<typeof detectSecretBackend>>, keyStoreError?: import("./builtin-file-secret-store.mjs").KeyStoreUndecryptableError }>}
  */

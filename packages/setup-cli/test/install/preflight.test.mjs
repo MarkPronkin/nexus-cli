@@ -1112,6 +1112,21 @@ describe("install.sh names that belong to another program", { skip: GIT_BASH_SKI
     });
   });
 
+  it("goes ahead when only the Claude feedback state directory is in ~/.nexus", async () => {
+    await withHome(async (home) => {
+      await mkdir(path.join(home, ".fireconnect"));
+      await mkdir(path.join(home, ".nexus/claude"), { recursive: true });
+      await writeFile(path.join(home, ".nexus/claude/feedback-state.json"), "{\"ratedTimestamps\":[]}\n");
+      const result = await runCheck(home);
+      assert.equal(result.status, 0, result.stderr);
+
+      // Generic ownership: claude/ alongside an unrecognized file still stays foreign.
+      await writeFile(path.join(home, ".nexus/settings.ini"), "other=1\n");
+      const mixed = await runCheck(home);
+      assert.notEqual(mixed.status, 0);
+    });
+  });
+
   it("keeps the installer's owned list in step with the CLI's", async () => {
     const { NEXUS_OWNED_FILENAMES } = await import("../../lib/system/data-dir.mjs");
     const source = await readFile(INSTALL_PATH, "utf8");

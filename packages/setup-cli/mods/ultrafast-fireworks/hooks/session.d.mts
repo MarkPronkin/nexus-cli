@@ -6,7 +6,7 @@ export function afterBoostCheck(
   check: { status: { active: boolean, activatedAt?: number | null, expiresAt?: number | null, reason?: string }, entrypoint: unknown, model: unknown, now: number, fetchedAt?: number, demoRunning?: boolean },
 ): { record: BoostRecord, play: { reason?: string, expiresAt?: number | null } | null, key: string }
 export const MODEL_READ_TIMEOUT_MS: number
-export function sessionModel(read: () => unknown, options?: { timeoutMs?: number, after?: (ms: number, fn: () => void) => { cancel?(): void } | undefined, outcome?: { why?: string } }): Promise<string>
+export function sessionModel(read: (() => unknown) | undefined, options?: { timeoutMs?: number, after?: (ms: number, fn: () => void) => { cancel?(): void } | undefined, outcome?: { why?: string } }): Promise<string>
 export function confirmAutoModel(readModel: () => Promise<{ model: string, why: string }>): Promise<boolean>
 export function modelStatsLine(model: unknown, why?: unknown): string
 export function stopForModel(input: { playing: boolean, demo: boolean, model: unknown, why: unknown }): boolean

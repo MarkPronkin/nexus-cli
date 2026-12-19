@@ -107,6 +107,7 @@ describe("the banner mod's session steps", () => {
     // Each way of getting nothing says why.
     const never = () => ({ cancel() {} });
     for (const [read, clock, why] of [
+      [undefined, never, "unavailable"],
       [() => new Promise(() => {}), after, "timeout"],
       [async () => { throw new Error("no such API"); }, never, "error"],
       [async () => 42, never, "not-string"],

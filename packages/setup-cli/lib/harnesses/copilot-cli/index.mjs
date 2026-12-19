@@ -16,6 +16,7 @@ import {
   dropRetiredModelId,
   isAutoModelId,
   isAutoInstantModelId,
+  isGemini4NeonModelId,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import {
@@ -107,7 +108,7 @@ export default defineHarnessProfile({
       catalogAvailable,
       freshInstall: !initialized,
       selectedId: resolvedModel,
-      keepUnserved: (id) => isAutoModelId(id) && !isAutoInstantModelId(id),
+      keepUnserved: (id) => isGemini4NeonModelId(id) || (isAutoModelId(id) && !isAutoInstantModelId(id)),
     });
 
     await enableCopilotCli({

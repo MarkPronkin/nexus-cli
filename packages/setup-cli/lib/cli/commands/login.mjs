@@ -23,12 +23,13 @@ import {
   apiKeyFingerprint,
   clearMintedKeyState,
   formatExpiry,
+  keyExpired,
   keyExpiresSoon,
   readMintedKeyState,
   revokeMintedKey,
 } from "../../keys/mint-api-key.mjs";
 import {
-  savedAutoProviderKeyStatus,
+  autoProviderKeysToClear,
   unsetAutoProviderKeys,
 } from "../../keys/auto-provider-keys.mjs";
 import { accent, check, link, withSpinner } from "../../ui/term.mjs";
@@ -333,12 +334,13 @@ export async function runLoginCommand(ctx) {
   if (existing) {
     const result = await withSpinner("Checking your credentials…", () => verifyFireworksApiKey(existing));
     storedCheck = { key: existing, result };
-    if (result.ok || result.reason !== "rejected") {
+    const minted = await readMintedKeyState(home).catch(() => null);
+    const expiresAt = minted?.keyFingerprint === apiKeyFingerprint(existing) ? minted.expiresAt ?? "" : "";
+    const expired = !result.ok && keyExpired(expiresAt);
+    if (result.ok || (result.reason !== "rejected" && !expired)) {
       const who = result.ok ? identityLabel(result) : "";
       // When browser sign-in made this key, say when it expires, so a short-lived
       // key's date is visible well before its last-day warning.
-      const minted = await readMintedKeyState(home).catch(() => null);
-      const expiresAt = minted?.keyFingerprint === apiKeyFingerprint(existing) ? minted.expiresAt ?? "" : "";
       const expiring = Boolean(expiresAt) && keyExpiresSoon(expiresAt);
       const expiry = expiresAt && !expiring ? `key expires ${formatExpiry(expiresAt)}` : "";
       console.log(
@@ -368,6 +370,8 @@ export async function runLoginCommand(ctx) {
       }
       // The user asked for a new key: browser sign-in must not keep this one.
       replacing = true;
+    } else if (expired) {
+      console.log(`Your stored key expired ${formatExpiry(expiresAt)} — let's replace it.`);
     } else {
       console.log("Your stored key was rejected by the Fireworks API — let's replace it.");
     }
@@ -396,7 +400,8 @@ async function bakedKeyCopiesNote(home, harnesses, keyless = new Set(), platform
   const deepseekCommands = new Set();
   const resolvedHome = path.resolve(home);
   const customHome = !process.env.HOME || resolvedHome !== path.resolve(process.env.HOME);
-  const homeFlag = customHome ? `--home ${shellQuote(resolvedHome)} ` : "";
+  const quotedHome = customHome ? shellQuote(resolvedHome, { platform }) : "";
+  const homeFlag = customHome && quotedHome !== null ? `--home ${quotedHome} ` : "";
   const deepseekFallback = `${accent("nexus deepseek off")} (specify the original --config-path and, if used, --data-dir${customHome ? ", plus the original --home" : ""})`;
   const claimNotes = new Set();
   for (const overrides of deepseekRestoreOverrides(home, deepseekPaths, { includeAmbient: false })) {
@@ -457,6 +462,9 @@ export function localOnlyLine(keysUrl) {
  */
 function stillActiveWarning({ label, expiresAt, why = "" }, keysUrl) {
   const reason = why ? ` (${why})` : "";
+  if (keyExpired(expiresAt)) {
+    return `${label} expired on ${expiresAt.slice(0, 10)}${reason}; check ${keysUrl}`;
+  }
   return expiresAt
     ? `${label} stays active until ${expiresAt.slice(0, 10)}${reason}; revoke it at ${keysUrl}`
     : `${label} stays active until you revoke it${reason} at ${keysUrl}`;
@@ -550,6 +558,9 @@ export async function runLogoutCommand(ctx, {
       if (outcome.localOnly) {
         warnings.push(localOnlyLine(keysUrl));
       }
+      for (const problem of outcome.providerProblems ?? []) {
+        warnings.push(`A harness still holds a copy of a removed provider key. ${problem}`);
+      }
       return { ok: true, keyDeleted: outcome.keyRevoked, warnings };
     } catch (error) {
       return { ok: false, error: { code: step, message: error?.message ?? String(error) } };
@@ -633,7 +644,8 @@ export async function revokeThisMachinesKey({ minted, config, ctx, tty, onEvent 
  * @param {import("../../harness/types.mjs").HarnessContext} ctx
  * @param {{ tty?: boolean, confirm?: typeof promptYesNo, revokeKey?: typeof revokeThisMachinesKey, onClearing?: () => void }} [hooks]
  *   `onClearing` is called before local credentials are deleted.
- * @returns {Promise<{ signedOut: boolean, keyRevoked: boolean, revokeError?: string, leftActive?: { label: string, expiresAt?: string, why?: string }, localOnly?: boolean, providerKeysCleared: string[] }>}
+ * @returns {Promise<{ signedOut: boolean, keyRevoked: boolean, revokeError?: string, leftActive?: { label: string, expiresAt?: string, why?: string }, localOnly?: boolean, providerKeysCleared: string[], providerProblems?: string[] }>}
+ *   `providerProblems`: provider key copies a harness kept, and how to remove each.
  *   `leftActive`: nobody could be asked to approve the revoke (the key stays).
  *   `localOnly`: no record of creating the key here, so it was only removed here.
  */
@@ -666,8 +678,7 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
   const keyless = new Set([...(codexKeyless ? [HARNESS.CODEX] : []), ...(claudeKeyless ? [HARNESS.CLAUDE] : [])]);
   const { line: bakedLine, claimNotes } = await bakedKeyCopiesNote(home, config.harnesses ?? {}, keyless, ctx.platform);
 
-  const savedProviderKeys = savedAutoProviderKeyStatus(config);
-  const providersToClear = ["anthropic", "openai"].filter((provider) => savedProviderKeys[provider]);
+  const providersToClear = autoProviderKeysToClear(config);
   if (!hadSecret && !config.apiKey) {
     // This session may not see a keychain copy (over SSH, or locked): delete
     // it anyway, and fail if that couldn't be confirmed.
@@ -679,9 +690,13 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
       await writeGlobalConfig(home, { accountType: "unknown" });
     }
     clearCreditStandingCache(home);
+    let complete = true;
+    let problems = [];
     if (providersToClear.length) {
-      await unsetAutoProviderKeys(home, providersToClear);
-      console.log("Logged out — removed the saved provider keys from this machine.");
+      ({ complete, problems } = await unsetAutoProviderKeys(home, providersToClear, { any: true }));
+      console.log(complete
+        ? "Logged out — removed the saved provider keys from this machine."
+        : "Logged out — removed the saved provider keys from Nexus; a harness still holds a copy (see above).");
     } else {
       console.log("Not signed in — no stored credentials to clear.");
     }
@@ -692,7 +707,7 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
     if (envNote) {
       console.log(envNote);
     }
-    return { signedOut: false, keyRevoked: false, providerKeysCleared: providersToClear };
+    return { signedOut: false, keyRevoked: false, providerKeysCleared: providersToClear, ...(problems.length ? { providerProblems: problems } : {}) };
   }
 
   const minted = await readMintedKeyState(home);
@@ -703,8 +718,9 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
   if (minted) {
     let revokeLine;
     const label = minted.displayName || "the API key created by this machine";
+    const expired = keyExpired(minted.expiresAt);
     let shouldRevoke = ctx.revoke;
-    if (!ctx.revoke && tty) {
+    if (!ctx.revoke && tty && !expired) {
       console.log(`Browser sign-in created an API key for this machine (${accent(label)}).`);
       shouldRevoke = await confirm("Revoke it too? You approve it in the browser. It stops working everywhere it's used.");
     }
@@ -728,14 +744,21 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
         // (the desktop app) logs out anyway and reports it as a warning; at a
         // terminal the user may choose that too.
         console.log(`Couldn't revoke ${accent(label)}: ${revoked.failure}.`);
-        const logOutAnyway = ctx.json || (tty && await confirm(`Log out anyway? ${label} stays active until you revoke it at ${KEYS_URL}.`, { defaultYes: false }).catch(() => false));
+        const activeOrExpired = expired
+          ? `${label} expired ${formatExpiry(minted.expiresAt)}`
+          : `${label} stays active until you revoke it at ${KEYS_URL}`;
+        const logOutAnyway = ctx.json || (tty && await confirm(`Log out anyway? ${activeOrExpired}.`, { defaultYes: false }).catch(() => false));
         if (!logOutAnyway) {
           throw new Error(`Couldn't revoke ${label}: ${revoked.failure}. Your stored key and revoke record were kept. Try nexus logout --revoke again, or revoke it at ${KEYS_URL}.`);
         }
-        revokeLine = `Left ${accent(label)} active — revoke it at ${link(KEYS_URL)}`;
+        revokeLine = expired
+          ? `${accent(label)} expired ${formatExpiry(minted.expiresAt)} — check ${link(KEYS_URL)}`
+          : `Left ${accent(label)} active — revoke it at ${link(KEYS_URL)}`;
       }
     } else {
-      revokeLine = `Left ${accent(label)} active — revoke it anytime at ${link(KEYS_URL)}`;
+      revokeLine = expired
+        ? `${accent(label)} expired ${formatExpiry(minted.expiresAt)} — check ${link(KEYS_URL)}`
+        : `Left ${accent(label)} active — revoke it anytime at ${link(KEYS_URL)}`;
     }
     // Print it now: the record goes next, and a later step may still throw.
     console.log(revokeLine);
@@ -760,8 +783,9 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
   }
   // Saved Anthropic/OpenAI keys are credentials too: leaving them would let
   // the next account on this machine send (and be billed through) them.
+  let providerProblems = [];
   if (providersToClear.length) {
-    await unsetAutoProviderKeys(home, providersToClear);
+    ({ problems: providerProblems } = await unsetAutoProviderKeys(home, providersToClear, { any: true }));
   }
   console.log("Logged out — removed the stored key from this machine.");
   if (bakedLine) {
@@ -778,5 +802,6 @@ async function logout(home, ctx, { tty = stdin.isTTY, confirm = promptYesNo, rev
     ...(leftActive ? { leftActive } : {}),
     ...(minted ? {} : { localOnly: true }),
     providerKeysCleared: providersToClear,
+    ...(providerProblems.length ? { providerProblems } : {}),
   };
 }

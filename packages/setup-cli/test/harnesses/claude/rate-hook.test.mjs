@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, copyFile, mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import {
   MAX_REASON_BYTES,
   RATE_COMMAND_CONTENT,
+  RATE_COMMAND_FILE,
+  RATE_COMMAND_MARKER,
   claudeRateCommandPath,
   claudeRateHookCommand,
   executeClaudeRateHook,
@@ -24,6 +26,10 @@ import {
   withClaudeRateHook,
 } from "../../../lib/harnesses/claude/rate-hook.mjs";
 import {
+  installManagedClaudeCommandWithStatus,
+  removeManagedClaudeCommandInDir,
+} from "../../../lib/harnesses/claude/managed-command.mjs";
+import {
   disableFireworksProvider,
   enableFireworksProvider,
   providerBackupPath,
@@ -33,7 +39,9 @@ import {
 } from "../../../lib/harnesses/claude/core.mjs";
 import { FIREWORKS_BASE_URL } from "../../../lib/fireworks/model-id.mjs";
 import { writeMintedKeyState } from "../../../lib/keys/mint-api-key.mjs";
-import { isolatedProfileEnv, runFireconnect, seedServerlessCatalogCache, withTempHome, withTempHomeEnv } from "../../helpers.mjs";
+import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
+import { feedbackStatePath, readFeedbackState, recordClaudeActiveFeedbackNudge } from "../../../lib/ratings/feedback-store.mjs";
+import { isolatedProfileEnv, runFireconnect, seedServerlessCatalogCache, withMockVerifyGateway, withTempHome, withTempHomeEnv } from "../../helpers.mjs";
 
 const TEST_KEY = "fw_test_rate_key_0000000000000000";
 const OTHER_KEY = "fw_test_other_key_111111111111111";
@@ -86,21 +94,6 @@ async function withMockSignalsServer(handler, fn) {
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
-}
-
-async function withMockVerifyGateway(fn) {
-  return withMockSignalsServer((req, res) => {
-    if (req.url === "/verifyApiKey") {
-      res.writeHead(200, {
-        "x-fireworks-developer-email": "test@example.com",
-        "x-fireworks-account-id": ACCOUNT_ID,
-      });
-      res.end();
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  }, ({ baseUrl }) => fn(baseUrl));
 }
 
 describe("claude stateless /rate hook", () => {
@@ -278,7 +271,42 @@ describe("claude stateless /rate hook", () => {
         assert.equal(existsSync(otherRate), true);
         assert.equal(await readFile(otherRate, "utf8"), RATE_COMMAND_CONTENT);
       });
+
+      // Symlinked .claude directory pointing to another profile must never be
+      // written through or unlinked from.
+      await withTempHome("rate-cmd-settings-dir-symlink-", async (home) => {
+        const victimClaudeDir = path.join(home, "victim", ".claude");
+        const victimRate = path.join(victimClaudeDir, "commands", "rate.md");
+        await mkdir(path.dirname(victimRate), { recursive: true });
+        await writeFile(victimRate, RATE_COMMAND_CONTENT, { mode: 0o600 });
+
+        const evilDir = path.join(home, "evil");
+        await mkdir(evilDir, { recursive: true });
+        await symlink(victimClaudeDir, path.join(evilDir, ".claude"));
+        const evilSettings = path.join(evilDir, ".claude", "settings.json");
+
+        assert.equal(await installClaudeRateCommand(evilSettings), false);
+        assert.equal(await removeClaudeRateCommand(evilSettings), false);
+        assert.equal(existsSync(victimRate), true);
+        assert.equal(await readFile(victimRate, "utf8"), RATE_COMMAND_CONTENT);
+      });
     }
+
+    // Legacy custom --settings-path outside .claude still cleans <custom-dir>/commands/rate.md
+    // while preserving foreign user files.
+    await withTempHome("rate-cmd-legacy-custom-dir-", async (home) => {
+      const customSettings = path.join(home, "custom-profile", "settings.json");
+      const legacyRate = path.join(path.dirname(customSettings), "commands", "rate.md");
+      await mkdir(path.dirname(legacyRate), { recursive: true });
+      await writeFile(legacyRate, RATE_COMMAND_CONTENT, { mode: 0o600 });
+
+      assert.equal(await removeClaudeRateCommand(customSettings, { home }), true);
+      assert.equal(existsSync(legacyRate), false);
+
+      await writeFile(legacyRate, "# user-owned legacy rate\n", { mode: 0o600 });
+      assert.equal(await removeClaudeRateCommand(customSettings, { home }), false);
+      assert.equal(await readFile(legacyRate, "utf8"), "# user-owned legacy rate\n");
+    });
   });
 
   it("wires hook and rate.md on real claude on, removes rate.md before restore on off, and respects custom user /rate command", async () => {
@@ -334,6 +362,46 @@ describe("claude stateless /rate hook", () => {
       const enabled = JSON.parse(await readFile(settingsPath, "utf8"));
       assert.equal(hasNexusRateHook(enabled), false);
       assert.equal(await readFile(cmdPath, "utf8"), "# review code quality strictly\n");
+    });
+
+    // Preserves a user-owned legacy <custom>/commands/rate.md for `--settings-path <custom>/settings.json`
+    // and skips installing the Nexus /rate hook.
+    await withTempHome("rate-custom-legacy-user-cmd-", async (home) => {
+      seedServerlessCatalogCache(home, []);
+      const customSettings = path.join(home, "custom", "settings.json");
+      const legacyRatePath = path.join(path.dirname(customSettings), "commands", "rate.md");
+      await mkdir(path.dirname(legacyRatePath), { recursive: true });
+      await writeFile(legacyRatePath, "# custom profile rate command\n", { mode: 0o600 });
+
+      const isolatedEnv = { HOME: home, CLAUDE_CONFIG_DIR: "" };
+      assert.equal(await hasUserOwnedClaudeRateCommand(customSettings, { home, env: isolatedEnv }), true);
+
+      await withMockVerifyGateway(async (gatewayUrl) => {
+        const cliEnv = {
+          HOME: home,
+          CLAUDE_CONFIG_DIR: "",
+          NEXUS_GATEWAY_URL: gatewayUrl,
+          FIREWORKS_API_KEY: "",
+          ANTHROPIC_API_KEY: "",
+          ANTHROPIC_AUTH_TOKEN: "",
+        };
+        const login = await runFireconnect(["login", "--api-key", TEST_KEY], cliEnv);
+        assert.equal(login.code, 0, login.stderr);
+
+        const on = await runFireconnect(["claude", "on", "--settings-path", customSettings], cliEnv);
+        assert.equal(on.code, 0, on.stderr);
+        const enabled = JSON.parse(await readFile(customSettings, "utf8"));
+        assert.equal(hasNexusRateHook(enabled), false);
+        assert.equal(await readFile(legacyRatePath, "utf8"), "# custom profile rate command\n");
+        assert.equal(existsSync(claudeRateCommandPath(customSettings, { home, env: isolatedEnv })), false);
+        assert.equal(
+          await executeClaudeRateHook(
+            { prompt: "/rate good", session_id: "s-1" },
+            { home, settingsPath: customSettings, env: isolatedEnv },
+          ),
+          null,
+        );
+      });
     });
 
     // Legacy values-backup off strips only the managed hook, keeping siblings,
@@ -1293,6 +1361,324 @@ globalThis.fetch = (url, init) => {
         decision: "block",
         reason: "Could not read your Fireworks key from the macOS Keychain — run `nexus login` to re-save it.",
       });
+    });
+  });
+
+  it("records rated state and resets ignore backoff on successful /rate only when feedback mode is enabled", async () => {
+    await withTempHome("rate-feedback-state", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      await writeMintedKeyState(home, {
+        keyId: "key-fb-1",
+        userName: `accounts/${ACCOUNT_ID}/users/user-1`,
+        displayName: "nexus-test",
+        apiKey: TEST_KEY,
+      });
+      await recordClaudeActiveFeedbackNudge(home, { sessionId: "fb-rate-1" });
+      await recordClaudeActiveFeedbackNudge(home, { sessionId: "fb-rate-2" });
+      await recordClaudeActiveFeedbackNudge(home, { sessionId: "fb-rate-3" });
+      assert.equal((await readFeedbackState(home)).consecutiveIgnored, 3);
+
+      let failNext = true;
+      await withMockSignalsServer((_req, res) => {
+        if (failNext) {
+          failNext = false;
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "upstream failure" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ signals: [{ signalName: "user_rating" }, { signalName: "user_rating_reason" }] }));
+      }, async ({ baseUrl }) => {
+        const env = {
+          HOME: home,
+          NEXUS_GATEWAY_URL: baseUrl,
+          ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: ${TEST_KEY}`,
+        };
+
+        const failed = await executeClaudeRateHook(
+          { prompt: "/rate good", session_id: "fb-rate-3" },
+          { home, env, fetchFn: (u, o) => fetch(u, o) },
+        );
+        assert.equal(failed.decision, "block");
+        let state = await readFeedbackState(home);
+        assert.equal(state.sessions["fb-rate-3"]?.ratedAt ?? 0, 0);
+        assert.equal(state.consecutiveIgnored, 3);
+
+        const ok = await executeClaudeRateHook(
+          { prompt: "/rate good fast responses", session_id: "fb-rate-3" },
+          { home, env, fetchFn: (u, o) => fetch(u, o) },
+        );
+        assert.equal(ok.decision, "block");
+        assert.equal(ok.reason, "✓ Rating and feedback recorded ($0 tokens).");
+        state = await readFeedbackState(home);
+        assert.ok(state.sessions["fb-rate-3"]?.ratedAt > 0);
+        assert.equal(state.sessions["fb-rate-3"]?.grade, "good");
+        assert.equal(state.consecutiveIgnored, 0);
+        assert.equal(state.backoffUntil, 0);
+        assert.equal(state.ratedTimestamps.length, 1);
+      });
+    });
+  });
+
+  it("writes no feedback state when feedback mode is off", async () => {
+    await withTempHome("rate-feedback-disabled", async (home) => {
+      await writeMintedKeyState(home, {
+        keyId: "key-fb-off",
+        userName: `accounts/${ACCOUNT_ID}/users/user-1`,
+        displayName: "nexus-test",
+        apiKey: TEST_KEY,
+      });
+      await withMockSignalsServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ signals: [{ signalName: "user_rating" }] }));
+      }, async ({ baseUrl }) => {
+        const ok = await executeClaudeRateHook(
+          { prompt: "/rate good", session_id: "fb-off-1" },
+          {
+            home,
+            env: {
+              HOME: home,
+              NEXUS_GATEWAY_URL: baseUrl,
+              ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: ${TEST_KEY}`,
+            },
+            fetchFn: (u, o) => fetch(u, o),
+          },
+        );
+        assert.equal(ok.decision, "block");
+        assert.equal(ok.reason, "✓ Rating recorded ($0 tokens).");
+        assert.equal(existsSync(feedbackStatePath(home)), false);
+      });
+    });
+  });
+
+  it("skips writing feedback-state.json when NEXUS_TEST=1 even with feedback mode enabled", async () => {
+    await withTempHome("rate-feedback-nexus-test", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      await writeMintedKeyState(home, {
+        keyId: "key-fb-test",
+        userName: `accounts/${ACCOUNT_ID}/users/user-1`,
+        displayName: "nexus-test",
+        apiKey: TEST_KEY,
+      });
+      await withMockSignalsServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ signals: [{ signalName: "user_rating" }] }));
+      }, async ({ baseUrl }) => {
+        const ok = await executeClaudeRateHook(
+          { prompt: "/rate good", session_id: "fb-test-1" },
+          {
+            home,
+            env: {
+              HOME: home,
+              NEXUS_TEST: "1",
+              NEXUS_GATEWAY_URL: baseUrl,
+              ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: ${TEST_KEY}`,
+            },
+            fetchFn: (u, o) => fetch(u, o),
+          },
+        );
+        assert.equal(ok.decision, "block");
+        assert.equal(ok.reason, "✓ Rating recorded ($0 tokens).");
+        assert.equal(existsSync(feedbackStatePath(home)), false);
+      });
+    });
+  });
+
+  it("warns when feedback-state.json cannot be persisted (symlink path) while keeping rating submission", async () => {
+    if (process.platform === "win32") return;
+    await withTempHome("rate-feedback-symlink-state", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      await writeMintedKeyState(home, {
+        keyId: "key-fb-sym",
+        userName: `accounts/${ACCOUNT_ID}/users/user-1`,
+        displayName: "nexus-test",
+        apiKey: TEST_KEY,
+      });
+      const statePath = feedbackStatePath(home);
+      await mkdir(path.dirname(statePath), { recursive: true });
+      const decoy = path.join(home, ".nexus", "decoy-state.json");
+      await writeFile(decoy, JSON.stringify({ keep: true }), "utf8");
+      await symlink(decoy, statePath);
+
+      let submissions = 0;
+      await withMockSignalsServer((_req, res) => {
+        submissions += 1;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ signals: [{ signalName: "user_rating" }] }));
+      }, async ({ baseUrl }) => {
+        const ok = await executeClaudeRateHook(
+          { prompt: "/rate good", session_id: "fb-sym-1" },
+          {
+            home,
+            env: {
+              HOME: home,
+              NEXUS_GATEWAY_URL: baseUrl,
+              ANTHROPIC_CUSTOM_HEADERS: `X-Fireworks-Api-Key: ${TEST_KEY}`,
+            },
+            fetchFn: (u, o) => fetch(u, o),
+          },
+        );
+        assert.equal(submissions, 1);
+        assert.equal(ok.decision, "block");
+        assert.equal(
+          ok.reason,
+          "✓ Rating recorded ($0 tokens). Warning: could not update local feedback state.",
+        );
+        assert.equal(await readFile(decoy, "utf8"), JSON.stringify({ keep: true }));
+      });
+    });
+  });
+
+  it("pins /rate command directories, rejects group/world-writable dirs, and fails closed on symlink swaps", { skip: process.platform === "win32" }, async () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) {
+      return;
+    }
+    await withTempHome("rate-cmd-swap-and-perms-", async (home) => {
+      const settingsDir = path.join(home, ".claude");
+      const settingsPath = path.join(settingsDir, "settings.json");
+      const commandsDir = path.join(settingsDir, "commands");
+      const ratePath = path.join(commandsDir, RATE_COMMAND_FILE);
+      await mkdir(commandsDir, { recursive: true, mode: 0o700 });
+
+      // Group/world-writable commands dir rejected on install and surfaced as install-failed in enableFireworksProvider.
+      await chmod(commandsDir, 0o775);
+      try {
+        await assert.rejects(
+          () => installClaudeRateCommand(settingsPath, { home }),
+          /untrusted permissions or ownership/,
+        );
+        assert.equal(existsSync(ratePath), false);
+        const enabled = await enableFireworksProvider({
+          settingsPath,
+          dataDir: resolveDataDir({ home }),
+          home,
+          effectiveApiKey: TEST_KEY,
+          baseUrl: FIREWORKS_BASE_URL,
+          registerablePickerIds: ["accounts/fireworks/models/example-model"],
+        });
+        assert.equal(enabled.rateCommandInstallFailed, true);
+        assert.equal(enabled.retryCommandInstallFailed, true);
+        assert.equal(existsSync(ratePath), false);
+      } finally {
+        await chmod(commandsDir, 0o700);
+      }
+
+      // Mid-install symlink swap of commands/ fails closed without touching victim rate.md.
+      const victimDir = path.join(home, "victim-rate-dir");
+      const victimRate = path.join(victimDir, RATE_COMMAND_FILE);
+      const displacedDir = path.join(settingsDir, "commands-displaced");
+      await mkdir(victimDir, { recursive: true, mode: 0o700 });
+      await writeFile(victimRate, "# victim rate\n", { mode: 0o600 });
+
+      const swappedInstall = await installManagedClaudeCommandWithStatus(settingsPath, {
+        fileName: RATE_COMMAND_FILE,
+        markers: RATE_COMMAND_MARKER,
+        content: RATE_COMMAND_CONTENT,
+        home,
+        _onBeforeCommit: async () => {
+          await rename(commandsDir, displacedDir);
+          await symlink(victimDir, commandsDir);
+        },
+      });
+      assert.deepEqual(swappedInstall, { changed: false, managed: false });
+      assert.equal(await readFile(victimRate, "utf8"), "# victim rate\n");
+
+      // Mid-remove symlink swap of commands/ and rate.md fails closed without unlinking victim.
+      await rm(commandsDir);
+      await rename(displacedDir, commandsDir);
+      await writeFile(victimRate, RATE_COMMAND_CONTENT, { mode: 0o600 });
+      await writeFile(ratePath, RATE_COMMAND_CONTENT, { mode: 0o600 });
+
+      const swappedRemoveDir = await removeManagedClaudeCommandInDir(settingsDir, {
+        fileName: RATE_COMMAND_FILE,
+        markers: RATE_COMMAND_MARKER,
+        _onBeforeCommit: async () => {
+          await rename(commandsDir, displacedDir);
+          await symlink(victimDir, commandsDir);
+        },
+      });
+      assert.equal(swappedRemoveDir, false);
+      assert.equal(existsSync(victimRate), true);
+
+      await rm(commandsDir);
+      await rename(displacedDir, commandsDir);
+      const swappedRemoveFile = await removeManagedClaudeCommandInDir(settingsDir, {
+        fileName: RATE_COMMAND_FILE,
+        markers: RATE_COMMAND_MARKER,
+        _onBeforeCommit: async () => {
+          await rm(ratePath);
+          await symlink(victimRate, ratePath);
+        },
+      });
+      assert.equal(swappedRemoveFile, false);
+      assert.equal(existsSync(victimRate), true);
+    });
+  });
+
+  it("clears stale rateCommandPaths evidence when re-on sees a user-owned unreadable rate.md so off succeeds", { skip: process.platform === "win32" }, async () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) {
+      return;
+    }
+    await withTempHomeEnv("rate-stale-evidence-unreadable-", async (home) => {
+      seedServerlessCatalogCache(home, []);
+      const settingsPath = userSettingsPath(home);
+      const dataDir = resolveDataDir({ home });
+      const ratePath = claudeRateCommandPath(settingsPath, { home });
+      const unrelatedRatePath = path.join(home, "other-claude", "commands", RATE_COMMAND_FILE);
+      const originalRaw = `${JSON.stringify({ theme: "dark" }, null, 2)}\n`;
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      await writeFile(settingsPath, originalRaw, { mode: 0o600 });
+
+      // 1. Initial on installs managed rate.md and records rateCommandPaths.
+      await enableFireworksProvider({
+        settingsPath,
+        dataDir,
+        home,
+        effectiveApiKey: TEST_KEY,
+        baseUrl: FIREWORKS_BASE_URL,
+        registerablePickerIds: ["accounts/fireworks/models/example-model"],
+      });
+      assert.equal(hasNexusRateHook(JSON.parse(await readFile(settingsPath, "utf8"))), true);
+      const stateAfterFirstOn = JSON.parse(await readFile(providerStatePath(dataDir), "utf8"));
+      assert.deepEqual(stateAfterFirstOn.rateCommandPaths, [path.resolve(ratePath)]);
+
+      // Also seed an unrelated recorded path to verify only the current path is cleared.
+      await writeFile(
+        providerStatePath(dataDir),
+        `${JSON.stringify({ ...stateAfterFirstOn, rateCommandPaths: [path.resolve(ratePath), unrelatedRatePath] }, null, 2)}\n`,
+        { mode: 0o600 },
+      );
+
+      // 2. User replaces rate.md with a foreign unreadable command and re-runs on.
+      const foreignContent = "# user-owned private /rate command\n";
+      await writeFile(ratePath, foreignContent, { mode: 0o600 });
+      await chmod(ratePath, 0o000);
+      try {
+        await enableFireworksProvider({
+          settingsPath,
+          dataDir,
+          home,
+          effectiveApiKey: TEST_KEY,
+          baseUrl: FIREWORKS_BASE_URL,
+          registerablePickerIds: ["accounts/fireworks/models/example-model"],
+        });
+        const settingsAfterReOn = JSON.parse(await readFile(settingsPath, "utf8"));
+        assert.equal(hasNexusRateHook(settingsAfterReOn), false, "Nexus /rate hook must be omitted");
+        const stateAfterReOn = JSON.parse(await readFile(providerStatePath(dataDir), "utf8"));
+        assert.deepEqual(
+          stateAfterReOn.rateCommandPaths,
+          [unrelatedRatePath],
+          "stale current rate.md evidence must be cleared while retaining unrelated recorded paths",
+        );
+
+        // 3. Running off must succeed and restore settings while preserving the unreadable foreign rate.md.
+        await disableFireworksProvider({ settingsPath, dataDir, home, wasEnabled: true });
+        assert.equal(await readFile(settingsPath, "utf8"), originalRaw);
+        assert.equal(existsSync(ratePath), true);
+      } finally {
+        await chmod(ratePath, 0o600);
+      }
+      assert.equal(await readFile(ratePath, "utf8"), foreignContent);
     });
   });
 });

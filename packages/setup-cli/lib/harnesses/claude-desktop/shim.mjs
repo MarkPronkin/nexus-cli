@@ -25,7 +25,7 @@ import { readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
 // Only the pure leaf: the shim must not pull the CLI's full module graph.
-import { isCustomModelOffered, serverlessLineup, thirdPartyDir } from "./lineup.mjs";
+import { isCustomModelOffered, serverlessLineup, servedStaticLineup, signedCatalogPickerRows, thirdPartyDir } from "./lineup.mjs";
 import { autoCatalogEntry, autoCatalogEntryId, refreshServerlessCatalogCache } from "../../fireworks/models.mjs";
 import { isModelAccessDenial } from "../../fireworks/model-access.mjs";
 import {
@@ -199,8 +199,7 @@ function hopHeaders(connection) {
  * (the profile carries no inferenceModels), and name mapping uses the same
  * pairing, so a refreshed serverless cache shows up on the next request —
  * no `nexus claude-desktop on` re-run, no Desktop restart beyond the
- * app's own /v1/models poll. Cold caches fall back to the curated 3-model
- * map written at `on` time (shim-state.json).
+ * app's own /v1/models poll.
  */
 export function createLineupLoader({ modelsCachePath, catalogDir, fallback }) {
   let memo = null;
@@ -218,6 +217,13 @@ export function createLineupLoader({ modelsCachePath, catalogDir, fallback }) {
       if (memo?.key === key) return memo.value;
       const serverless = await readJson(modelsCachePath);
       const catalog = await readJson(path.join(catalogDir, "catalog.json"));
+      if (!signedCatalogPickerRows(catalog).length) {
+        // Desktop keeps sending its existing picker IDs while the catalog is unavailable.
+        const modelMap = memo?.value?.modelMap;
+        const value = modelMap ? { modelMap, models: [] } : fallback();
+        memo = { key, value };
+        return value;
+      }
       const entries = Array.isArray(serverless?.entries) ? serverless.entries
         : Array.isArray(serverless?.snapshot?.entries) ? serverless.snapshot.entries : [];
       // What the catalog actually lists, before `auto` is added below: saved
@@ -226,22 +232,21 @@ export function createLineupLoader({ modelsCachePath, catalogDir, fallback }) {
       // The on-disk snapshot omits the auto mixes (loadServerlessCatalog
       // synthesizes them in-process); add them so the shim matches the CLI.
       if (!entries.some((e) => autoCatalogEntryId(e))) entries.push(autoCatalogEntry());
-      const lineup = serverlessLineup(entries, catalog);
+      const custom = await readJson(manualModelsPath) ?? [];
+      const reservedNames = custom.map((m) => m.name);
+      const lineup = serverlessLineup(entries, catalog, reservedNames)
+        ?? servedStaticLineup(entries, reservedNames);
       // Custom models (on --model …) aren't in the lineup: merge their routes
       // into the live map so requests work between poller ticks too. The store
       // is durable (off-safe): manual-models.json.
-      if (lineup) {
-        const custom = await readJson(manualModelsPath) ?? [];
-        // Listed only while the catalog serves them (see isCustomModelOffered).
-        lineup.customs = custom.filter((m) => isCustomModelOffered(m, servedEntries));
-        for (const m of custom) {
-          if (lineup.customs.includes(m) && !lineup.models.some((e) => e.name === m.name)) {
-            lineup.models.push({ name: m.name, labelOverride: m.label, anthropicFamilyTier: m.tier, isFamilyDefault: false });
-          }
-          lineup.modelMap.models[m.name] = m.shortId;
+      lineup.customs = custom.filter((m) => isCustomModelOffered(m, servedEntries));
+      for (const m of custom) {
+        if (lineup.customs.includes(m) && !lineup.models.some((e) => e.name === m.name)) {
+          lineup.models.push({ name: m.name, labelOverride: m.label, anthropicFamilyTier: m.tier, isFamilyDefault: false });
         }
+        lineup.modelMap.models[m.name] = m.shortId;
       }
-      memo = { key, value: lineup ?? fallback() };
+      memo = { key, value: lineup };
       return memo.value;
     } catch {
       return fallback();

@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, beforeEach, describe, it, mock } from "node:test";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { patchDeepseekFireworksSettings } from "../../lib/harnesses/deepseek/core.mjs";
+import { opencodeDataDir } from "../../lib/harnesses/opencode/core.mjs";
 import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/lineup.mjs";
 
@@ -1250,6 +1251,13 @@ describe("web-app sign-in (redeem → key)", () => {
       assert.deepEqual(settle(signin, { previous: null }), { key: keyFor(1).key, keyId: "key-1", reused: false, notes: [] });
       assert.deepEqual(settle(signin, { otherSignIn: true }).notes,
         ["This machine's previous key (nexus-testhost) came from a Fireworks Platform or company SSO sign-in, which this sign-in can't delete, so it is still active — revoke it at https://keys.example.test"]);
+      const expiredOther = settle(signin, {
+        otherSignIn: true,
+        previous: { ...previous, expiresAt: "2020-01-05T00:00:00.000Z" },
+      });
+      assert.deepEqual(expiredOther.notes,
+        ["Replaced this machine's previous key (nexus-testhost), which expired on 2020-01-05."]);
+      assert.equal(expiredOther.previousKey, undefined, "expired previous key is not reported as kept");
       assert.equal(grpcCalls.length, 0, "settling never calls the control plane");
     });
   });
@@ -1614,6 +1622,25 @@ describe("web-app sign-in (redeem → key)", () => {
       assert.match(result.error.message, /still use the previous key: DeepSeek Harness\./);
       assert.deepEqual(events, ["token"]);
       assert.equal(JSON.parse(await readFile(path.join(home, ".nexus", "minted-key.json"), "utf8")).keyId, "key-1");
+    });
+  });
+
+  it("keeps the previous key and names an unreadable OpenCode backup, without suggesting removing it", async () => {
+    confirmMode = true;
+    await withTempHomeEnv("web-login-unreadable-opencode-backup", async (home) => {
+      const first = await runLogin(home, ["login", "--browser", "--json"]);
+      assert.equal(first.code, 0, first.stderr);
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      await writeFile(path.join(opencodeDataDir(home), "config-backup.0123456789abcdef.json"), "[]", { mode: 0o600 });
+      events = [];
+      const refused = await runLogin(home, ["login", "--browser", "--json", "--force"]);
+      assert.equal(refused.code, 1, refused.stderr);
+      const result = ndjson(refused.stdout).at(-1);
+      assert.equal(result.error.code, "refresh_unconfirmed");
+      assert.match(result.error.message, /still use the previous key: OpenCode\./);
+      assert.match(result.error.message, /An OpenCode backup in .+ \(config-backup\.0123456789abcdef\.json\) couldn't be read, so Nexus couldn't check the config it names\. Keep that backup/);
+      assert.doesNotMatch(result.error.message, /remov/);
+      assert.deepEqual(events, ["token"]);
     });
   });
 

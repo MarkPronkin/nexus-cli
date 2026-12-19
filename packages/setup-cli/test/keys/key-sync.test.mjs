@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { syncBakedKeysAfterStore } from "../../lib/keys/sync.mjs";
+import { syncBakedKeys, syncBakedKeysAfterStore } from "../../lib/keys/sync.mjs";
 import { piAuthPath } from "../../lib/harnesses/pi/core.mjs";
 import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
-import { opencodeConfigPath } from "../../lib/harnesses/opencode/core.mjs";
+import { OPENCODE_FIREWORKS_BASE_URL, opencodeConfigPath, opencodeDataDir } from "../../lib/harnesses/opencode/core.mjs";
+import { resolveOpencodeRateAuth } from "../../lib/harnesses/opencode/nexus-plugin/rate.mjs";
+import { mirrorOpencodeV2Providers } from "../../lib/harnesses/opencode/providers-v2.mjs";
+import { revokeReplacedKey } from "../../lib/auth/login/flows.mjs";
 import { writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { claudeDesktopDataDir } from "../../lib/harnesses/claude-desktop/core.mjs";
 import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/lineup.mjs";
@@ -149,6 +152,286 @@ describe("syncBakedKeysAfterStore", () => {
 
       // Idempotent: nothing to change on a second run.
       assert.deepEqual(await syncBakedKeysAfterStore(home, NEW_KEY), []);
+    });
+  });
+
+  for (const hasV2 of [false, true]) {
+    it(`confirms an already-current OpenCode config ${hasV2 ? "with" : "without"} a v2 mirror without rewriting it`, async () => {
+      await withTempHome("key-sync-opencode-current-", async (home) => {
+        await enableHarnessesForSync(home, ["opencode"]);
+        const configPath = opencodeConfigPath(home, "");
+        const options = { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: NEW_KEY };
+        await writeJsonFile(configPath, {
+          model: "nexus-fireworks/example-model",
+          provider: { "nexus-fireworks": { options } },
+          ...(hasV2 ? { providers: { "nexus-fireworks": { settings: options } } } : {}),
+        });
+        const before = await readFile(configPath, "utf8");
+
+        assert.deepEqual(await syncBakedKeys(home, ` ${NEW_KEY} `), { notes: [], unconfirmed: [] });
+        assert.equal(await readFile(configPath, "utf8"), before);
+      });
+    });
+  }
+
+  it("confirms an already-current OpenCode key at a model endpoint with a trailing slash", async () => {
+    await withTempHome("key-sync-opencode-model-slash-", async (home) => {
+      await enableHarnessesForSync(home, ["opencode"]);
+      const configPath = opencodeConfigPath(home, "");
+      const id = "nexus-fireworks";
+      const config = mirrorOpencodeV2Providers({
+        model: `${id}/example-model`,
+        provider: {
+          [id]: {
+            options: { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: NEW_KEY },
+            models: { "example-model": { provider: { api: `${OPENCODE_FIREWORKS_BASE_URL}/` } } },
+          },
+        },
+        providers: {},
+      }, [id]);
+      await writeJsonFile(configPath, config);
+      const before = await readFile(configPath, "utf8");
+
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY), { notes: [], unconfirmed: [] });
+      assert.equal(await readFile(configPath, "utf8"), before);
+    });
+  });
+
+  it("leaves OpenCode unconfirmed when a backup is too large to read, without reading it", async () => {
+    await withTempHome("key-sync-opencode-huge-backup-", async (home) => {
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      const handle = await open(path.join(opencodeDataDir(home), "config-backup.0123456789abcdef.json"), "w", 0o600);
+      await handle.truncate(65 * 1024 * 1024);
+      await handle.close();
+      await enableHarnessesForSync(home, ["opencode"]);
+      const { unconfirmed } = await syncBakedKeys(home, NEW_KEY);
+      const opencode = unconfirmed.filter((entry) => entry.label === "OpenCode");
+      assert.equal(opencode.length, 1, JSON.stringify(unconfirmed));
+      assert.match(opencode[0].hint, /^nexus opencode on --config-path for the config an unreadable backup in .+ names, once that backup can be read \(keep it: nexus opencode off restores from it\)$/);
+      assert.doesNotMatch(opencode[0].hint, /remov/);
+    });
+  });
+
+  it("leaves OpenCode unconfirmed when a backup holds JSON that isn't an object", async () => {
+    await withTempHome("key-sync-opencode-array-backup-", async (home) => {
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      await writeFile(path.join(opencodeDataDir(home), "config-backup.0123456789abcdef.json"), "[]", { mode: 0o600 });
+      const { unconfirmed } = await syncBakedKeys(home, NEW_KEY);
+      assert.ok(unconfirmed.some((entry) => entry.label === "OpenCode" && entry.why), JSON.stringify(unconfirmed));
+    });
+  });
+
+  it("does not confirm an already-current OpenCode key when the selected model overrides the endpoint", async () => {
+    await withTempHome("key-sync-opencode-model-endpoint-", async (home) => {
+      await enableHarnessesForSync(home, ["opencode"]);
+      const configPath = opencodeConfigPath(home, "");
+      const id = "nexus-fireworks";
+      const config = mirrorOpencodeV2Providers({
+        model: `${id}/example-model`,
+        provider: {
+          [id]: {
+            options: { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: NEW_KEY },
+            models: { "example-model": { provider: { api: "https://proxy.example.test/v1" } } },
+          },
+        },
+        providers: {},
+      }, [id]);
+      await writeJsonFile(configPath, config);
+      const before = await readFile(configPath, "utf8");
+
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY), {
+        notes: [],
+        unconfirmed: [{ label: "OpenCode", hint: "nexus opencode on" }],
+      });
+      assert.equal(await readFile(configPath, "utf8"), before);
+    });
+  });
+
+  it("does not confirm an OpenCode key while a v2-only Nexus provider still uses the previous key", async () => {
+    await withTempHome("key-sync-opencode-v2-only-", async (home) => {
+      await enableHarnessesForSync(home, ["opencode"]);
+      const configPath = opencodeConfigPath(home, "");
+      const previousKey = "fw_test_previous_key_000000000000";
+      const options = { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: NEW_KEY };
+      const config = {
+        model: "nexus-fireworks/example-model",
+        provider: { "nexus-fireworks": { options } },
+        providers: {
+          "nexus-fireworks": { settings: options },
+          "fireworks-ai": {
+            headers: { "HTTP-Referer": "nexus/v1.0.0" },
+            settings: { ...options, apiKey: previousKey },
+          },
+        },
+      };
+      await writeJsonFile(configPath, config);
+      const before = await readFile(configPath, "utf8");
+      const auth = await resolveOpencodeRateAuth({
+        pluginDir: path.join(path.dirname(configPath), "plugins", "fireworks-nexus"),
+        providerId: "fireworks-ai",
+        env: {},
+        read: (file) => path.basename(file) === "nexus-config.json"
+          ? JSON.stringify({ configFile: path.basename(configPath) })
+          : readFile(file, "utf8"),
+      });
+      assert.equal(auth.apiKey, previousKey);
+
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY, { previousKey }), {
+        notes: [],
+        unconfirmed: [{ label: "OpenCode", hint: "nexus opencode on" }],
+      });
+      assert.equal(await readFile(configPath, "utf8"), before);
+    });
+  });
+
+  it("does not confirm the selected legacy OpenCode provider while a v2-only nexus-fireworks entry holds the previous key", async () => {
+    await withTempHome("key-sync-opencode-v2-only-canonical-", async (home) => {
+      await enableHarnessesForSync(home, ["opencode"]);
+      const configPath = opencodeConfigPath(home, "");
+      const id = "fireworks-ai";
+      const previousKey = "fw_test_previous_key_000000000000";
+      const config = mirrorOpencodeV2Providers({
+        model: `${id}/example-model`,
+        provider: {
+          [id]: {
+            options: {
+              baseURL: OPENCODE_FIREWORKS_BASE_URL,
+              apiKey: NEW_KEY,
+              headers: { "HTTP-Referer": "nexus/v1.0.0" },
+            },
+          },
+        },
+        providers: {
+          "nexus-fireworks": { settings: { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: previousKey } },
+        },
+      }, [id]);
+      await writeJsonFile(configPath, config);
+      const before = await readFile(configPath, "utf8");
+
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY, { previousKey }), {
+        notes: [],
+        unconfirmed: [{ label: "OpenCode", hint: "nexus opencode on" }],
+      });
+      assert.equal(await readFile(configPath, "utf8"), before);
+    });
+  });
+
+  it("does not confirm an OpenCode key when the selected model still uses the previous key", async () => {
+    await withTempHome("key-sync-opencode-model-key-", async (home) => {
+      await enableHarnessesForSync(home, ["opencode"]);
+      const configPath = opencodeConfigPath(home, "");
+      const id = "nexus-fireworks";
+      const previousKey = "fw_test_previous_key_000000000000";
+      const config = mirrorOpencodeV2Providers({
+        model: `${id}/example-model`,
+        provider: {
+          [id]: {
+            options: { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: NEW_KEY },
+            models: { "example-model": { options: { apiKey: previousKey } } },
+          },
+        },
+        providers: {},
+      }, [id]);
+      await writeJsonFile(configPath, config);
+      const before = await readFile(configPath, "utf8");
+
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY, { previousKey }), {
+        notes: [],
+        unconfirmed: [{ label: "OpenCode", hint: "nexus opencode on" }],
+      });
+      assert.equal(await readFile(configPath, "utf8"), before);
+    });
+  });
+
+  it("does not confirm an OpenCode key while a legacy provider header still holds the previous key", async () => {
+    await withTempHome("key-sync-opencode-header-key-", async (home) => {
+      await enableHarnessesForSync(home, ["opencode"]);
+      const configPath = opencodeConfigPath(home, "");
+      const id = "nexus-fireworks";
+      const previousKey = "fw_test_previous_key_000000000000";
+      const config = mirrorOpencodeV2Providers({
+        model: `${id}/example-model`,
+        provider: {
+          [id]: {
+            options: {
+              baseURL: OPENCODE_FIREWORKS_BASE_URL,
+              apiKey: NEW_KEY,
+              headers: { "X-Fireworks-Api-Key": previousKey },
+            },
+          },
+        },
+        providers: {},
+      }, [id]);
+      await writeJsonFile(configPath, config);
+      const before = await readFile(configPath, "utf8");
+
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY, { previousKey }), {
+        notes: [],
+        unconfirmed: [{ label: "OpenCode", hint: "nexus opencode on" }],
+      });
+      assert.equal(await readFile(configPath, "utf8"), before);
+    });
+  });
+
+  for (const [label, row, selectModel] of [
+    ["a small model key", (apiKey) => ({ options: { apiKey } }), (id) => ({ small_model: `${id}/extra` })],
+    ["a selected model header", (apiKey) => ({ headers: { "X-Fireworks-Api-Key": apiKey } }), (id) => ({ model: `${id}/extra` })],
+    ["a model Authorization header with a Bearer key", (apiKey) => ({ headers: { Authorization: `Bearer ${apiKey}` } }), (id) => ({ model: `${id}/extra` })],
+  ]) {
+    it(`does not confirm an OpenCode key while ${label} still holds the previous key`, async () => {
+      await withTempHome("key-sync-opencode-model-credential-", async (home) => {
+        await enableHarnessesForSync(home, ["opencode"]);
+        const configPath = opencodeConfigPath(home, "");
+        const id = "nexus-fireworks";
+        const previousKey = "fw_test_previous_key_000000000000";
+        const config = mirrorOpencodeV2Providers({
+          model: `${id}/example-model`,
+          ...selectModel(id),
+          provider: {
+            [id]: {
+              options: { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: NEW_KEY },
+              models: { extra: row(previousKey) },
+            },
+          },
+          providers: {},
+        }, [id]);
+        await writeJsonFile(configPath, config);
+        const before = await readFile(configPath, "utf8");
+
+        assert.deepEqual(await syncBakedKeys(home, NEW_KEY, { previousKey }), {
+          notes: [],
+          unconfirmed: [{ label: "OpenCode", hint: "nexus opencode on" }],
+        });
+        assert.equal(await readFile(configPath, "utf8"), before);
+      });
+    });
+  }
+
+  it("keeps the previous key while the OpenCode v2 mirror still uses it", async () => {
+    await withTempHome("key-sync-opencode-stale-mirror-", async (home) => {
+      await enableHarnessesForSync(home, ["opencode"]);
+      const configPath = opencodeConfigPath(home, "");
+      const previousKey = "fw_test_previous_key_000000000000";
+      const options = { baseURL: OPENCODE_FIREWORKS_BASE_URL, apiKey: NEW_KEY };
+      await writeJsonFile(configPath, {
+        model: "nexus-fireworks/example-model",
+        provider: { "nexus-fireworks": { options } },
+        providers: { "nexus-fireworks": { settings: { ...options, apiKey: previousKey } } },
+      });
+      const before = await readFile(configPath, "utf8");
+
+      const { notes, unconfirmed } = await syncBakedKeys(home, NEW_KEY, { previousKey });
+      assert.deepEqual(notes, []);
+      assert.deepEqual(unconfirmed, [{ label: "OpenCode", hint: "nexus opencode on" }]);
+      assert.equal(await readFile(configPath, "utf8"), before);
+      let revoked = false;
+      const result = await revokeReplacedKey({ kind: "ours", keyId: "example-key", keysUrl: "https://example.test" }, {
+        idToken: "example-token",
+        newKeyWorks: true,
+        stillUsing: unconfirmed,
+      }, { revoke: async () => { revoked = true; return { ok: true }; } });
+      assert.equal(result.outcome, "kept");
+      assert.equal(revoked, false);
     });
   });
 

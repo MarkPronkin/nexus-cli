@@ -354,10 +354,11 @@ function printablePath(value) {
  * @returns {string}
  */
 function rerunHint(overrides) {
-  if (Object.values(overrides).some((value) => /[\u0000-\u001f\u007f-\u009f]/.test(value))) {
+  const hasControl = Object.values(overrides).some((value) => /[\u0000-\u001f\u007f-\u009f]/.test(value));
+  const flags = hasControl ? "" : pathOverrideFlags(overrides);
+  if (hasControl || (Object.keys(overrides).length > 0 && !flags)) {
     return "run `nexus vscode --vscode-path` with that file's path";
   }
-  const flags = pathOverrideFlags(overrides);
   return `run \`nexus vscode${flags ? ` ${flags}` : ""}\``;
 }
 

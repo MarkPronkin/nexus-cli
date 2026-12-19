@@ -978,9 +978,11 @@ describe("codex-catalog refreshCodexCatalogRows", () => {
     const snapshot = buildServerlessCatalogSnapshot(rows());
     const fresh = buildCodexCatalogFromSnapshot(snapshot, rows()).models;
     const auto = { slug: "auto", display_name: "Auto", context_window: 1048575 };
+    const neon = { slug: "gemini-4-neon", display_name: "Gemini 4 Neon" };
     const existing = [
       ...fresh.filter((entry) => entry.slug !== "glm-5p3"),
       auto,
+      neon,
       { slug: "retired-x", display_name: "Retired", context_window: 10 },
     ];
     const merged = refreshCodexCatalogRows(existing, snapshot, fresh);
@@ -988,6 +990,7 @@ describe("codex-catalog refreshCodexCatalogRows", () => {
     assert.ok(slugs.includes("glm-5p3"), "newly served row added");
     assert.ok(!slugs.includes("retired-x"), "delisted row pruned");
     assert.deepEqual(merged.find((entry) => entry.slug === "auto"), auto);
+    assert.deepEqual(merged.find((entry) => entry.slug === neon.slug), neon);
     assert.equal(slugs.length, new Set(slugs).size, "no duplicate rows");
   });
 

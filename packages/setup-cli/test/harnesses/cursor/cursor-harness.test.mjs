@@ -35,6 +35,7 @@ import {
   runFireconnect,
   seedKeychainConfig,
   withTempHome,
+  withTempHomeEnv,
 } from "../../helpers.mjs";
 import { decryptSecret } from "../../../lib/harnesses/vscode/safestorage.mjs";
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
@@ -717,6 +718,42 @@ describe("cursor harness integration", () => {
         "deepseek-v4-flash",
       );
       assert.ok(blob.aiSettings.userAddedModels.includes("deepseek-v4-flash"));
+    });
+  });
+
+  itIfSqlite("re-on keeps an explicit Neon pin missing from the catalog", async () => {
+    await withTempHomeEnv("cursor-reon-neon-", async (home) => {
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob());
+      await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+      const args = ["cursor", "on", "--db-path", dbPath, "--force"];
+      const opts = { home, env: { FIREWORKS_API_KEY: "" } };
+      const first = await runCli([...args, "--model", "gemini-4-neon"], opts);
+      assert.equal(first.code, 0, first.stderr);
+      const second = await runCli(args, opts);
+      assert.equal(second.code, 0, second.stderr);
+      assert.doesNotMatch(second.stdout, /isn't on Fireworks/);
+      const blob = readBlob(dbPath);
+      assert.equal(cursorCurrentModelId(blob, CURSOR_DEFAULT_MODE), "gemini-4-neon");
+      assert.ok(blob.aiSettings.fireconnectAddedModels.includes("gemini-4-neon"));
+    });
+  });
+
+  itIfSqlite("re-on keeps registered Neon when Cursor is no longer routed to Fireworks", async () => {
+    await withTempHomeEnv("cursor-neon-reconnect-", async (home) => {
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob());
+      await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+      const args = ["cursor", "on", "--db-path", dbPath, "--force"];
+      const opts = { home, env: { FIREWORKS_API_KEY: "" } };
+      const pin = "gemini-4-neon";
+      const first = await runCli([...args, "--model", pin], opts);
+      assert.equal(first.code, 0, first.stderr);
+      const blob = readBlob(dbPath);
+      writeCursorDb(dbPath, { ...blob, openAIBaseUrl: null, useOpenAIKey: false });
+      const second = await runCli(args, opts);
+      assert.equal(second.code, 0, second.stderr);
+      assert.ok(readBlob(dbPath).aiSettings.fireconnectAddedModels.includes(pin));
     });
   });
 

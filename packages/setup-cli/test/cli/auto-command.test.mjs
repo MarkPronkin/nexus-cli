@@ -30,6 +30,12 @@ import { engineOn } from "../../lib/harness/engine.mjs";
 import { withFireconnectRequestHeaders } from "../../lib/harnesses/vscode/request-headers.mjs";
 import { runFireconnect, withTempHome } from "../helpers.mjs";
 
+function stubGateway(t) {
+  t.mock.method(globalThis, "fetch", async (url) => new Response(null, {
+    status: new URL(url).pathname === "/verifyApiKey" ? 200 : 404,
+  }));
+}
+
 describe("auto providers (pure parsing/storage)", () => {
   it("parses fireworks and dedupes", () => {
     assert.deepEqual(parseAutoProviders(" fireworks ,fireworks"), ["fireworks"]);
@@ -40,6 +46,22 @@ describe("auto providers (pure parsing/storage)", () => {
     assert.throws(() => parseAutoProviders("acme"), /unknown provider: acme/);
     assert.throws(() => parseAutoProviders("fireworks,,acme"), /comma-separated list/);
     assert.throws(() => parseAutoProviders(""), /comma-separated list/);
+  });
+
+  it("parses and persists Vertex without widening provider scope", async () => {
+    assert.deepEqual(parseAutoProviders("Vertex,fireworks,vertex"), ["fireworks", "vertex"]);
+    assert.deepEqual(normalizeAutoProviders(["vertex", "junk"]), ["vertex"]);
+    await withTempHome("auto-vertex", async (home) => {
+      const set = await runFireconnect(["auto", "--providers", "vertex"], { HOME: home });
+      assert.equal(set.code, 0, set.stderr);
+      const status = await runFireconnect(["auto", "--json"], { HOME: home });
+      const { providers, fireworksOnly } = JSON.parse(status.stdout);
+      assert.deepEqual(providers, ["vertex"]);
+      assert.equal(fireworksOnly, false);
+      assert.deepEqual(nexusProvidersHeaders(providers), { [NEXUS_PROVIDERS_HEADER]: "vertex" });
+      const help = await runFireconnect(["auto", "--help"], { HOME: home });
+      assert.match(help.stdout, /vertex \(Google Vertex AI\)/);
+    });
   });
 
   it("normalizes stored values; unknown-only reads as empty, never unset", () => {
@@ -284,7 +306,8 @@ describe("x-nexus-providers on harness on", () => {
     });
   });
 
-  it("engine on merges the stored scope into both header channels", async () => {
+  it("engine on merges the stored scope into both header channels", async (t) => {
+    stubGateway(t);
     await withTempHome("auto-engine", async (home) => {
       let captured;
       const profile = {
@@ -308,6 +331,11 @@ describe("x-nexus-providers on harness on", () => {
       assert.equal(captured.byokHeaders[NEXUS_PROVIDERS_HEADER], "fireworks");
       assert.equal(captured.telemetryHeaders[NEXUS_PROVIDERS_HEADER], "fireworks");
 
+      await writeGlobalConfig(home, { auto: { providers: ["vertex"] } });
+      await engineOn(profile, ctx);
+      assert.equal(captured.byokHeaders[NEXUS_PROVIDERS_HEADER], "vertex");
+      assert.equal(captured.telemetryHeaders[NEXUS_PROVIDERS_HEADER], "vertex");
+
       await writeGlobalConfig(home, { auto: { providers: null } });
       await engineOn(profile, ctx);
       assert.equal(captured.byokHeaders[NEXUS_PROVIDERS_HEADER], undefined);
@@ -315,7 +343,8 @@ describe("x-nexus-providers on harness on", () => {
     });
   });
 
-  it("engine on warns when a stored scope can't apply in the harness", async () => {
+  it("engine on warns when a stored scope can't apply in the harness", async (t) => {
+    stubGateway(t);
     await withTempHome("auto-engine-unsupported-", async (home) => {
       const profile = {
         id: "cursor",

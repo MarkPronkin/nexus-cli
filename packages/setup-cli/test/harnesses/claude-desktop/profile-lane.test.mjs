@@ -8,18 +8,20 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import {
-  createAutoKeysLoader, createAutoProvidersLoader, createLegacyGatewayKeyLoader, createShimServer, isEntrypoint,
+  createAutoKeysLoader, createAutoProvidersLoader, createLegacyGatewayKeyLoader, createLineupLoader, createShimServer, isEntrypoint,
 } from "../../../lib/harnesses/claude-desktop/shim.mjs";
 import {
   detectConnectors, migrateSkillsPlugin, DEFAULT_MODEL_MAP, firstPartyDir, thirdPartyDir,
-  disableProfileLane, egressHosts, enableProfileLane, readProfileStatus, restartShim, shimNotReadyMessage, waitForShim,
+  customModelEntry, disableProfileLane, egressHosts, enableProfileLane, readProfileStatus, restartShim, shimNotReadyMessage, waitForShim,
   detectShimProfileId, readClaudeDesktopProfileKey, readProfileState, readWrittenProfiles,
-  syncReportLines,
+  shimStatePath, syncReportLines,
 } from "../../../lib/harnesses/claude-desktop/profile-lane.mjs";
 import { ensureShimSecret, readShimSecret, shimSecretPath } from "../../../lib/harnesses/claude-desktop/shim-auth.mjs";
 import { migrateClaudeDesktopEgressOnUpgrade } from "../../../lib/harnesses/claude-desktop/upgrade-migrations.mjs";
-import { CAN_SYMLINK, IS_WINDOWS, seedKeychainConfig, withoutEnvFireworksKey } from "../../helpers.mjs";
+import { CAN_SYMLINK, IS_WINDOWS, seedKeychainConfig, withoutEnvFireworksKey, withTempHomeEnv } from "../../helpers.mjs";
 import { isHarnessEnabled } from "../../../lib/config/global-config.mjs";
+import { GEMINI_4_NEON_MODEL_ID } from "../../../lib/fireworks/model-id.mjs";
+import { scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { listRoutedHarnessIds } from "../../../lib/harness/registry.mjs";
 import { HARNESS } from "../../../lib/harness/id.mjs";
 
@@ -34,6 +36,19 @@ const SYMLINKS = { skip: !CAN_SYMLINK && "creating symlinks needs Developer Mode
 async function tempHome() {
   const home = await mkdtemp(path.join(tmpdir(), "fc-profile-lane-"));
   return { home, cleanup: () => rm(home, { recursive: true, force: true }) };
+}
+
+function withTempDesktopHome(prefix, fn) {
+  return withTempHomeEnv(prefix, async (home) => {
+    const previous = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+    try {
+      return await fn(home);
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previous;
+    }
+  });
 }
 
 async function writeSession(home, deployment, account, name, servers) {
@@ -1132,6 +1147,71 @@ test("loadDesktopLineup: cold cache + offline offers only auto, never the whole 
   } finally { await cleanup(); }
 });
 
+test("loadDesktopLineup does not assign a reserved picker name in either lineup", async (t) => withTempHomeEnv("desktop-reserved-name-", async (home) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  const { loadDesktopLineup } = await import("../../../lib/harnesses/claude-desktop/profile-lane.mjs");
+  const name = "claude-sonnet-4-8";
+  const curatedName = "claude-sonnet-5-5";
+  const signedCatalogPath = path.join(home, "catalog.json");
+  const options = { apiKey: "test", signedCatalogPath, reservedNames: [name, curatedName] };
+  const cachePath = scopedCacheFilePath("catalog-cache.json");
+  await mkdir(path.dirname(cachePath), { recursive: true });
+  await writeFile(cachePath, JSON.stringify({
+    cachedAt: Date.now(), snapshot: { entries: [{ shortId: "glm-latest", displayName: "GLM" }] },
+  }));
+  const unreservedFallback = await loadDesktopLineup({ ...options, reservedNames: [] });
+  assert.ok(unreservedFallback.models.some((m) => m.name === curatedName));
+  const { full, models, modelMap } = await loadDesktopLineup(options);
+  assert.equal(full, false);
+  assert.ok(!models.some((m) => m.name === name));
+  assert.ok(!models.some((m) => m.name === curatedName));
+  assert.ok(!Object.hasOwn(modelMap.models, name));
+
+  const spareName = "claude-sonnet-4-6";
+  await writeFile(signedCatalogPath, JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [
+      { id: "claude-opus-4-8" }, { id: name }, { id: spareName },
+    ] }] } },
+  }));
+  const unreserved = await loadDesktopLineup({ ...options, reservedNames: [] });
+  assert.equal(unreserved.modelMap.models[name], "glm-latest");
+  const signed = await loadDesktopLineup(options);
+  assert.equal(signed.full, true);
+  assert.ok(!signed.models.some((m) => m.name === name));
+  assert.ok(!Object.hasOwn(signed.modelMap.models, name));
+  assert.equal(signed.modelMap.models[spareName], "glm-latest");
+}));
+
+test("Desktop keeps Auto and both saved pins when both static Auto IDs are reserved", DESKTOP_FLOW, (t) => withTempDesktopHome("desktop-auto-collision-", async (home) => {
+  assert.ok(thirdPartyDir(home).startsWith(home + path.sep));
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+  const dataDir = path.join(home, ".nexus", "claude-desktop");
+  await mkdir(dataDir, { recursive: true });
+  const manualPath = path.join(dataDir, "manual-models.json");
+  const name = "claude-opus-4-8";
+  const saved = [
+    { name, shortId: "gemini-4-neon", label: "Gemini 4 Neon", tier: "sonnet" },
+    { name: `anthropic/${name}`, shortId: "example-model", label: "Example Model", tier: "sonnet" },
+  ];
+  await writeFile(manualPath, JSON.stringify(saved));
+
+  await withoutEnvFireworksKey(() => enableProfileLane(home, { allowSystemChanges: false, log: () => {} }));
+
+  const { profileId } = await readProfileState(home);
+  const lib = path.join(thirdPartyDir(home), "configLibrary");
+  const profile = JSON.parse(await readFile(path.join(lib, `${profileId}.json`), "utf8"));
+  const state = JSON.parse(await readFile(shimStatePath(home), "utf8"));
+  const auto = profile.inferenceModels.find((m) => m.labelOverride === "Nexus Auto");
+  assert.ok(auto);
+  assert.equal(state.modelMap.models[auto.name], "auto");
+  for (const pin of saved) {
+    assert.equal(profile.inferenceModels.filter((m) => m.name === pin.name).length, 1);
+    assert.equal(state.modelMap.models[pin.name], pin.shortId);
+  }
+  assert.deepEqual(JSON.parse(await readFile(manualPath, "utf8")), saved);
+}));
+
 test("servedStaticLineup keeps only curated routes the served catalog lists", async () => {
   const { servedStaticLineup } = await import("../../../lib/harnesses/claude-desktop/lineup.mjs");
   const lineup = servedStaticLineup([{ shortId: "auto" }, { shortId: "glm-latest" }]);
@@ -1195,6 +1275,158 @@ test("egressHosts: the profile's own list, else the saved one, else every host",
   assert.deepEqual(egressHosts(null, ["example.com"]), ["example.com"]);
   assert.deepEqual(egressHosts({ coworkEgressAllowedHosts: ["a.example.com"] }, ["b.example.com"]), ["a.example.com"]);
 });
+
+test("Desktop reports a missing signed catalog when it cannot assign a Neon picker ID", DESKTOP_FLOW, (t) => withTempDesktopHome("desktop-neon-", async (home) => {
+  await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+  const signedCatalogFetch = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  await writeFile(path.join(home, ".nexus", "catalog-cache.json"), JSON.stringify({
+    snapshot: { entries: [{ id: "accounts/fireworks/routers/glm-latest", shortId: "glm-latest" }] },
+  }));
+  await withoutEnvFireworksKey(async () => {
+    await assert.rejects(enableProfileLane(home, {
+      allowSystemChanges: false, log: () => {}, model: "gemini-4-neon",
+    }), /Claude Desktop.s signed model catalog is unavailable/);
+  });
+  assert.ok(signedCatalogFetch.mock.calls.some(({ arguments: [url] }) => String(url).startsWith("https://downloads.claude.ai/")));
+}));
+
+test("Desktop reports an unavailable signed catalog when the cached selector is not an array", DESKTOP_FLOW, () => withTempDesktopHome("desktop-malformed-selector-", async (home) => {
+  const dir = path.join(home, ".nexus", "claude-desktop", "catalog");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: {} } },
+  }));
+  await assert.rejects(customModelEntry(home, GEMINI_4_NEON_MODEL_ID),
+    /Claude Desktop's signed model catalog is unavailable/);
+}));
+
+test("Desktop reports exhaustion when a new Neon pin cannot get a signed picker ID", DESKTOP_FLOW, () => withTempDesktopHome("desktop-neon-exhausted-", async (home) => {
+  const id = "claude-sonnet-4-8";
+  await assert.rejects(customModelEntry(home, GEMINI_4_NEON_MODEL_ID, {
+    catalogIds: [id],
+    usedNames: [id, `anthropic/${id}`],
+  }), /no free signed picker ID/i);
+}));
+
+test("Desktop reports exhaustion at enable when a saved pin occupies the last signed slot", DESKTOP_FLOW, (t) => withTempDesktopHome("desktop-signed-exhaustion-", async (home) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+  const root = path.join(home, ".nexus");
+  const desktopDir = path.join(root, "claude-desktop");
+  const catalogDir = path.join(desktopDir, "catalog");
+  const id = "claude-opus-4-8";
+  await mkdir(catalogDir, { recursive: true });
+  await writeFile(path.join(catalogDir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id }] }] } },
+  }));
+  const cachePath = scopedCacheFilePath("catalog-cache.json");
+  await mkdir(path.dirname(cachePath), { recursive: true });
+  await writeFile(cachePath, JSON.stringify({
+    cachedAt: Date.now(), snapshot: { entries: [{ id: "auto", shortId: "auto" }] },
+  }));
+  const pinPath = path.join(desktopDir, "manual-models.json");
+  const saved = [{ name: `anthropic/${id}`, shortId: "example-model", label: "Saved Model", tier: "opus" }];
+  await writeFile(pinPath, JSON.stringify(saved));
+  await withoutEnvFireworksKey(() => assert.rejects(enableProfileLane(home, {
+    allowSystemChanges: false, log: () => {}, model: GEMINI_4_NEON_MODEL_ID,
+  }), /no free signed picker ID/i));
+  assert.deepEqual(JSON.parse(await readFile(pinPath, "utf8")), saved);
+}));
+
+test("Desktop pairs exact Neon outside the catalog and offers it in the shim picker", DESKTOP_FLOW, (t) => withTempDesktopHome("desktop-neon-", async (home) => {
+  assert.ok(thirdPartyDir(home).startsWith(home + path.sep));
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  const root = path.join(home, ".nexus");
+  const catalogDir = path.join(root, "claude-desktop", "catalog");
+  const modelsCachePath = path.join(root, "catalog-cache.json");
+  await mkdir(catalogDir, { recursive: true });
+  await writeFile(path.join(catalogDir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [
+      { id: "claude-opus-4-8" }, { id: "claude-sonnet-4-8" },
+    ] }] } },
+  }));
+  await writeFile(modelsCachePath, JSON.stringify({
+    snapshot: { entries: [{ id: "auto", shortId: "auto" }] },
+  }));
+  const scopedCachePath = scopedCacheFilePath("catalog-cache.json");
+  await mkdir(path.dirname(scopedCachePath), { recursive: true });
+  await writeFile(scopedCachePath, JSON.stringify({
+    cachedAt: Date.now(), snapshot: { entries: [{ id: "auto", shortId: "auto" }] },
+  }));
+  await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+  const quiet = { allowSystemChanges: false, log: () => {} };
+  await withoutEnvFireworksKey(async () => {
+    await assert.rejects(enableProfileLane(home, { ...quiet, model: "gemini-4-neon-preview" }), /model list/i);
+    for (const model of ["foo/bar", "claude-default"]) {
+      await assert.rejects(enableProfileLane(home, { ...quiet, model }), /isn't in this account's model list/);
+    }
+    const result = await enableProfileLane(home, { ...quiet, model: "gemini-4-neon" });
+    assert.ok(result.models.includes("Gemini 4 Neon"));
+    const loadLineup = createLineupLoader({ modelsCachePath, catalogDir, fallback: () => null });
+    const lineup = await loadLineup();
+    const pickerRow = lineup.models.find((row) => row.labelOverride === "Gemini 4 Neon");
+    assert.ok(pickerRow);
+    assert.equal(lineup.modelMap.models[pickerRow.name], "gemini-4-neon");
+  });
+}));
+
+test("Desktop stores a qualified Neon pin with a bare route even when the cache uses a qualified ID", DESKTOP_FLOW, (t) => withTempDesktopHome("desktop-neon-qualified-", async (home) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+  const root = path.join(home, ".nexus");
+  const catalogDir = path.join(root, "claude-desktop", "catalog");
+  const qualified = "accounts/fireworks/models/gemini-4-neon";
+  await mkdir(catalogDir, { recursive: true });
+  await writeFile(path.join(catalogDir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-sonnet-4-8" }] }] } },
+  }));
+  await writeFile(path.join(root, "catalog-cache.json"), JSON.stringify({
+    snapshot: { entries: [{ id: qualified, shortId: qualified, displayName: "Gemini 4 Neon" }] },
+  }));
+  await withoutEnvFireworksKey(() => enableProfileLane(home, { model: `  ${qualified}  `, allowSystemChanges: false, log: () => {} }));
+  const [pin] = JSON.parse(await readFile(path.join(root, "claude-desktop", "manual-models.json"), "utf8"));
+  const state = JSON.parse(await readFile(shimStatePath(home), "utf8"));
+  assert.equal(pin.shortId, "gemini-4-neon");
+  assert.equal(state.modelMap.models[pin.name], "gemini-4-neon");
+}));
+
+for (const state of ["missing", "exhausted"]) {
+  test(`Desktop reuses a saved Neon picker ID when the signed catalog is ${state}`, DESKTOP_FLOW, (t) => withTempDesktopHome("desktop-neon-repeat-", async (home) => {
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+    await seedKeychainConfig(home, "fw_test_cataloged_key_12345");
+    const root = path.join(home, ".nexus");
+    const catalogDir = path.join(root, "claude-desktop", "catalog");
+    const signedPath = path.join(catalogDir, "catalog.json");
+    await mkdir(catalogDir, { recursive: true });
+    await writeFile(signedPath, JSON.stringify({
+      surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-sonnet-4-8" }] }] } },
+    }));
+    await writeFile(path.join(root, "catalog-cache.json"), JSON.stringify({
+      snapshot: { entries: [{ id: "auto", shortId: "auto" }] },
+    }));
+    const neon = GEMINI_4_NEON_MODEL_ID;
+    const pinPath = path.join(root, "claude-desktop", "manual-models.json");
+    const opts = { model: neon, allowSystemChanges: false, log: () => {} };
+    await withoutEnvFireworksKey(async () => {
+      await enableProfileLane(home, opts);
+      const pins = JSON.parse(await readFile(pinPath, "utf8"));
+      assert.equal(pins.length, 1);
+      if (state === "missing") {
+        await rm(signedPath);
+      } else {
+        const id = "claude-sonnet-4-8";
+        const spare = pins[0].name === id ? `anthropic/${id}` : id;
+        pins.push({ name: spare, shortId: "example-model", label: "Example Model", tier: "sonnet" });
+        await writeFile(pinPath, JSON.stringify(pins));
+      }
+      const result = await enableProfileLane(home, opts);
+      assert.ok(result.models.includes(pins[0].label));
+      assert.deepEqual(JSON.parse(await readFile(pinPath, "utf8")), pins);
+      const shim = JSON.parse(await readFile(shimStatePath(home), "utf8"));
+      assert.equal(shim.modelMap.models[pins[0].name], neon);
+    });
+  }));
+}
 
 test("a linked Desktop library survives enable and disable with its original profiles and entry links", { skip: process.platform === "win32" }, async () => {
   const { home, cleanup } = await tempHome();

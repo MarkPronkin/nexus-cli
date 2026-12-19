@@ -82,6 +82,61 @@ async function on(paths, extra = {}) {
 }
 
 describe("Factory Droid core", () => {
+  it("uses the bare Neon ID in the pinned model row", async () => {
+    await withTempHomeEnv("droid-neon", async (home) => {
+      const paths = await seed(home);
+      const modelId = "gemini-4-neon";
+      const first = await on(paths, { modelId, catalogModelIds: [], catalogAvailable: false });
+      assert.equal(first.model, modelId);
+      const config = await readSettings(paths.settingsPath);
+      const row = nexusRows(config).find((row) => row.id === config.model);
+      assert.equal(row.model, modelId);
+      assert.equal(row.noImageSupport, false);
+
+      row.model = `accounts/fireworks/models/${modelId}`;
+      await writeFile(paths.settingsPath, JSON.stringify(config));
+      await on(paths, { catalogModelIds: [], catalogAvailable: false });
+      const migrated = await readSettings(paths.settingsPath);
+      assert.deepEqual(nexusRows(migrated).map((entry) => entry.model), [modelId]);
+    });
+  });
+
+  it("keeps the Neon picker row when re-enabling with a catalog that omits it", async () => {
+    await withTempHomeEnv("droid-neon-picker", async (home) => {
+      const paths = await seed(home);
+      const modelId = "gemini-4-neon";
+      await on(paths, { modelId });
+      const selected = CATALOG[2];
+      await on(paths, { modelId: selected });
+      const config = await readSettings(paths.settingsPath);
+      assert.equal(config.model, droidRowId(selected));
+      assert.ok(nexusRows(config).some((row) => row.model === modelId));
+    });
+  });
+
+  it("does not move foreign headers to a rebuilt Neon picker row", async () => {
+    await withTempHomeEnv("droid-neon-foreign", async (home) => {
+      const paths = await seed(home);
+      const modelId = "gemini-4-neon";
+      await on(paths, { modelId });
+      const config = await readSettings(paths.settingsPath);
+      const row = nexusRows(config).find((entry) => entry.model === modelId);
+      const nexusBaseUrl = row.baseUrl;
+      row.baseUrl = "https://foreign.example/v1";
+      row.extraHeaders = { Authorization: "Bearer example-foreign-key" };
+      config.model = droidRowId(CATALOG[2]);
+      await writeFile(paths.settingsPath, JSON.stringify(config));
+
+      await on(paths);
+
+      const next = await readSettings(paths.settingsPath);
+      assert.equal(next.model, config.model);
+      const rebuilt = nexusRows(next).find((entry) => entry.model === modelId);
+      assert.equal(rebuilt.baseUrl, nexusBaseUrl);
+      assert.deepEqual(rebuilt.extraHeaders, TELEMETRY);
+    });
+  });
+
   it("on adds a row per served model and selects Nexus Auto, keeping user rows and keys; off restores bytes", async () => {
     await withTempHomeEnv("droid-core", async (home) => {
       const paths = await seed(home);
@@ -712,4 +767,3 @@ describe("nexus factory CLI", () => {
     });
   });
 });
-

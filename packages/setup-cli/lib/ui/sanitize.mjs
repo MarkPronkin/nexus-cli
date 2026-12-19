@@ -3,6 +3,19 @@
  * writing it to a TTY (session titles, prompts, model ids, etc.).
  */
 
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const CONTROL_CHARS_GLOBAL_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/**
+ * True when `text` contains any ASCII or C1 control character (including
+ * escapes, tabs, and line breaks).
+ * @param {unknown} text
+ * @returns {boolean}
+ */
+export function hasControlChars(text) {
+  return typeof text === "string" && CONTROL_CHARS_RE.test(text);
+}
+
 /**
  * @param {unknown} text
  * @returns {string}
@@ -29,4 +42,15 @@ export const LABEL_MAX = 120;
 export function sanitizeInline(text, maxLength = Infinity) {
   const clean = sanitize(text).replace(/\s+/g, " ").trim();
   return clean.length > maxLength ? clean.slice(0, maxLength).trimEnd() : clean;
+}
+
+/**
+ * Strip terminal escapes and replace any remaining control characters
+ * (including tabs and line breaks) so untrusted text stays on one TTY line.
+ * @param {unknown} text
+ * @param {string} [replacement]
+ * @returns {string}
+ */
+export function sanitizeSingleLine(text, replacement = "?") {
+  return sanitize(text).replace(CONTROL_CHARS_GLOBAL_RE, replacement);
 }

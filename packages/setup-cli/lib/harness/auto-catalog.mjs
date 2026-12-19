@@ -12,7 +12,7 @@ import {
   cursorPathsFor,
 } from "./context.mjs";
 import { HARNESS, HARNESSES } from "./id.mjs";
-import { readJsonIfExists, writeJson } from "../io/json.mjs";
+import { readJsonIfExists } from "../io/json.mjs";
 import { writeFileAtomic } from "../io/atomic-write.mjs";
 import { shortFireworksModelRef } from "../fireworks/model-id.mjs";
 import { buildFireconnectTelemetryHeaders } from "../telemetry/request-headers.mjs";
@@ -38,9 +38,11 @@ import {
 } from "../harnesses/cursor/core.mjs";
 import { applyCursorWrites, isCursorRunning } from "../harnesses/cursor/sqlite.mjs";
 import {
-  codexActiveCatalogPath,
+  codexCatalogWarning,
   codexConfigPath,
   nexusOwnsCodexFireworks,
+  readCodexUpgradeCatalog,
+  writeCodexCatalogFile,
 } from "../harnesses/codex/core.mjs";
 import { parseToml } from "../harnesses/codex/toml.mjs";
 import {
@@ -80,8 +82,8 @@ import { withFireconnectRequestHeaders } from "../harnesses/vscode/request-heade
  *
  * @param {string} harnessId one of {@link HARNESSES}
  * @param {string} home
- * @param {object} [opts] `{ isRunning }` override for the running-IDE guard;
- *   primarily a test seam — production callers pass nothing.
+ * @param {{ isRunning?: () => boolean, onWarning?: (note: string) => void }} [opts]
+ *   Override the running-IDE guard or collect catalog warnings as upgrade notes.
  * @returns {Promise<boolean>} true when that harness's catalog was updated
  */
 export async function ensureAutoCatalogEntry(harnessId, home, opts = {}) {
@@ -172,7 +174,7 @@ async function ensureOpencodeAuto(home) {
   return true;
 }
 
-async function ensureCodexAuto(home, { isRunning = isChatGptRunning } = {}) {
+async function ensureCodexAuto(home, { isRunning = isChatGptRunning, onWarning = console.warn } = {}) {
   if (isRunning()) {
     return false;
   }
@@ -185,21 +187,15 @@ async function ensureCodexAuto(home, { isRunning = isChatGptRunning } = {}) {
   if (!nexusOwnsCodexFireworks(doc, { configPath: resolvedConfigPath, home })) {
     return false;
   }
-  const ref = typeof doc.root.model_catalog_json === "string" ? doc.root.model_catalog_json.trim() : "";
-  if (!ref) {
-    // No catalog reference: leave the install alone. A fresh offline `on`
-    // writes no catalog either, so inventing an auto-only file here would
-    // swap Codex's default metadata for a one-model picker until the next
-    // networked `on` rebuilds the full catalog.
-    return false;
-  }
-  // Only a picker Nexus names itself: never follow a path copied into the TOML.
-  const resolvedCatalogPath = codexActiveCatalogPath(home, resolvedConfigPath, doc, "");
-  if (!resolvedCatalogPath) {
-    return false;
-  }
-  const catalog = await readJsonIfExists(resolvedCatalogPath);
-  if (!Array.isArray(catalog.models)) {
+  // A fresh offline install may have no catalog. An Auto-only file would
+  // displace Codex's default picker until the next networked connection.
+  const { managedPath: resolvedCatalogPath, catalog, snapshot: picker, exists, skipReason } =
+    await readCodexUpgradeCatalog(home, resolvedConfigPath, doc);
+  if (!catalog) {
+    if (skipReason || exists) {
+      const reason = skipReason || "The file is invalid. Expected a JSON object with a models array.";
+      onWarning(codexCatalogWarning(resolvedCatalogPath, reason));
+    }
     return false;
   }
   if (codexCatalogContainsModel(catalog, "auto")) {
@@ -207,7 +203,7 @@ async function ensureCodexAuto(home, { isRunning = isChatGptRunning } = {}) {
   }
   const nextRows = [buildCodexAutoCatalogEntry("auto"), ...catalog.models];
   await mkdir(path.dirname(resolvedCatalogPath), { recursive: true, mode: 0o700 });
-  await writeJson(resolvedCatalogPath, { ...catalog, models: nextRows }, { mode: 0o600 });
+  await writeCodexCatalogFile(resolvedCatalogPath, { ...catalog, models: nextRows }, picker);
   return true;
 }
 

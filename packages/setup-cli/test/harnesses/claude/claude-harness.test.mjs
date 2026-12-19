@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, writeFile, mkdir, stat } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rename, symlink, writeFile, mkdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -18,7 +19,7 @@ import {
 } from "../../../lib/harnesses/claude/picker-labels.mjs";
 import { resolveClaudeAuthState } from "../../../lib/harnesses/claude/index.mjs";
 import { migrateClaudeTelemetryOptOutsOnUpgrade } from "../../../lib/harnesses/claude/upgrade-migrations.mjs";
-import { readGlobalConfig, writeGlobalConfig } from "../../../lib/config/global-config.mjs";
+import { globalConfigPath, readGlobalConfig, writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 import {
   WEBSEARCH_MCP_SERVER_NAME,
   WEBSEARCH_MCP_URL,
@@ -26,7 +27,10 @@ import {
 } from "../../../lib/system/websearch-state.mjs";
 import {
   FIRECONNECT_REFERER,
+  FW_CLAUDE_KEY,
   IS_WINDOWS,
+  itIfPosix,
+  itIfSymlinks,
   mockServerlessModel,
   mockServerlessModelRows,
   runFireconnect,
@@ -771,6 +775,24 @@ describe("claude harness integration", () => {
     assert.equal(after, originalSettings);
   });
 
+  it("off leaves unmanaged custom proxy settings with X-Fireworks-Api-Key untouched", async () => {
+    await withTempHome("fc-claude-off-unmanaged-proxy-", async (home) => {
+      const settingsPath = userSettingsPath(home);
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      const originalSettings = `${JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: "https://user-proxy.example/anthropic",
+          ANTHROPIC_CUSTOM_HEADERS: "X-Fireworks-Api-Key: fw_user_managed_proxy_key_00000000",
+        },
+      }, null, 2)}\n`;
+      await writeFile(settingsPath, originalSettings, { mode: 0o600 });
+
+      const offResult = await runFireconnect(["claude", "off"], { HOME: home });
+      assert.equal(offResult.code, 0, offResult.stderr);
+      assert.equal(await readFile(settingsPath, "utf8"), originalSettings);
+    });
+  });
+
   it("second off after on/off round-trip leaves settings unchanged", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-claude-double-off-"));
     const settingsDir = path.join(home, ".claude");
@@ -852,6 +874,94 @@ describe("claude harness integration", () => {
     const settings = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
     assert.equal(settings.model, "glm-fast-latest[1m]");
     assertClaudeNativeTierSlots(settings);
+  });
+
+  itIfSymlinks("activates and deactivates Claude when ~/.nexus/config.json is a symlink", async () => {
+    await withTempHome("fc-claude-symlink-config-", async (home) => {
+      seedCatalogFor(home);
+      const env = {
+        HOME: home,
+        FIREWORKS_API_KEY: "",
+        ANTHROPIC_API_KEY: "",
+        ANTHROPIC_AUTH_TOKEN: "",
+      };
+      const loginResult = await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], env);
+      assert.equal(loginResult.code, 0, loginResult.stderr);
+
+      const configPath = globalConfigPath(home);
+      const dotfilesConfig = path.join(home, "dotfiles", "nexus-config.json");
+      await mkdir(path.dirname(dotfilesConfig), { recursive: true });
+      await rename(configPath, dotfilesConfig);
+      await symlink(dotfilesConfig, configPath);
+
+      const statusResult = await runFireconnect(["claude", "status"], { HOME: home });
+      assert.equal(statusResult.code, 0, statusResult.stderr);
+
+      const onResult = await runFireconnect(["claude", "on"], env);
+      assert.equal(onResult.code, 0, onResult.stderr);
+
+      const enabled = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
+      assert.equal(enabled.env.ANTHROPIC_BASE_URL, "https://api.fireworks.ai/inference");
+      assert.ok(
+        enabled.env.ANTHROPIC_CUSTOM_HEADERS.includes(`X-Fireworks-Api-Key: ${FW_CLAUDE_KEY}`),
+        enabled.env.ANTHROPIC_CUSTOM_HEADERS,
+      );
+      assert.equal((await readGlobalConfig(home)).harnesses.claude.enabled, true);
+
+      const enabledTarget = path.join(home, "dotfiles", "nexus-config-enabled.json");
+      await rename(configPath, enabledTarget);
+      await symlink(enabledTarget, configPath);
+
+      const offResult = await runFireconnect(["claude", "off"], { HOME: home });
+      assert.equal(offResult.code, 0, offResult.stderr);
+      assert.equal((await readGlobalConfig(home)).harnesses.claude.enabled, false);
+    });
+  });
+
+  itIfPosix("fails fast on claude on when ~/.nexus/config.json is a FIFO or symlink to a FIFO", async () => {
+    await withTempHome("fc-claude-fifo-config-", async (home) => {
+      seedCatalogFor(home);
+      const configPath = globalConfigPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      try {
+        execFileSync("mkfifo", [configPath]);
+      } catch {
+        return;
+      }
+
+      const env = {
+        HOME: home,
+        FIREWORKS_API_KEY: FW_CLAUDE_KEY,
+        ANTHROPIC_API_KEY: "",
+        ANTHROPIC_AUTH_TOKEN: "",
+      };
+      const directResult = await runFireconnect(["claude", "on"], env);
+      assert.notEqual(directResult.code, 0);
+      assert.match(directResult.stderr + directResult.stdout, /not a regular file/);
+    });
+
+    await withTempHome("fc-claude-fifo-symlink-config-", async (home) => {
+      seedCatalogFor(home);
+      const fifoTarget = path.join(home, "external.fifo");
+      try {
+        execFileSync("mkfifo", [fifoTarget]);
+      } catch {
+        return;
+      }
+      const configPath = globalConfigPath(home);
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await symlink(fifoTarget, configPath);
+
+      const env = {
+        HOME: home,
+        FIREWORKS_API_KEY: FW_CLAUDE_KEY,
+        ANTHROPIC_API_KEY: "",
+        ANTHROPIC_AUTH_TOKEN: "",
+      };
+      const linkedResult = await runFireconnect(["claude", "on"], env);
+      assert.notEqual(linkedResult.code, 0);
+      assert.match(linkedResult.stderr + linkedResult.stdout, /not a regular file/);
+    });
   });
 });
 
