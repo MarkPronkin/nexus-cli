@@ -40,10 +40,13 @@ import { HARNESSES } from "./id.mjs";
  * @property {string} [dbPath]   // cursor: explicit state.vscdb path
  * @property {boolean} [force]   // cursor/vscode: write even if the IDE is running
  * @property {boolean} [quiet]   // uninstall/upgrade: suppress per-harness on/off narration
+ * @property {boolean} [preserveCustomCodexCatalog] // upgrade repairs must respect a user-selected picker
  * @property {boolean} [storedOnly] // key export: prefer secret store; env only when nothing stored
  * @property {string} [vscodePath]      // vscode: explicit chatLanguageModels.json path
  * @property {NodeJS.Platform} [platform] // VS Code restore scope; defaults to process.platform
  * @property {boolean} [restoreAllVscodeProfiles] // Windows uninstall: include standard profiles even with vscodePath
+ * @property {boolean} [removeCustomClaudeCommands] // uninstall: remove managed /rate and /retry commands for recorded custom Claude paths
+ * @property {boolean} [removeCustomCodexRateHooks] // uninstall: remove Codex /rate hooks for recorded custom Codex paths
  * @property {boolean} [experimentalRate] // codex on: opt in (--experimental-rate) or out (--no-experimental-rate) of the rating hook
  */
 
@@ -51,7 +54,7 @@ import { HARNESSES } from "./id.mjs";
  * @typedef {Object} HarnessAdapter
  * @property {HarnessId} id
  * @property {string} label
- * @property {(ctx: HarnessContext) => Promise<void|{ cancelled?: boolean, unverifiedSelection?: boolean }>} on
+ * @property {(ctx: HarnessContext) => Promise<void|{ cancelled?: boolean, unverifiedSelection?: boolean, catalogWarning?: string }>} on
  * @property {(ctx: HarnessContext) => Promise<void>} off
  * @property {(ctx: HarnessContext) => Promise<void>} status
  * @property {(ctx: HarnessContext) => Promise<"fireworks"|"azure"|"none"|"custom"|"default">} [providerStatus]

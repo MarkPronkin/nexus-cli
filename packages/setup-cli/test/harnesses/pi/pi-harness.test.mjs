@@ -3,13 +3,13 @@ import path from "node:path";
 import os from "node:os";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { piSettingsPath, piAuthPath, piModelsPath, PI_DATA_RELATIVE_DIR, PI_AZURE_PROVIDER } from "../../../lib/harnesses/pi/core.mjs";
+import { enablePiFireworks, piSettingsPath, piAuthPath, piModelsPath, refreshPiCatalog, PI_DATA_RELATIVE_DIR, PI_AZURE_PROVIDER } from "../../../lib/harnesses/pi/core.mjs";
 import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
 import {
   cacheServerlessCatalogSnapshot,
   setServerlessCatalogSnapshot,
 } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
-import { mockServerlessModel, runFireconnect } from "../../helpers.mjs";
+import { mockServerlessModel, runFireconnect, withTempHomeEnv } from "../../helpers.mjs";
 import { writeGlobalConfig } from "../../../lib/config/global-config.mjs";
 
 const AZURE_ENDPOINT = "https://example-resource.services.ai.azure.com";
@@ -55,6 +55,54 @@ function seedFlatCatalogCache(home, rows) {
 }
 
 describe("pi harness integration", () => {
+  it("registers a bare Neon pin without a readable Pi catalog", async () => {
+    await withTempHomeEnv("pi-neon", async (home) => {
+      const settingsPath = piSettingsPath(home);
+      const modelsPath = piModelsPath(home);
+      const env = { ...process.env, HOME: home };
+      const modelId = "gemini-4-neon";
+      const { model } = await enablePiFireworks({
+        settingsPath, modelsPath, authPath: piAuthPath(home),
+        dataDir: path.join(home, PI_DATA_RELATIVE_DIR), home, env,
+        effectiveApiKey: "fw_test_key_12345",
+        modelId,
+      });
+      assert.equal(model, modelId);
+      assert.equal(JSON.parse(await readFile(settingsPath, "utf8")).defaultModel, modelId);
+      const rows = JSON.parse(await readFile(modelsPath, "utf8")).providers.fireworks.models;
+      assert.deepEqual(rows.map((row) => row.id), [modelId]);
+      assert.deepEqual(rows[0].input, ["text", "image"]);
+    });
+  });
+
+  it("keeps a saved Neon picker row on re-enable and catalog refresh with Auto selected", async () => {
+    await withTempHomeEnv("pi-retain-neon", async (home) => {
+      const paths = {
+        settingsPath: piSettingsPath(home), modelsPath: piModelsPath(home), authPath: piAuthPath(home),
+        dataDir: path.join(home, PI_DATA_RELATIVE_DIR), home,
+      };
+      const neon = "gemini-4-neon";
+      const ordinary = "accounts/fireworks/models/deepseek-v4-flash";
+      const on = (modelId) => enablePiFireworks({
+        ...paths, effectiveApiKey: "fw_test_key_12345", modelId, catalogModelIds: [ordinary],
+      });
+      const readModels = async () => JSON.parse(await readFile(paths.modelsPath, "utf8"));
+      await on(neon);
+      const original = await readModels();
+      await on("auto");
+      const afterOn = await readModels();
+
+      await writeFile(paths.modelsPath, JSON.stringify(original));
+      seedFlatCatalogCache(home, [mockServerlessModel({ id: ordinary })]);
+      assert.equal(await refreshPiCatalog(paths), true);
+      const afterRefresh = await readModels();
+
+      assert.ok(afterOn.providers.fireworks.models.some(({ id }) => id === neon), "re-enable dropped Neon");
+      assert.ok(afterRefresh.providers.fireworks.models.some(({ id }) => id === neon), "cached refresh dropped Neon");
+      assert.equal(JSON.parse(await readFile(paths.settingsPath, "utf8")).defaultModel, "auto");
+    });
+  });
+
   it("re-on preserves a canonical active model", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "fc-pi-reon-model-"));
     await mkdir(path.join(home, ".pi/agent"), { recursive: true });
@@ -219,6 +267,64 @@ describe("pi harness integration", () => {
     );
 
     await runFireconnect(["pi", "off"], { HOME: home, FIREWORKS_API_KEY: "" });
+    assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), { enabledModels: ["ollama/*"] });
+  });
+
+  it("scopes the picker to the auto mix for a plan limited to it, keeping other providers", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-pi-plan-scope-"));
+    await mkdir(path.join(home, ".pi/agent"), { recursive: true });
+    const settingsPath = piSettingsPath(home);
+    const original = `${JSON.stringify({ theme: "dark" }, null, 2)}\n`;
+    await writeFile(settingsPath, original);
+    const env = { HOME: home, FIREWORKS_API_KEY: "" };
+    const pro = { ...env, NEXUS_TEST_PLAN_TIER: "PRO" };
+    const planScope = ["{fireworks/auto,!(fireworks|accounts)/**}"];
+    const readSettings = async () => JSON.parse(await readFile(settingsPath, "utf8"));
+
+    const onResult = await (await runFireconnect(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], pro), await runFireconnect(["pi", "on"], pro));
+    assert.equal(onResult.code, 0, onResult.stderr);
+    assert.equal((await readSettings()).defaultModel, "auto");
+    assert.deepEqual((await readSettings()).enabledModels, planScope);
+
+    const repeat = await runFireconnect(["pi", "on"], pro);
+    assert.equal(repeat.code, 0, repeat.stderr);
+    assert.deepEqual((await readSettings()).enabledModels, planScope);
+
+    // A default the plan refuses, picked from Pi's "all" tab, goes back to auto.
+    await writeFile(settingsPath, `${JSON.stringify({
+      ...(await readSettings()),
+      defaultModel: "accounts/fireworks/models/deepseek-v4p1-flash",
+    }, null, 2)}\n`);
+    const refused = await runFireconnect(["pi", "on"], pro);
+    assert.equal(refused.code, 0, refused.stderr);
+    assert.equal((await readSettings()).defaultModel, "auto");
+    assert.deepEqual((await readSettings()).enabledModels, planScope);
+
+    // The plan now allows model choice: the scope goes with the next `on`.
+    const withChoice = { ...pro, NEXUS_TEST_PLAN_ALLOW_MODEL_CHOICE: "1" };
+    const choice = await (await runFireconnect(["model", "list", "--refresh"], withChoice), await runFireconnect(["pi", "on"], withChoice));
+    assert.equal(choice.code, 0, choice.stderr);
+    assert.equal((await readSettings()).enabledModels, undefined);
+
+    const limited = await (await runFireconnect(["model", "list", "--refresh"], pro), await runFireconnect(["pi", "on"], pro));
+    assert.equal(limited.code, 0, limited.stderr);
+    assert.deepEqual((await readSettings()).enabledModels, planScope);
+
+    await runFireconnect(["pi", "off"], env);
+    assert.equal(await readFile(settingsPath, "utf8"), original);
+  });
+
+  it("adds only the auto mix to the user's own picker scope on a plan limited to it", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-pi-plan-own-scope-"));
+    await mkdir(path.join(home, ".pi/agent"), { recursive: true });
+    const settingsPath = piSettingsPath(home);
+    await writeFile(settingsPath, `${JSON.stringify({ enabledModels: ["ollama/*"] }, null, 2)}\n`);
+    const env = { HOME: home, FIREWORKS_API_KEY: "", NEXUS_TEST_PLAN_TIER: "TEAMS" };
+    const onResult = await (await runFireconnect(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], env), await runFireconnect(["pi", "on"], env));
+    assert.equal(onResult.code, 0, onResult.stderr);
+    assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")).enabledModels, ["ollama/*", "fireworks/auto"]);
+
+    await runFireconnect(["pi", "off"], env);
     assert.deepEqual(JSON.parse(await readFile(settingsPath, "utf8")), { enabledModels: ["ollama/*"] });
   });
 

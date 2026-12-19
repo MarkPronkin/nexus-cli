@@ -9,6 +9,7 @@ import {
   NEXUS_AUTO_MODEL_ID,
   dropRetiredModelId,
   fullFireworksResourceId,
+  isGemini4NeonModelId,
   normalizeModelId,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
@@ -287,12 +288,13 @@ export function nexusDroidRows(settings) {
 
 /**
  * The Fireworks id a Droid row sends on the wire: the full resource name
- * (`accounts/fireworks/models/<slug>`), or `auto` for Nexus Auto.
+ * (`accounts/fireworks/models/<slug>`), or a bare gateway model ID.
  * @param {string} model
  */
 export function droidModelId(model) {
   const raw = dropRetiredModelId(String(model ?? "").trim());
   if (raw.toLowerCase() === NEXUS_AUTO_MODEL_ID) return AUTO_MODEL_ID;
+  if (isGemini4NeonModelId(raw)) return normalizeModelId(raw);
   // A full resource name is kept as given: normalizing shortens it to its
   // slug, and expanding a slug assumes `models/`, which would turn a router
   // the catalog lists (`accounts/<id>/routers/<slug>`) into a model id.
@@ -315,7 +317,7 @@ function droidRowModel(wireId) {
 export function droidRowWireId(row) {
   const model = typeof row?.model === "string" ? row.model : "";
   if (!model) return null;
-  return model.toLowerCase() === NEXUS_AUTO_MODEL_ID ? AUTO_MODEL_ID : model;
+  return model.toLowerCase() === NEXUS_AUTO_MODEL_ID || isGemini4NeonModelId(model) ? droidModelId(model) : model;
 }
 
 /** The `custom:nexus/<slug>` id Droid's `/model`, `model` default, and `--model` use. */
@@ -474,6 +476,7 @@ function droidModelList({ currentIds, catalogModelIds, catalogAvailable, selecte
     catalogAvailable,
     freshInstall: currentIds.length === 0,
     selectedId,
+    keepUnserved: (id) => isGemini4NeonModelId(id),
   });
 }
 
@@ -493,16 +496,18 @@ function patchDroidSettings(settings, { modelId, modelIds, apiKey, apiKeyHelper 
     .map((row) => [droidRowWireId(row), row]));
   // A new row takes the user headers the first Nexus row carries.
   const sharedUserHeaders = withoutNexusHeaders(droidStoredHeaders(settings), previousHeaderNames);
-  const userHeadersOf = (row) => (row
-    ? withoutNexusHeaders(asPlainObject(row.extraHeaders) ?? {}, previousHeaderNames)
-    : sharedUserHeaders);
+  const userHeadersOf = (id, row) => {
+    if (!row) return sharedUserHeaders;
+    if (isGemini4NeonModelId(id) && !isFireworksDroidRow(row)) return {};
+    return withoutNexusHeaders(asPlainObject(row.extraHeaders) ?? {}, previousHeaderNames);
+  };
   const wanted = [...new Set([...modelIds, modelId])];
   const rowIds = keepRowIds(droidRowIds(wanted), existing);
   const nexusRows = [...new Set(modelIds)].map((id) => buildDroidRow(id, {
     id: rowIds.get(id),
     apiKey,
     apiKeyHelper,
-    headers: { ...userHeadersOf(existing.get(id)), ...headers },
+    headers: { ...userHeadersOf(id, existing.get(id)), ...headers },
     existing: existing.get(id),
   }));
   const firstNexus = rows.findIndex(isNexusDroidRow);

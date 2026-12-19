@@ -9,6 +9,7 @@ import { isAlias, isMap, isSeq, parseDocument, stringify, visit } from "yaml";
 import {
   defaultMainModel,
   dropRetiredModelId,
+  isGemini4NeonModelId,
   isRetiredModelId,
   normalizeModelId,
   shortFireworksModelRef,
@@ -1400,7 +1401,7 @@ export async function enableDeepseekFireworks({
     catalogAvailable,
     freshInstall: currentRows.size === 0,
     selectedId: storedModel,
-    keepUnserved: (id) => isAutoModelId(id) && !isRetiredModelId(id),
+    keepUnserved: (id) => (isAutoModelId(id) && !isRetiredModelId(id)) || isGemini4NeonModelId(id),
   }).filter((id) => id === storedModel || !isRetiredModelId(id));
 
   await writeNexusProfile(profile, backup, patch, effectiveApiKey, {

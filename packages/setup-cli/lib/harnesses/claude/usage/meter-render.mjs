@@ -1,12 +1,10 @@
 /**
  * The meter's row renderers: state in, lines of text out.
  *
- * Split from the Dashboard so that "what the session has spent" and "what the
- * screen looks like" are separate concerns — the Dashboard accumulates, these
- * functions only read. Every one is a pure function of its arguments, so a frame
- * can be rendered in a test without constructing a Dashboard or a stream.
+ * The Dashboard accumulates; these only read. Each is a pure function of its
+ * arguments, so a test can render a frame without a Dashboard or a stream.
  *
- * Each returns either one line or an array of lines, already clipped to the pane
+ * Each returns one line or an array of lines, already clipped to the pane
  * width. Colour comes from `meter-style` live bindings, so `applyMeterStyle` must
  * have run first.
  */
@@ -51,8 +49,7 @@ const AGENT_PANE_ROWS = 6;
  * Whether an agent list is worth a pane.
  *
  * Every session lists Main, so a bare length check would give a solo session a
- * four-row pane whose entire content is the agent already being metered. The
- * pane earns its space only once there is somewhere else to go.
+ * four-row pane showing only the agent already being metered.
  *
  * @param {any[]} list
  */
@@ -63,11 +60,10 @@ export function agentPaneWorthShowing(list) {
 /**
  * Coloured model badges for a turn, plus their printable width.
  *
- * The badge column is 8 chars. A single model fits; a turn the router split
- * across two usually doesn't ("GLM5.2+Opus5" is 12), so the multi-model case
- * degrades to per-model initials rather than shoving the numeric columns right.
- * Two models in one turn is itself the signal worth seeing — the exact versions
- * are in the footer.
+ * The badge column is `MODEL_COL` wide. A single model fits; a turn the router
+ * split across several may not, so that case degrades to shortened per-model
+ * names rather than shoving the numeric columns right. The exact versions are
+ * in the footer.
  *
  * @param {{ models: string[] }} turn
  * @param {(key: string) => string} colorOf bucket key -> SGR prefix
@@ -81,10 +77,10 @@ export function renderBadges(turn, colorOf) {
       .slice(0, Math.max(1, Math.floor(MODEL_COL / turn.models.length) - 1)));
   }
   let raw = short.join("+");
-  // Even 1-char initials overflow past ~5 models ("a+b+c+d+e+f" is 11), and the
-  // turn row pads with `MODEL_COL - blen`, which floors at 0 and would shove
-  // every numeric column left of its heading. Keep the field 8 wide: show as
-  // many models as fit and mark the rest with "+".
+  // Even 1-char initials overflow with enough models, and the turn row pads
+  // with `MODEL_COL - blen`, which floors at 0 and would shove every numeric
+  // column right of its heading. Show as many models as fit and mark the rest
+  // with "+".
   if (raw.length > MODEL_COL) {
     const fit = [];
     for (const [i, s] of short.entries()) {
@@ -118,8 +114,7 @@ export function renderTurnRow(turn, { width, tick, colorOf }) {
   const prefix = `  ${glyph} ${D}${String(turn.no).padStart(2)}${R} `
     + `${badges}${pad}${D}${tokenCells(t)}${R} ${GOLD}${money(t.cost)}${R}${star} `;
   // In a pane too narrow even for the fixed columns, drop the prompt text and
-  // clip the prefix itself. Padding the line back out would push it past the
-  // pane and wrap it — worse than showing a truncated row.
+  // clip the prefix: a truncated row beats a wrapped one.
   const avail = width - vislen(prefix) - 1;
   if (avail < 1) return clipAnsi(prefix, width);
   const text = turn.prompt.length <= avail ? turn.prompt : `${turn.prompt.slice(0, avail - 1)}…`;
@@ -130,11 +125,9 @@ export function renderTurnRow(turn, { width, tick, colorOf }) {
  * Live agents pane: every agent in the session with its own cursor.
  *
  * The rows update in place on the peers cadence, so a subagent spawning while
- * you watch Main is visible immediately — a modal list only shows you that once
- * you think to open it, which is exactly when you would not think to.
+ * you watch Main is visible immediately, unlike a modal list you must open.
  *
- * Renders nothing without a subagent to switch to: a solo session would
- * otherwise spend four rows saying so.
+ * Renders nothing without a subagent to switch to.
  *
  * @param {{ list: any[], index: number, focused: boolean, trackingId: string } | null} pane
  * @param {number} width
@@ -145,14 +138,13 @@ export function renderAgentPane(pane, width) {
   const focused = Boolean(pane.focused);
   const cursor = Math.min(Math.max(0, pane.index | 0), list.length - 1);
 
-  // Window the rows around the cursor so a session with 30 subagents cannot push
-  // the turn table off screen, and the selected row is always visible.
+  // Window the rows around the cursor so many subagents cannot push the turn
+  // table off screen and the selected row stays visible.
   const shown = Math.min(AGENT_PANE_ROWS, list.length);
   const start = Math.max(0, Math.min(cursor - Math.floor(shown / 2), list.length - shown));
   const slice = list.slice(start, start + shown);
 
-  // No leading rule: `draw` already puts one between the turn table and
-  // everything below it, and a second would draw two adjacent lines.
+  // No leading rule: `draw` already puts one below the turn table.
   const lines = [focused
     ? `  ${ACCENT}agents${R} ${GHOST}· ↑/↓ pick · Enter track · Tab back to turns${R}`
     : `  ${GHOST}agents · Tab to focus${R}`];
@@ -164,9 +156,8 @@ export function renderAgentPane(pane, width) {
     const cost = money(totals.cost === undefined ? 0 : totals.cost);
     const calls = String(agent.report?.requests ?? 0).padStart(3);
     const cache = formatUsageCachePct(totals).padStart(4);
-    // The tracked agent gets the gold dot; the cursor gets the pointer. They
-    // answer different questions ("what am I metering" vs "what would Enter
-    // pick"), and both spend a fixed column so rows stay aligned.
+    // Gold dot: the tracked agent. Pointer: what Enter would pick. Each spends
+    // a fixed column so rows stay aligned.
     const dot = tracked ? `${GOLD}•${R}` : " ";
     const point = on ? `${ACCENT}❯${R}` : " ";
     const label = sanitize(String(agent.label ?? "")).replace(/\s+/g, " ").trim();
@@ -207,11 +198,11 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
   for (const t of totals.values()) grand += t.cost;
   const trackedCost = unpriced.size ? null : grand;
 
-  // The share bar is the one elastic column, so it absorbs a narrow pane and
-  // drops out entirely rather than forcing every line to wrap. The launcher gives
-  // the meter 40% of the window — 48-64 cols on a laptop — so this is the common
-  // case, not an edge case. Its floor is everything on a model row except the bar
-  // itself, derived so a column change cannot leave it stale.
+  // The share bar is the one elastic column: it absorbs a narrow pane and drops
+  // out rather than forcing every line to wrap. The launcher gives the meter 40%
+  // of the window (48-64 cols on a laptop), so this is the common case. Its
+  // floor is the rest of a model row, derived so a column change cannot leave
+  // it stale.
   const fixedRow = FOOTER_LABEL_BLOCK + TOKEN_COLUMNS_WIDTH + 1 + SHARE_COL + 1 + COST_COL;
   const barw = Math.max(0, Math.min(BAR_MAX, width - fixedRow - 2));
 
@@ -229,7 +220,7 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
     const fill = grand ? Math.floor((t.cost / grand) * barw) : 0;
     const bar = barw ? `${c}${"█".repeat(fill)}${R}${D}${"░".repeat(barw - fill)}${R} ` : "";
     const share = `${grand ? ((t.cost / grand) * 100).toFixed(0) : "0"}%`.padStart(SHARE_COL);
-    // Full priced label — turn badges stay compact; truncating here made
+    // Full priced label (turn badges stay compact): truncating here would make
     // "GLM 5.3 Flash" and "GLM 5.3" indistinguishable in the footer.
     const compact = compactLabels.get(key);
     const label = clipKeepCopy(labelCounts.get(compact) > 1 ? key : compact, FOOTER_MODEL_COL)
@@ -244,8 +235,7 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
   // Summary rows carry no numeric columns, so right-align their cost against
   // where a model row's cost cell ends. Padding the label instead would drift,
   // because `money` is variable width ("$0.8700" vs "$20.3700"). Measured off a
-  // rendered row rather than re-summing the terms, which is one place for the
-  // arithmetic to go wrong instead of two.
+  // rendered row so the column arithmetic lives in one place.
   const modelRowEnd = totals.size ? vislen(lines[0]) : fixedRow + (barw ? barw + 1 : 0);
   const summary = (label, value, { bold: strong = false, ghost = false } = {}) => {
     const cost = money(value);
@@ -255,14 +245,14 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
     return `  ${style}${text}${R}${" ".repeat(room - text.length)}${GOLD}${strong ? B : ""}${cost}${R}`;
   };
 
-  // Spend attribution: the meter tails ONE agent log, so a session whose work
-  // happened inside subagents shows a small total with no hint of where the money
-  // went. Name the tracked agent, break the rest out by kind, and let them
+  // Spend attribution: the meter tails one agent log, so a session whose work
+  // happened inside subagents shows a small total with no hint of where the
+  // money went. Name the tracked agent and break the rest out by kind so they
   // reconcile to a session figure without switching panes.
   //
   // Main is its own row: while tracking a subagent it is usually the largest
-  // spend in the session, and folding it into "N subagents" both inflates that
-  // count and files Main's cost under the wrong kind of agent.
+  // spend, and folding it into "N subagents" would inflate that count and file
+  // Main's cost under the wrong kind of agent.
   const peerMain = peers?.main;
   const subCount = peers?.count ?? 0;
   if (peers && (subCount > 0 || peerMain)) {
@@ -300,9 +290,9 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
 }
 
 /**
- * Render the compact credit-standing notice lines for the live meter (both the
- * fullscreen footer and inline plain/NO_COLOR output). Keeps the billing URL on
- * its own indented line so narrow (48-64 col) panes never truncate the link.
+ * Credit-standing notice lines for the live meter (fullscreen footer and
+ * inline plain/NO_COLOR output). The billing URL gets its own line so narrow
+ * (48-64 col) panes never truncate the link.
  * @param {import("../../../fireworks/credit-standing.mjs").ActiveCreditIndicator | null | undefined} creditIndicator
  * @param {number} width
  * @returns {string[]}
@@ -320,5 +310,5 @@ export function renderCreditNotice(creditIndicator, width) {
   return lines.map((l) => (vislen(l) > width ? clipAnsi(l, width) : l));
 }
 
-/** Horizontal rule spanning the pane, used between the table and the footer. */
+/** Horizontal rule spanning the pane. */
 export const rule = (width) => `${D}  ${H.repeat(Math.max(0, width - 4))}${R}`;

@@ -1,5 +1,8 @@
+import { lstat } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import { ensurePrivateParent } from "../../io/private-files.mjs";
+import { sanitizeSingleLine } from "../../ui/sanitize.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig, setHarnessState } from "../../config/global-config.mjs";
 import {
   migrateLegacyClaudeModelMapping,
@@ -8,6 +11,7 @@ import {
 } from "./model-profile.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { isWindowsUncPath, readSmallRegularJsonIfExists } from "../../io/safe-read.mjs";
 import { loadRegisterableModels } from "../../fireworks/models.mjs";
 import {
   AUTO_MODEL_ID,
@@ -25,6 +29,9 @@ import { resolveFireworksApiKeyValue } from "../../keys/api-key.mjs";
 import { disableWebsearchMcp } from "../../system/websearch-mcp.mjs";
 import {
   CLAUDE_CODE_BEHAVIOR_ENV,
+  hasManagedClaudeRetryEvidence,
+  isNexusRoutedClaudeSettings,
+  nextManagedClaudeRetryState,
   providerBackupPath,
   providerStatePath,
   providerStatusFromEnv,
@@ -44,13 +51,17 @@ import {
   isFireconnectModelPicker,
   withFireconnectModelPicker,
 } from "./settings-model-picker.mjs";
-import { resolveClaudeAuthState } from "./index.mjs";
+import { claudeRecoveryCommand, resolveClaudeAuthState } from "./index.mjs";
 import {
   claudeRateHookCommand,
   hasNexusRateHook,
   hasUserOwnedClaudeRateCommand,
   withClaudeRateHook,
 } from "./rate-hook.mjs";
+import {
+  claudeRetryCommandPath,
+  installClaudeRetryCommandWithStatus,
+} from "./retry-command.mjs";
 import { isFireconnectStatusLine, withClaudeStatusLine } from "./statusline.mjs";
 
 /**
@@ -468,29 +479,39 @@ export async function migrateClaudeStatusLinePathOnUpgrade(home) {
  * @returns {Promise<boolean>} true when the file was updated
  */
 export async function migrateClaudeRateHookPathOnUpgrade(home) {
-  if (!home) {
+  if (!home || isWindowsUncPath(home)) {
     return false;
   }
-  const defaultPath = path.resolve(userSettingsPath(home));
+  const rawDefaultPath = userSettingsPath(home);
+  const defaultPath = rawDefaultPath && !isWindowsUncPath(rawDefaultPath) ? path.resolve(rawDefaultPath) : "";
   const entry = (await readGlobalConfig(home).catch(() => null))?.harnesses?.[HARNESS.CLAUDE];
   const candidates = [...new Set([
-    defaultPath,
+    ...(defaultPath && !isWindowsUncPath(defaultPath) ? [defaultPath] : []),
     ...(entry?.customPaths ?? [])
       .map((overrides) => overrides?.settingsPath)
-      .filter((filePath) => typeof filePath === "string" && filePath.trim())
-      .map((filePath) => path.resolve(filePath)),
+      .filter((filePath) => typeof filePath === "string" && filePath.trim() && !isWindowsUncPath(filePath))
+      .map((filePath) => path.resolve(filePath))
+      .filter((filePath) => !isWindowsUncPath(filePath)),
   ])];
   let changed = false;
   let failed = false;
   for (const settingsPath of candidates) {
+    if (isWindowsUncPath(settingsPath)) {
+      continue;
+    }
     try {
-      const settings = await readJsonIfExists(settingsPath);
+      const linkInfo = await lstat(settingsPath).catch(() => null);
+      if (linkInfo?.isSymbolicLink()) {
+        continue;
+      }
+      const settings = await readSmallRegularJsonIfExists(settingsPath);
       if (!hasNexusRateHook(settings)) {
         continue;
       }
       const rateHookSettingsPath = settingsPath === defaultPath ? "" : settingsPath;
       const skipIfExternal = await hasUserOwnedClaudeRateCommand(settingsPath, {
         treatUnreadableAsOwned: false,
+        home,
       });
       const next = withClaudeRateHook(settings, {
         command: claudeRateHookCommand({ settingsPath: rateHookSettingsPath }),
@@ -507,6 +528,147 @@ export async function migrateClaudeRateHookPathOnUpgrade(home) {
   }
   if (failed) {
     throw new Error("Could not update every Claude Code /rate hook path");
+  }
+  return changed;
+}
+
+/**
+ * Format the recovery note when {@link migrateClaudeRetryCommandOnUpgrade} fails
+ * for one or more Claude Code profiles, preserving custom `--settings-path` /
+ * `--data-dir` flags for failed custom profiles.
+ * @param {unknown} error
+ * @param {{ platform?: NodeJS.Platform }} [options]
+ * @returns {string}
+ */
+function formatRetryMigrationErrorCause(error) {
+  if (!error) return "";
+  const code = typeof error?.code === "string" ? sanitizeSingleLine(error.code) : "";
+  const message = sanitizeSingleLine(error instanceof Error ? error.message : String(error));
+  if (message && code && !message.includes(code)) {
+    return `${code}: ${message}`;
+  }
+  return message || code;
+}
+
+export function claudeRetryMigrationFailureNote(error, { platform = process.platform } = {}) {
+  const failedProfiles = Array.isArray(error?.failedProfiles) ? error.failedProfiles : [];
+  const commands = [...new Set(failedProfiles.map(({ overrides }) => claudeRecoveryCommand("on", overrides, { platform })))];
+  const rerun = commands.length === 0
+    ? "nexus claude on"
+    : commands.length <= 2
+      ? commands.join(" and ")
+      : commands.join("; ");
+  const causes = [...new Set(failedProfiles.map((profile) => formatRetryMigrationErrorCause(profile?.error)).filter(Boolean))];
+  if (causes.length === 0) {
+    return `Couldn't add the /retry command to Claude Code. Re-run ${rerun}.`;
+  }
+  const hasUntrusted = failedProfiles.some((profile) => {
+    const code = typeof profile?.error?.code === "string" ? profile.error.code : "";
+    const message = profile?.error instanceof Error ? profile.error.message : String(profile?.error ?? "");
+    return code === "NEXUS_UNTRUSTED_PERMISSIONS" || /untrusted permissions or ownership/i.test(message);
+  });
+  const hasPerm = failedProfiles.some((profile) => profile?.error?.code === "EACCES" || profile?.error?.code === "EPERM");
+  const action = hasUntrusted
+    ? "Fix the directory permissions or ownership, then re-run"
+    : hasPerm
+      ? "Fix the file or directory permissions, then re-run"
+      : "Re-run";
+  return `Couldn't add the /retry command to Claude Code (${causes.join("; ")}). ${action} ${rerun}.`;
+}
+
+/**
+ * Install or refresh `/retry` (`commands/retry.md`) on connected Claude Code
+ * profiles (default and recorded `--settings-path` overrides). Runs as part of
+ * `finalizeInstallOrUpgrade` (both `nexus update` and `install.sh` finalization,
+ * matching the other `HARNESS_FORWARD_MIGRATIONS` entries) and is a no-op when
+ * no connected Claude profile exists. Unrouted profiles and user-owned
+ * `retry.md` files are left untouched.
+ * @param {string} home
+ * @returns {Promise<boolean>} true when any command file was created or updated
+ */
+export async function migrateClaudeRetryCommandOnUpgrade(home) {
+  if (!home || isWindowsUncPath(home)) {
+    return false;
+  }
+  const config = await readGlobalConfig(home).catch(() => null);
+  const harnesses = config?.harnesses ?? {};
+  const entry = harnesses[HARNESS.CLAUDE];
+  const rawDefaultPath = userSettingsPath(home);
+  const defaultPath = rawDefaultPath && !isWindowsUncPath(rawDefaultPath) ? path.resolve(rawDefaultPath) : "";
+  /** @type {Map<string, Record<string, string>>} */
+  const candidates = new Map();
+  if (defaultPath && !isWindowsUncPath(defaultPath) && isEnabledFireworksHarness(harnesses, HARNESS.CLAUDE)) {
+    candidates.set(defaultPath, {});
+  }
+  for (const overrides of entry?.customPaths ?? []) {
+    const filePath = overrides?.settingsPath;
+    if (typeof filePath !== "string" || !filePath.trim() || isWindowsUncPath(filePath)) {
+      continue;
+    }
+    const resolved = path.resolve(filePath);
+    if (isWindowsUncPath(resolved) || candidates.has(resolved)) {
+      continue;
+    }
+    const rawDataDir = typeof overrides?.dataDir === "string" ? overrides.dataDir.trim() : "";
+    if (rawDataDir && isWindowsUncPath(rawDataDir)) {
+      continue;
+    }
+    const resolvedDataDir = rawDataDir ? path.resolve(rawDataDir) : "";
+    if (resolvedDataDir && isWindowsUncPath(resolvedDataDir)) {
+      continue;
+    }
+    const normalized = {
+      settingsPath: resolved,
+      ...(resolvedDataDir ? { dataDir: resolvedDataDir } : {}),
+    };
+    candidates.set(resolved, resolved === defaultPath ? {} : normalized);
+  }
+  let changed = false;
+  /** @type {Array<{ settingsPath: string, overrides: Record<string, string>, error: unknown }>} */
+  const failedProfiles = [];
+  for (const [settingsPath, overrides] of candidates) {
+    if (isWindowsUncPath(settingsPath) || (overrides.dataDir && isWindowsUncPath(overrides.dataDir))) {
+      continue;
+    }
+    try {
+      const settings = await readSmallRegularJsonIfExists(settingsPath);
+      if (!isNexusRoutedClaudeSettings(settings)) {
+        continue;
+      }
+      const result = await installClaudeRetryCommandWithStatus(settingsPath, { home });
+      if (result.changed) {
+        changed = true;
+      }
+      if (result.reason === "symlink-dir") {
+        console.warn(
+          `Warning: skipped adding /retry command in symlinked directory ${sanitizeSingleLine(result.settingsDir)}.`,
+        );
+      }
+      if (result.managed) {
+        const retryPath = claudeRetryCommandPath(settingsPath, { home });
+        const statePath = providerStatePath(resolveDataDir({ home, dataDir: overrides.dataDir ?? "" }));
+        if (!retryPath || isWindowsUncPath(retryPath) || isWindowsUncPath(statePath)) {
+          continue;
+        }
+        const state = await readSmallRegularJsonIfExists(statePath);
+        if (!hasManagedClaudeRetryEvidence(state, retryPath)) {
+          ensurePrivateParent(statePath);
+          await writeJson(
+            statePath,
+            { ...state, ...nextManagedClaudeRetryState(state, retryPath, { managed: true }) },
+            { mode: 0o600 },
+          );
+        }
+      }
+    } catch (error) {
+      failedProfiles.push({ settingsPath, overrides, error });
+    }
+  }
+  if (failedProfiles.length > 0) {
+    throw Object.assign(
+      new Error("Could not add the /retry command to every Claude Code profile"),
+      { failedProfiles },
+    );
   }
   return changed;
 }

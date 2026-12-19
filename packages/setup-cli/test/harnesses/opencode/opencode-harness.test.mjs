@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, stat, writeFile, mkdir } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, truncate, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   OPENCODE_AZURE_PROVIDER_ID,
   OPENCODE_API_KEY_ENV_REF,
+  OPENCODE_CONFIG_MAX_BYTES,
   OPENCODE_FIREWORKS_PROVIDER_ID,
   opencodeBackupPath,
   opencodeConfigPath,
@@ -841,5 +842,26 @@ describe("shouldSnapshotOpencodeConfig across routing cases", () => {
     const retiredRemapped = retireOpencodeModelOverrides(withV2FireworksAiOnly, "fireworks-ai");
     assert.equal(retiredRemapped.small_model, "fireworks-ai/auto");
     assert.equal(retiredRemapped.agent.build.model, "fireworks-ai/auto");
+  });
+});
+
+describe("opencode providerStatus", () => {
+  it("throws for a config that is a named pipe instead of blocking on it", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("opencode-status-pipe-", async (home) => {
+      const configPath = path.join(home, "custom", "opencode.json");
+      await mkdir(path.dirname(configPath), { recursive: true });
+      execFileSync("mkfifo", [configPath]);
+      await assert.rejects(opencode.providerStatus({ home, configPath }), /not a regular OpenCode config/);
+    });
+  });
+
+  it("throws for a config over the size limit instead of reading it", async () => {
+    await withTempHome("opencode-status-large-", async (home) => {
+      const configPath = path.join(home, "custom", "opencode.json");
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, "");
+      await truncate(configPath, OPENCODE_CONFIG_MAX_BYTES + 1);
+      await assert.rejects(opencode.providerStatus({ home, configPath }), /not a regular OpenCode config/);
+    });
   });
 });

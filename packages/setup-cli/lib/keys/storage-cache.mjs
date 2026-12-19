@@ -1,9 +1,8 @@
-import { Buffer } from "node:buffer";
-import { constants as fsConstants } from "node:fs";
-import { lstat, open, unlink } from "node:fs/promises";
+import { unlink } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "../io/atomic-write.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
+import { readSmallRegularTextNoFollow } from "../io/safe-read.mjs";
 
 /** @typedef {"keychain" | "file" | "plaintext"} CachedKeyStorage */
 
@@ -49,39 +48,17 @@ export function reprobeKeyStorageEnvSet() {
 }
 
 async function readBoundedCacheFile(filePath) {
-  let handle;
-  try {
-    if (!fsConstants.O_NOFOLLOW) {
-      const linkInfo = await lstat(filePath);
-      if (linkInfo.isSymbolicLink() || !linkInfo.isFile()) {
-        return null;
-      }
-    }
-    handle = await open(
-      filePath,
-      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
-    );
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_STORAGE_CACHE_BYTES) {
-      return null;
-    }
-    const chunks = [];
-    let total = 0;
-    while (total <= MAX_STORAGE_CACHE_BYTES) {
-      const toRead = Math.min(16 * 1024, MAX_STORAGE_CACHE_BYTES + 1 - total);
-      const chunk = Buffer.allocUnsafe(toRead);
-      const { bytesRead } = await handle.read(chunk, 0, toRead, total);
-      if (bytesRead === 0) break;
-      chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
-      total += bytesRead;
-    }
-    if (total > MAX_STORAGE_CACHE_BYTES) {
-      return null;
-    }
-    return total > 0 ? Buffer.concat(chunks, total).toString("utf8") : "";
-  } finally {
-    await handle?.close().catch(() => {});
+  const file = await readSmallRegularTextNoFollow(filePath, MAX_STORAGE_CACHE_BYTES);
+  if (file.status === "ok") {
+    return file.content;
   }
+  if (file.status === "missing") {
+    throw Object.assign(new Error(`ENOENT: ${filePath}`), { code: "ENOENT" });
+  }
+  if (file.error) {
+    throw file.error;
+  }
+  return null;
 }
 
 /**

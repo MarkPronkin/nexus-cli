@@ -12,8 +12,11 @@ import {
 } from "../../../lib/harnesses/pi/core.mjs";
 import { refreshPiCatalogForHome } from "../../../lib/harnesses/pi/upgrade-migrations.mjs";
 import { mockServerlessModel, runFireconnect } from "../../helpers.mjs";
-import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
-import { setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
+import { autoCatalogEntry, buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
+import {
+  cacheServerlessCatalogSnapshot,
+  setServerlessCatalogSnapshot,
+} from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 
 const KEY = "fw_test_key_12345";
 
@@ -196,6 +199,151 @@ describe("pi harness only touches the fireworks provider", () => {
     }
     assert.equal((await readJson(piSettingsPath(home))).enabledModels, undefined);
     assert.deepEqual((await readJson(piModelsPath(home))).providers.fireworks.models.map((m) => m.id), ["auto"]);
+  });
+
+  it("upgrade on a plan newly limited to the auto mix scopes the picker and moves the default to auto", async () => {
+    const home = await seedUserPi();
+    const env = { HOME: home, FIREWORKS_API_KEY: "" };
+    await (await runFireconnect(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], env), await runFireconnect(["pi", "on", "--model", "kimi-latest"], env));
+    assert.equal((await readJson(piSettingsPath(home))).defaultModel, "accounts/fireworks/routers/kimi-latest");
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    setServerlessCatalogSnapshot({ ...buildServerlessCatalogSnapshot([]), entries: [autoCatalogEntry()], limitedToAuto: true });
+    try {
+      assert.equal(await refreshPiCatalogForHome(home), true);
+    } finally {
+      setServerlessCatalogSnapshot(null);
+      process.env.HOME = prevHome;
+    }
+    const settings = await readJson(piSettingsPath(home));
+    assert.equal(settings.defaultModel, "auto");
+    assert.deepEqual(settings.enabledModels, [...USER_SETTINGS.enabledModels, "fireworks/auto"]);
+  });
+
+  it("upgrade leaves the picker and default alone when the cached catalog is not marked as cut by the plan", async () => {
+    const home = await seedUserPi();
+    const env = { HOME: home, FIREWORKS_API_KEY: "" };
+    await (await runFireconnect(["login", "--api-key", "fw_cataloged_v1_adversarial000000"], env), await runFireconnect(["pi", "on", "--model", "kimi-latest"], env));
+    const before = await readJson(piSettingsPath(home));
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    setServerlessCatalogSnapshot({ ...buildServerlessCatalogSnapshot([]), entries: [autoCatalogEntry()] });
+    try {
+      await refreshPiCatalogForHome(home);
+    } finally {
+      setServerlessCatalogSnapshot(null);
+      process.env.HOME = prevHome;
+    }
+    const settings = await readJson(piSettingsPath(home));
+    assert.equal(settings.defaultModel, before.defaultModel);
+    assert.deepEqual(settings.enabledModels, before.enabledModels);
+  });
+
+  it("upgrade trusts a cached auto-only catalog only when it was fetched with the key Pi sends", async () => {
+    const home = await seedUserPi();
+    const env = { HOME: home, FIREWORKS_API_KEY: "" };
+    await (await runFireconnect(["login", "--api-key", KEY], env), await runFireconnect(["pi", "on"], env));
+    const before = await readJson(piSettingsPath(home));
+    const autoOnly = { ...buildServerlessCatalogSnapshot([]), entries: [autoCatalogEntry()], limitedToAuto: true };
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      cacheServerlessCatalogSnapshot(autoOnly, { apiKey: "fw_other_account_key" });
+      await refreshPiCatalogForHome(home);
+      assert.deepEqual((await readJson(piSettingsPath(home))).enabledModels, before.enabledModels);
+
+      cacheServerlessCatalogSnapshot(autoOnly, { apiKey: KEY });
+      await refreshPiCatalogForHome(home);
+      assert.deepEqual(
+        (await readJson(piSettingsPath(home))).enabledModels,
+        [...USER_SETTINGS.enabledModels, "fireworks/auto"],
+      );
+
+      const auth = await readJson(piAuthPath(home));
+      await writeFile(piAuthPath(home), `${JSON.stringify({
+        ...auth,
+        fireworks: { ...auth.fireworks, key: "$FIREWORKS_API_KEY" },
+      }, null, 2)}\n`);
+      await writeFile(piSettingsPath(home), `${JSON.stringify(before, null, 2)}\n`);
+      await refreshPiCatalogForHome(home);
+      assert.deepEqual((await readJson(piSettingsPath(home))).enabledModels, before.enabledModels);
+    } finally {
+      setServerlessCatalogSnapshot(null);
+      process.env.HOME = prevHome;
+    }
+  });
+
+  it("upgrade on a plan limited to the auto mix keeps a private deployment default", async () => {
+    const home = await seedUserPi();
+    const env = { HOME: home, FIREWORKS_API_KEY: "" };
+    await (await runFireconnect(["login", "--api-key", KEY], env), await runFireconnect(["pi", "on"], env));
+    const deployment = "accounts/example-account/deployments/example-deployment";
+    await writeFile(piSettingsPath(home), `${JSON.stringify({
+      ...(await readJson(piSettingsPath(home))),
+      defaultModel: deployment,
+    }, null, 2)}\n`);
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    setServerlessCatalogSnapshot({ ...buildServerlessCatalogSnapshot([]), entries: [autoCatalogEntry()], limitedToAuto: true });
+    try {
+      await refreshPiCatalogForHome(home);
+    } finally {
+      setServerlessCatalogSnapshot(null);
+      process.env.HOME = prevHome;
+    }
+    const settings = await readJson(piSettingsPath(home));
+    assert.equal(settings.defaultModel, deployment);
+    assert.ok(settings.enabledModels.includes("fireworks/**"), "the deployment stays in the picker scope");
+  });
+
+  it("upgrade on a plan limited to the auto mix keeps a US-only router default", async () => {
+    const home = await seedUserPi();
+    const env = { HOME: home, FIREWORKS_API_KEY: "" };
+    await (await runFireconnect(["login", "--api-key", KEY], env), await runFireconnect(["pi", "on"], env));
+    const usRouter = "accounts/fireworks/routers/kimi-k3-us";
+    await writeFile(piSettingsPath(home), `${JSON.stringify({
+      ...(await readJson(piSettingsPath(home))),
+      defaultModel: usRouter,
+    }, null, 2)}\n`);
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    setServerlessCatalogSnapshot({ ...buildServerlessCatalogSnapshot([]), entries: [autoCatalogEntry()], limitedToAuto: true });
+    try {
+      await refreshPiCatalogForHome(home);
+    } finally {
+      setServerlessCatalogSnapshot(null);
+      process.env.HOME = prevHome;
+    }
+    assert.equal((await readJson(piSettingsPath(home))).defaultModel, usRouter);
+  });
+
+  it("upgrade with NEXUS_PLAN_CATALOG_FILTER=0 ignores a cached auto-only catalog", async () => {
+    const home = await seedUserPi();
+    const env = { HOME: home, FIREWORKS_API_KEY: "" };
+    await (await runFireconnect(["login", "--api-key", KEY], env), await runFireconnect(["pi", "on"], env));
+    const before = await readJson(piSettingsPath(home));
+
+    const prevHome = process.env.HOME;
+    const prevFilter = process.env.NEXUS_PLAN_CATALOG_FILTER;
+    process.env.HOME = home;
+    process.env.NEXUS_PLAN_CATALOG_FILTER = "0";
+    setServerlessCatalogSnapshot({ ...buildServerlessCatalogSnapshot([]), entries: [autoCatalogEntry()], limitedToAuto: true });
+    try {
+      await refreshPiCatalogForHome(home);
+    } finally {
+      setServerlessCatalogSnapshot(null);
+      process.env.HOME = prevHome;
+      if (prevFilter === undefined) delete process.env.NEXUS_PLAN_CATALOG_FILTER;
+      else process.env.NEXUS_PLAN_CATALOG_FILTER = prevFilter;
+    }
+    const settings = await readJson(piSettingsPath(home));
+    assert.equal(settings.defaultModel, before.defaultModel);
+    assert.deepEqual(settings.enabledModels, before.enabledModels);
   });
 
   it("upgrade drops a FireRouter default and keeps its provider-key headers for Nexus Auto", async () => {

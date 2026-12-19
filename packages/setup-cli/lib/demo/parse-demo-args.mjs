@@ -202,6 +202,10 @@ export function parseDemoArgs(rest, ctx, { deprecated = false } = {}) {
     throw new Error(`${flag} applies only to \`nexus codex on\`. Run: nexus help`);
   }
 
+  if (ctx.cooldownFromFlag) {
+    throw new Error("--cooldown applies only to `nexus feedback`. Run: nexus feedback --help");
+  }
+
   if (ctx.clean) {
     return { kind: "demo", ctx, deprecated };
   }

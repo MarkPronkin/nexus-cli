@@ -1,10 +1,15 @@
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, writeFile, mkdir, access, chmod, lstat, rm, stat, symlink } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
+import { providerBackupPath, providerStatePath, removeCustomClaudeCommands, resolveDataDir, userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
+import { claudeRateCommandPath, installClaudeRateCommand } from "../../lib/harnesses/claude/rate-hook.mjs";
+import { claudeRetryCommandPath, installClaudeRetryCommand } from "../../lib/harnesses/claude/retry-command.mjs";
+import { migrateClaudeRetryCommandOnUpgrade } from "../../lib/harnesses/claude/upgrade-migrations.mjs";
+import { FIREWORKS_BASE_URL } from "../../lib/fireworks/model-id.mjs";
 import { thirdPartyDir } from "../../lib/harnesses/claude-desktop/profile-lane.mjs";
 import { opencodeBackupPath, opencodeConfigPath, opencodeDataDir } from "../../lib/harnesses/opencode/core.mjs";
 import { piAuthPath, piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
@@ -15,7 +20,7 @@ import { CODEX_AUTO_MODEL_SLUG } from "../../lib/harnesses/codex/catalog.mjs";
 import { patchCodexCatalogRefRaw } from "../../lib/harnesses/codex/toml-patch.mjs";
 import { globalConfigPath, recordHarnessCustomPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { writeJson } from "../../lib/io/json.mjs";
-import { FW_CODEX_KEY, seedKeychainConfig, seedServerlessCatalogCache, mockServerlessModel, importSpecifier, isolatedProfileEnv, IS_WINDOWS, itIfSymlinks, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
+import { FW_CLAUDE_KEY, FW_CODEX_KEY, seedKeychainConfig, seedServerlessCatalogCache, mockServerlessModel, importSpecifier, isolatedProfileEnv, IS_WINDOWS, itIfPosix, itIfSymlinks, runCli, runFireconnect, supportsVscodeSqlite, withIsolatedProfileEnv, withTempHome } from "../helpers.mjs";
 import { fileURLToPath } from "node:url";
 import * as registry from "../../lib/harness/registry.mjs";
 import { HARNESS } from "../../lib/harness/id.mjs";
@@ -1581,6 +1586,367 @@ describe("uninstall after an interrupted on", () => {
 
         assert.equal(await readFile(defaultHooksPath, "utf8"), "{}\n", "stranded default Codex hooks.json restored on uninstall");
         assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  });
+
+  it("removes managed Claude /retry and /rate commands from recorded custom profiles during uninstall while preserving user-owned files", async () => {
+    await withTempHome("uninstall-claude-custom-commands-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const projectSettings = path.join(home, "work-project", ".claude", "settings.json");
+        const foreignProjectSettings = path.join(home, "foreign-project", ".claude", "settings.json");
+        const arbitrarySettings = path.join(home, "settings.json");
+        await mkdir(path.dirname(projectSettings), { recursive: true });
+        await mkdir(path.dirname(foreignProjectSettings), { recursive: true });
+        await writeJson(projectSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+        await writeJson(foreignProjectSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+        await writeJson(arbitrarySettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+
+        await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: projectSettings }, true);
+        await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: foreignProjectSettings }, true);
+        await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: arbitrarySettings }, true);
+
+        const foreignRetryPath = claudeRetryCommandPath(foreignProjectSettings, { home });
+        await mkdir(path.dirname(foreignRetryPath), { recursive: true });
+        await writeFile(foreignRetryPath, "# user-owned retry\n", { mode: 0o600 });
+
+        assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), true);
+        await installClaudeRateCommand(projectSettings, { home });
+        await installClaudeRateCommand(arbitrarySettings, { home });
+        const projectRetryPath = claudeRetryCommandPath(projectSettings, { home });
+        const projectRatePath = claudeRateCommandPath(projectSettings, { home });
+        const userRetryPath = claudeRetryCommandPath(arbitrarySettings, { home });
+        const userRatePath = claudeRateCommandPath(arbitrarySettings, { home });
+        assert.equal(await pathExists(projectRetryPath), true);
+        assert.equal(await pathExists(projectRatePath), true);
+        assert.equal(await pathExists(userRetryPath), true);
+        assert.equal(await pathExists(userRatePath), true);
+
+        await runUninstallCommand(
+          { home, force: true },
+          { checkProcesses: async () => {} },
+        );
+
+        assert.equal(await pathExists(projectRetryPath), false, "custom project retry.md removed on uninstall");
+        assert.equal(await pathExists(projectRatePath), false, "custom project rate.md removed on uninstall");
+        assert.equal(await pathExists(userRetryPath), false, "shared user retry.md removed on uninstall");
+        assert.equal(await pathExists(userRatePath), false, "shared user rate.md removed on uninstall");
+        assert.equal(await readFile(foreignRetryPath, "utf8"), "# user-owned retry\n", "user-owned foreign retry.md preserved");
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+
+    await withTempHome("uninstall-claude-default-and-custom-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const defaultSettings = userSettingsPath(home);
+        const projectSettings = path.join(home, "repo", ".claude", "settings.json");
+        await mkdir(path.dirname(defaultSettings), { recursive: true });
+        await mkdir(path.dirname(projectSettings), { recursive: true });
+        await writeFile(defaultSettings, '{"theme":"dark"}\n', { mode: 0o600 });
+        await writeJson(projectSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+
+        await runFireconnect(["login", "--api-key", FW_CLAUDE_KEY], { HOME: home });
+        const onRes = await runFireconnect(["claude", "on"], { HOME: home });
+        assert.equal(onRes.code, 0, onRes.stderr);
+
+        await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: projectSettings }, true);
+        await installClaudeRetryCommand(projectSettings, { home });
+        await installClaudeRateCommand(projectSettings, { home });
+        const defaultRetryPath = claudeRetryCommandPath(defaultSettings, { home });
+        const projectRetryPath = claudeRetryCommandPath(projectSettings, { home });
+        const projectRatePath = claudeRateCommandPath(projectSettings, { home });
+        assert.equal(await pathExists(defaultRetryPath), true);
+        assert.equal(await pathExists(projectRetryPath), true);
+        assert.equal(await pathExists(projectRatePath), true);
+
+        await runUninstallCommand(
+          { home, force: true },
+          { checkProcesses: async () => {} },
+        );
+
+        assert.equal(await pathExists(defaultRetryPath), false, "default retry.md removed");
+        assert.equal(await pathExists(projectRetryPath), false, "custom project retry.md removed");
+        assert.equal(await pathExists(projectRatePath), false, "custom project rate.md removed");
+        assert.equal(await readFile(defaultSettings, "utf8"), '{"theme":"dark"}\n');
+        assert.equal(await pathExists(path.join(home, ".nexus")), false);
+      });
+    });
+  });
+
+  itIfPosix("aborts uninstall and keeps ~/.nexus when unrouted default Claude has recorded retry.md that is unreadable", async () => {
+    if (typeof process.getuid === "function" && process.getuid() === 0) {
+      return;
+    }
+    await withTempHome("uninstall-claude-unrouted-unreadable-retry-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const defaultSettings = userSettingsPath(home);
+        const defaultDataDir = resolveDataDir({ home });
+        const retryPath = claudeRetryCommandPath(defaultSettings, { home });
+        await mkdir(path.dirname(defaultSettings), { recursive: true });
+        await mkdir(defaultDataDir, { recursive: true });
+        await writeJson(defaultSettings, { env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } });
+        await installClaudeRetryCommand(defaultSettings, { home });
+        await writeJson(providerStatePath(defaultDataDir), {
+          retryCommandInstalled: true,
+          retryCommandPaths: [retryPath],
+        });
+
+        const prevExitCode = process.exitCode;
+        await chmod(retryPath, 0o000);
+        try {
+          process.exitCode = 0;
+          await runUninstallCommand(
+            { home, force: true },
+            { checkProcesses: async () => {} },
+          );
+          assert.equal(process.exitCode, 1, "uninstall must abort on unreadable recorded default retry.md");
+          assert.equal(await pathExists(path.join(home, ".nexus")), true, "~/.nexus must survive aborted uninstall");
+          assert.equal(await pathExists(retryPath), true);
+        } finally {
+          await chmod(retryPath, 0o600);
+          process.exitCode = prevExitCode;
+        }
+
+        const prevExitCode2 = process.exitCode;
+        try {
+          process.exitCode = 0;
+          await runUninstallCommand(
+            { home, force: true },
+            { checkProcesses: async () => {} },
+          );
+          assert.equal(process.exitCode, 0);
+          assert.equal(await pathExists(retryPath), false);
+          assert.equal(await pathExists(path.join(home, ".nexus")), false);
+        } finally {
+          process.exitCode = prevExitCode2;
+        }
+      });
+    });
+  });
+
+  it("aborts uninstall and keeps ~/.nexus when ~/.nexus/config.json is malformed JSON", async (t) => {
+    await withTempHome("uninstall-claude-malformed-config-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const projectSettings = path.join(home, "work", ".claude", "settings.json");
+        await mkdir(path.dirname(projectSettings), { recursive: true });
+        await installClaudeRetryCommand(projectSettings, { home });
+        const projectRetry = claudeRetryCommandPath(projectSettings, { home });
+        const cfgPath = globalConfigPath(home);
+        await mkdir(path.dirname(cfgPath), { recursive: true });
+        await writeFile(cfgPath, "{malformed-json\n", { mode: 0o600 });
+
+        await assert.rejects(
+          () => removeCustomClaudeCommands(home, {
+            defaultSettingsPath: userSettingsPath(home),
+            skipDefaultIfRouted: true,
+          }),
+          /not valid JSON/,
+        );
+
+        const log = t.mock.method(console, "log", () => {});
+        const err = t.mock.method(console, "error", () => {});
+        const prevExitCode = process.exitCode;
+        try {
+          process.exitCode = 0;
+          await runUninstallCommand(
+            { home, force: true },
+            { checkProcesses: async () => {} },
+          );
+          assert.equal(process.exitCode, 1, "uninstall must abort when ~/.nexus/config.json is invalid JSON");
+          const output = [...log.mock.calls, ...err.mock.calls].map(({ arguments: args }) => args.join(" ")).join("\n");
+          assert.match(output, /Stopped before removing Nexus CLI/);
+          assert.match(output, /not valid JSON/);
+          assert.equal(await pathExists(path.join(home, ".nexus")), true, "~/.nexus must survive aborted uninstall");
+          assert.equal(await pathExists(projectRetry), true, "custom-profile retry.md must survive until config.json is repaired");
+        } finally {
+          process.exitCode = prevExitCode;
+        }
+      });
+    });
+  });
+
+  itIfPosix("does not hang during uninstall when a recorded custom Claude settingsPath is a FIFO", async (t) => {
+    await withTempHome("uninstall-claude-custom-fifo-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const fifoSettings = path.join(home, "fifo-project", ".claude", "settings.json");
+        await mkdir(path.dirname(fifoSettings), { recursive: true });
+        try {
+          execFileSync("mkfifo", [fifoSettings]);
+        } catch {
+          return;
+        }
+        await recordHarnessCustomPath(home, HARNESS.CLAUDE, { settingsPath: fifoSettings }, true);
+        await installClaudeRetryCommand(fifoSettings, { home });
+        const retryPath = claudeRetryCommandPath(fifoSettings, { home });
+        assert.equal(await pathExists(retryPath), true);
+
+        const logs = [];
+        const logMock = t.mock.method(console, "log", (...args) => {
+          logs.push(args.join(" "));
+        });
+        const prevExitCode = process.exitCode;
+        try {
+          process.exitCode = 0;
+          await runUninstallCommand(
+            { home, force: true },
+            { checkProcesses: async () => {} },
+          );
+          assert.equal(process.exitCode, 0);
+          assert.equal(await pathExists(retryPath), false);
+          assert.equal(await pathExists(path.join(home, ".nexus")), false);
+          assert.match(logs.join("\n"), /is not a regular file, so Nexus did not inspect or restore it/);
+        } finally {
+          logMock.mock.restore();
+          process.exitCode = prevExitCode;
+        }
+      });
+    });
+  });
+
+  it("skips recorded Windows UNC Claude custom paths and dataDirs during uninstall without probing UNC targets", async () => {
+    await withTempHome("uninstall-claude-unc-", async (home) => {
+      const victimSettings = path.join(home, "unc-victim", ".claude", "settings.json");
+      const victimRetry = claudeRetryCommandPath(victimSettings, { home });
+      const victimRate = claudeRateCommandPath(victimSettings, { home });
+      const victimDataDir = path.join(home, "unc-data");
+      const viaUncDataSettings = path.join(home, "via-unc-data", ".claude", "settings.json");
+      const viaUncDataRecordedDir = path.join(home, "unc-recorded-only");
+      const viaUncDataRecordedRetry = path.join(viaUncDataRecordedDir, "commands", "retry.md");
+      const localCustomSettings = path.join(home, "local-proj", ".claude", "settings.json");
+      const localCustomRetry = claudeRetryCommandPath(localCustomSettings, { home });
+
+      await mkdir(path.dirname(victimSettings), { recursive: true });
+      await mkdir(victimDataDir, { recursive: true });
+      await mkdir(path.dirname(viaUncDataSettings), { recursive: true });
+      await mkdir(path.dirname(viaUncDataRecordedRetry), { recursive: true });
+      await mkdir(path.dirname(localCustomSettings), { recursive: true });
+
+      await writeJson(victimSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      await installClaudeRetryCommand(victimSettings, { home });
+      await installClaudeRateCommand(victimSettings, { home });
+      await writeJson(viaUncDataSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      await writeJson(providerStatePath(victimDataDir), { retryCommandPaths: [viaUncDataRecordedRetry] });
+      await writeFile(viaUncDataRecordedRetry, await readFile(victimRetry, "utf8"), { mode: 0o600 });
+      await writeJson(localCustomSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      await installClaudeRetryCommand(localCustomSettings, { home });
+
+      // On POSIX, prefixing a leading slash produces a "//" path that matches
+      // the win32 UNC guard while still pointing at the real victim file if
+      // the guard ever failed. On Windows, use a synthetic UNC literal.
+      const uncVictimSettings = process.platform === "win32"
+        ? "\\\\nexus-unc-test.invalid\\share\\settings.json"
+        : `/${victimSettings}`;
+      const uncVictimDataDir = process.platform === "win32"
+        ? "\\\\nexus-unc-test.invalid\\share\\data"
+        : `/${victimDataDir}`;
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: false,
+            provider: "fireworks",
+            customPaths: [
+              { settingsPath: uncVictimSettings },
+              { settingsPath: viaUncDataSettings, dataDir: uncVictimDataDir },
+              { settingsPath: localCustomSettings },
+            ],
+          },
+        },
+      });
+
+      const globalCmdUrl = new URL("../../lib/cli/commands/global.mjs", import.meta.url).href;
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const logs = [];
+           const origLog = console.log;
+           console.log = (...args) => { logs.push(args.join(" ")); };
+           Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+           const { runUninstallCommand } = await import(${JSON.stringify(globalCmdUrl)});
+           process.exitCode = 0;
+           await runUninstallCommand({ home: ${JSON.stringify(home)}, force: true }, { checkProcesses: async () => {} });
+           console.log = origLog;
+           process.stdout.write(JSON.stringify({ exitCode: process.exitCode, logs }));`,
+        ],
+        {
+          env: {
+            ...process.env,
+            ...isolatedProfileEnv(home),
+            HOME: home,
+            USERPROFILE: home,
+            NEXUS_TEST: "1",
+            NEXUS_SECRET_STORE: "memory",
+          },
+          encoding: "utf8",
+        },
+      );
+      const parsed = JSON.parse(out.trim().split("\n").pop());
+      assert.equal(parsed.exitCode, 0);
+      assert.match(parsed.logs.join("\n"), /is a Windows network path, so Nexus did not inspect or restore it/);
+      assert.equal(await pathExists(localCustomRetry), false, "local custom profile retry.md removed");
+      assert.equal(await pathExists(victimRetry), true, "UNC victim retry.md must never be probed or removed");
+      assert.equal(await pathExists(victimRate), true, "UNC victim rate.md must never be probed or removed");
+      assert.equal(await pathExists(viaUncDataRecordedRetry), true, "UNC dataDir state must never be opened");
+    });
+  });
+
+  it("preserves recorded custom Claude commands when uninstall aborts on mismatched default snapshot backup", async () => {
+    await withTempHome("uninstall-claude-mismatched-snapshot-", async (home) => {
+      await withIsolatedUninstallEnv(home, async () => {
+        const defaultSettings = userSettingsPath(home);
+        const defaultDataDir = resolveDataDir({ home });
+        const customSettings = path.join(home, "custom-proj", ".claude", "settings.json");
+        const otherSettings = path.join(home, "other-proj", ".claude", "settings.json");
+
+        await mkdir(path.dirname(defaultSettings), { recursive: true });
+        await mkdir(defaultDataDir, { recursive: true });
+        await mkdir(path.dirname(customSettings), { recursive: true });
+
+        const defaultRaw = `${JSON.stringify({ env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } }, null, 2)}\n`;
+        await writeFile(defaultSettings, defaultRaw, { mode: 0o600 });
+        await writeJson(customSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+        await writeJson(providerBackupPath(defaultDataDir), {
+          configPath: path.resolve(otherSettings),
+          snapshot: { existed: true, raw: '{"theme":"dark"}\n' },
+        });
+        await writeGlobalConfig(home, {
+          harnesses: {
+            claude: {
+              enabled: true,
+              provider: "fireworks",
+              customPaths: [{ settingsPath: customSettings }],
+            },
+          },
+        });
+
+        await installClaudeRateCommand(defaultSettings, { home });
+        await installClaudeRetryCommand(defaultSettings, { home });
+        await installClaudeRateCommand(customSettings, { home });
+        await installClaudeRetryCommand(customSettings, { home });
+
+        const defaultRate = claudeRateCommandPath(defaultSettings, { home });
+        const defaultRetry = claudeRetryCommandPath(defaultSettings, { home });
+        const customRate = claudeRateCommandPath(customSettings, { home });
+        const customRetry = claudeRetryCommandPath(customSettings, { home });
+
+        const prevExitCode = process.exitCode;
+        try {
+          process.exitCode = 0;
+          await runUninstallCommand(
+            { home, force: true },
+            { checkProcesses: async () => {} },
+          );
+          assert.equal(process.exitCode, 1, "uninstall must abort when default snapshot configPath mismatches");
+          assert.equal(await pathExists(path.join(home, ".nexus")), true, "~/.nexus must survive aborted uninstall");
+          assert.equal(await readFile(defaultSettings, "utf8"), defaultRaw, "default settings.json must remain untouched");
+          assert.equal(await pathExists(defaultRate), true, "default rate.md must survive snapshot mismatch abort");
+          assert.equal(await pathExists(defaultRetry), true, "default retry.md must survive snapshot mismatch abort");
+          assert.equal(await pathExists(customRate), true, "custom profile rate.md must survive snapshot mismatch abort");
+          assert.equal(await pathExists(customRetry), true, "custom profile retry.md must survive snapshot mismatch abort");
+        } finally {
+          process.exitCode = prevExitCode;
+        }
       });
     });
   });

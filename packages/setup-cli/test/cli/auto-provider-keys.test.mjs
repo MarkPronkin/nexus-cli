@@ -1,14 +1,18 @@
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
+import process from "node:process";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { globalConfigPath, writeGlobalConfig } from "../../lib/config/global-config.mjs";
+import { GLOBAL_CONFIG_MAX_BYTES, globalConfigPath, providerKeyFingerprint, readGlobalConfig, writeGlobalConfig } from "../../lib/config/global-config.mjs";
+import { autoUnsetRetryCommand, clearSavedAutoProviderKeys, unsetAutoProviderKeys } from "../../lib/keys/auto-provider-keys.mjs";
 import { parse, stringify } from "yaml";
 import {
   deepseekBackupPath, deepseekDataDir, deepseekHomePatchPath, deepseekNexusProfile,
   patchDeepseekFireworksSettings, patchDeepseekProfilePatchEntries, removeDeepseekSavedProviderKeys,
 } from "../../lib/harnesses/deepseek/core.mjs";
 import { piModelsPath } from "../../lib/harnesses/pi/core.mjs";
+import { opencodeBackupPath, opencodeConfigPath, opencodeDataDir, OPENCODE_FIREWORKS_PROVIDER_ID } from "../../lib/harnesses/opencode/core.mjs";
 import { copilotProvidersPath } from "../../lib/harnesses/copilot-cli/config.mjs";
 import { runFireconnect, seedKeychainConfig, splitLoginArgs, withTempHome, withTempHomeEnv } from "../helpers.mjs";
 
@@ -114,6 +118,499 @@ describe("provider keys for Nexus Auto, saved with nexus auto", () => {
       const result = await ok(home, ["auto"]);
       assert.match(result.stdout, /Anthropic: Sign in to see status/);
       assert.match(result.stdout, /OpenAI: +Sign in to see status/);
+    });
+  });
+
+  for (const v2Only of [false, true]) it(`opencode: --unset removes saved copies, not user keys, from edited endpoints (${v2Only ? "v2 only" : "both schemas"})`, async () => {
+    await withTempHome("auto-keys-opencode-", async (home) => {
+      const file = opencodeConfigPath(home);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ providers: {} }));
+      await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY, "--openai-api-key", OPENAI_KEY]);
+      await ok(home, ["opencode", "on", "--api-key", FW_KEY]);
+      const original = JSON.parse(await readFile(file, "utf8"));
+      const id = OPENCODE_FIREWORKS_PROVIDER_ID;
+      const endpoint = "https://example.com/v1";
+      const key = "X-Anthropic-Api-Key";
+      const user = { [key]: "synthetic-user-key", "x-openai-api-key": OPENAI_KEY, "x-nexus-providers": "anthropic" };
+      const copy = { ...user, [key]: ANTHROPIC_KEY };
+      const other = { headers: copy };
+      const alias = { headers: copy };
+      const providers = {
+        [id]: { ...original.providers[id], settings: { baseURL: endpoint, headers: user }, headers: copy,
+          models: { alias: { ...alias, modelID: "auto", settings: { headers: user },
+            variants: [{ id: "fast", headers: user, settings: { headers: copy } }] } } },
+        "fireworks-ai": other,
+      };
+      const provider = v2Only ? {} : {
+        [id]: { ...original.provider[id], options: { baseURL: endpoint, headers: user },
+          models: { alias: { ...alias, id: "auto", options: { headers: copy },
+            variants: { fast: { headers: user }, slow: { headers: copy } } } } },
+      };
+      await writeFile(file, JSON.stringify({ ...original, provider, providers }));
+      const unset = await ok(home, ["auto", "--unset", "anthropic-api-key", "--json"]);
+      assert.deepEqual(JSON.parse(unset.stdout).keys, { anthropic: false, openai: true });
+      const after = JSON.parse(await readFile(file, "utf8"));
+      const remaining = { "x-openai-api-key": OPENAI_KEY, "x-nexus-providers": "anthropic" };
+      assert.deepEqual(after.providers[id].headers, remaining);
+      assert.deepEqual(after.providers[id].settings, { baseURL: endpoint, headers: user });
+      assert.deepEqual(after.providers[id].models.alias, { modelID: "auto", headers: remaining,
+        settings: { headers: user }, variants: [{ id: "fast", headers: user, settings: { headers: remaining } }] });
+      assert.deepEqual(after.providers["fireworks-ai"], other);
+      if (!v2Only) {
+        assert.deepEqual(after.provider[id].options, { baseURL: endpoint, headers: user });
+        assert.deepEqual(after.provider[id].models.alias, { id: "auto", headers: remaining,
+          options: { headers: remaining }, variants: { fast: { headers: user }, slow: { headers: remaining } } });
+      }
+    });
+  });
+
+  it("opencode: --unset removes rotated keys from trusted providers and aliases", async () => {
+    await withTempHome("auto-keys-opencode-rotate-", async (home) => {
+      const file = opencodeConfigPath(home);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ providers: {} }));
+      await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY]);
+      await ok(home, ["opencode", "on", "--api-key", FW_KEY]);
+      const config = JSON.parse(await readFile(file, "utf8"));
+      const id = OPENCODE_FIREWORKS_PROVIDER_ID;
+      const key = "x-anthropic-api-key";
+      const remaining = { "x-nexus-providers": "anthropic", "X-Custom": "keep" };
+      const headers = { ...remaining, [key]: ANTHROPIC_KEY };
+      const foreign = {
+        modelID: "auto", settings: { baseURL: "https://example.com/v1" },
+        variants: [{ id: "fast", headers: { [key]: "synthetic-user-key" } }],
+      };
+      config.provider[id].models.alias = {
+        id: "auto", options: { headers }, variants: { fast: { headers } },
+      };
+      config.providers[id].models.alias = {
+        modelID: "auto", headers, variants: [{ id: "fast", settings: { headers } }],
+      };
+      config.providers[id].models.foreign = foreign;
+      await writeFile(file, JSON.stringify(config));
+      await ok(home, ["auto", "--anthropic-api-key", "sk-ant-example-rotated-0001"]);
+      const before = JSON.parse(await readFile(file, "utf8"));
+      assert.equal(before.provider[id].options.headers[key], ANTHROPIC_KEY);
+      assert.equal(before.providers[id].headers[key], ANTHROPIC_KEY);
+
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      const after = JSON.parse(await readFile(file, "utf8"));
+      assert.equal(after.provider[id].options.headers[key], undefined);
+      assert.equal(after.providers[id].headers[key], undefined);
+      assert.deepEqual(after.provider[id].models.alias, {
+        id: "auto", options: { headers: remaining }, variants: { fast: { headers: remaining } },
+      });
+      assert.deepEqual(after.providers[id].models.alias, {
+        modelID: "auto", headers: remaining, variants: [{ id: "fast", settings: { headers: remaining } }],
+      });
+      assert.deepEqual(after.providers[id].models.foreign, foreign);
+    });
+  });
+
+  for (const unreadable of [false, true]) it(`opencode: --unset scrubs trusted headers by name ${unreadable ? "with an unreadable global config" : "on retry after the global key was cleared"}`, async () => {
+    await withTempHome("auto-keys-opencode-fallback-", async (home) => {
+      const file = opencodeConfigPath(home);
+      const global = globalConfigPath(home);
+      const args = ["auto", "--unset", "anthropic-api-key"];
+      const invalidJson = "{";
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ providers: {} }));
+      await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY]);
+      await ok(home, ["opencode", "on", "--api-key", FW_KEY]);
+      const config = JSON.parse(await readFile(file, "utf8"));
+      const id = OPENCODE_FIREWORKS_PROVIDER_ID;
+      const key = "x-anthropic-api-key";
+      const remaining = { "X-Custom": "keep" };
+      const headers = { ...remaining, [key]: ANTHROPIC_KEY };
+      const foreign = { modelID: "auto", settings: { baseURL: "https://example.com/v1" }, headers };
+      assert.equal(config.provider[id].options.headers[key], ANTHROPIC_KEY);
+      assert.equal(config.providers[id].headers[key], ANTHROPIC_KEY);
+      config.provider[id].models.alias = { id: "auto", options: { headers }, variants: { fast: { headers } } };
+      config.providers[id].models.alias = { modelID: "auto", settings: { headers }, variants: [{ id: "fast", headers }] };
+      config.providers[id].models.foreign = foreign;
+
+      if (unreadable) {
+        await writeFile(global, invalidJson);
+      } else {
+        await writeFile(file, invalidJson);
+        assert.match((await ok(home, args)).stdout, /Couldn't update OpenCode's settings/);
+        assert.equal(JSON.parse(await readFile(global, "utf8")).anthropicApiKey, "");
+      }
+      await writeFile(file, JSON.stringify(config));
+      const result = await runFireconnect(args, env(home));
+      if (unreadable) {
+        assert.notEqual(result.code, 0);
+        assert.match(result.stderr, /Couldn't read the global config/);
+        assert.equal(await readFile(global, "utf8"), invalidJson);
+      } else {
+        assert.equal(result.code, 0, result.stderr);
+      }
+      assert.match(result.stdout, /Removed the saved Anthropic key from OpenCode/);
+      const after = JSON.parse(await readFile(file, "utf8"));
+      assert.equal(after.provider[id].options.headers[key], undefined);
+      assert.equal(after.providers[id].headers[key], undefined);
+      assert.deepEqual(after.provider[id].models.alias, {
+        id: "auto", options: { headers: remaining }, variants: { fast: { headers: remaining } },
+      });
+      assert.deepEqual(after.providers[id].models.alias, {
+        modelID: "auto", settings: { headers: remaining }, variants: [{ id: "fast", headers: remaining }],
+      });
+      assert.deepEqual(after.providers[id].models.foreign, unreadable ? foreign : { ...foreign, headers: remaining });
+    });
+  });
+
+  it("opencode: --unset retried after a failed OpenCode write still removes the saved copy from an edited endpoint", async () => {
+    await withTempHome("auto-keys-opencode-retry-", async (home) => {
+      const file = opencodeConfigPath(home);
+      const args = ["auto", "--unset", "anthropic-api-key"];
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ providers: {} }));
+      await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY]);
+      await ok(home, ["opencode", "on", "--api-key", FW_KEY]);
+      const config = JSON.parse(await readFile(file, "utf8"));
+      const id = OPENCODE_FIREWORKS_PROVIDER_ID;
+      const key = "x-anthropic-api-key";
+      const user = { "X-Custom": "keep", [key]: "synthetic-user-key" };
+      config.providers[id].models.edited = {
+        modelID: "auto", settings: { baseURL: "https://example.com/v1", headers: user },
+        headers: { "X-Custom": "keep", [key]: ANTHROPIC_KEY },
+      };
+      await writeFile(file, "{");
+      const failed = (await ok(home, args)).stdout;
+      assert.match(failed, /Removed the saved Anthropic key\./);
+      assert.match(failed, /Couldn't update OpenCode's settings\. Once they can be read and written, run nexus auto --unset anthropic-api-key again\./);
+      const pending = JSON.parse(await readFile(globalConfigPath(home), "utf8"));
+      assert.equal(pending.anthropicApiKey, "");
+      assert.equal(pending.pendingProviderKeyCleanup[key].length, 1);
+      assert.doesNotMatch(JSON.stringify(pending), new RegExp(ANTHROPIC_KEY));
+
+      await writeFile(file, JSON.stringify(config));
+      assert.match((await ok(home, args)).stdout, /Removed the saved Anthropic key from OpenCode/);
+      const after = JSON.parse(await readFile(file, "utf8"));
+      assert.deepEqual(after.providers[id].models.edited, {
+        modelID: "auto", settings: { baseURL: "https://example.com/v1", headers: user }, headers: { "X-Custom": "keep" },
+      });
+      assert.doesNotMatch(await readFile(file, "utf8"), new RegExp(ANTHROPIC_KEY));
+      assert.equal(JSON.parse(await readFile(globalConfigPath(home), "utf8")).pendingProviderKeyCleanup, undefined);
+    });
+  });
+
+  it("opencode: the retry hint after a failed OpenCode write names a custom --home", async () => {
+    await withTempHome("auto-keys-opencode-home-", async (home) => {
+      await withTempHome("auto-keys-opencode-shell-home-", async (shellHome) => {
+        await writeGlobalConfig(home, { anthropicApiKey: ANTHROPIC_KEY, harnesses: { opencode: { enabled: true, provider: "fireworks" } } });
+        await writeGlobalConfig(shellHome, { anthropicApiKey: "sk-ant-example-other-0001" });
+        const file = opencodeConfigPath(home);
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, "{");
+        const result = await runFireconnect(["auto", "--home", home, "--unset", "anthropic-api-key"], env(shellHome));
+        assert.equal(result.code, 0, result.stderr);
+        const resolved = path.resolve(home).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        assert.match(result.stdout, new RegExp(`, run nexus auto --home ['"]?${resolved}['"]? --unset anthropic-api-key again`));
+        assert.equal(JSON.parse(await readFile(globalConfigPath(shellHome), "utf8")).anthropicApiKey, "sk-ant-example-other-0001");
+      });
+    });
+  });
+
+  it("the retry hint quotes a custom --home for Command Prompt, or names the flag when quoting can't hold", (t) => {
+    const shellHome = process.env.HOME;
+    t.after(() => {
+      if (shellHome === undefined) delete process.env.HOME;
+      else process.env.HOME = shellHome;
+    });
+    process.env.HOME = path.resolve("/example/shell-home");
+    assert.equal(autoUnsetRetryCommand(process.env.HOME, ["anthropic"], "win32"), "nexus auto --unset anthropic-api-key");
+    const home = path.resolve("/example/alt home");
+    assert.equal(autoUnsetRetryCommand(home, ["anthropic"], "win32"), `nexus auto --home "${home}" --unset anthropic-api-key`);
+    assert.equal(autoUnsetRetryCommand(home, ["anthropic"], "linux"), `nexus auto --home '${home}' --unset anthropic-api-key`);
+    for (const odd of ["/example/50%off", "/example/a&b", "/example/bang!", "/example/$env", "/example/tick`n", "/example/smart\u201Cquote"]) {
+      assert.equal(autoUnsetRetryCommand(path.resolve(odd), ["anthropic"], "win32"),
+        "nexus auto --unset anthropic-api-key with the same --home");
+    }
+    assert.equal(autoUnsetRetryCommand(path.resolve("/example/line\nbreak"), ["openai"], "linux"),
+      "nexus auto --unset openai-api-key with the same --home");
+  });
+
+  it("clearing a saved key leaves a key saved after it was read, and still records the old key's fingerprint", async () => {
+    await withTempHome("auto-keys-clear-race-", async (home) => {
+      const replacement = "sk-ant-example-replacement-0002";
+      await writeGlobalConfig(home, { anthropicApiKey: replacement });
+      const { pending, cleared, replaced } = await clearSavedAutoProviderKeys(home, ["anthropic"], { anthropic: ANTHROPIC_KEY });
+      assert.deepEqual([...cleared], []);
+      assert.deepEqual([...replaced], ["anthropic"]);
+      assert.deepEqual(pending["x-anthropic-api-key"], [providerKeyFingerprint(ANTHROPIC_KEY)]);
+      const config = await readGlobalConfig(home);
+      assert.equal(config.anthropicApiKey, replacement);
+      assert.deepEqual(config.pendingProviderKeyCleanup, pending);
+
+      const logout = await clearSavedAutoProviderKeys(home, ["anthropic"], { anthropic: ANTHROPIC_KEY }, { any: true });
+      assert.deepEqual([...logout.cleared], ["anthropic"]);
+      assert.equal((await readGlobalConfig(home)).anthropicApiKey, "");
+      assert.deepEqual(logout.pending["x-anthropic-api-key"],
+        [providerKeyFingerprint(ANTHROPIC_KEY), providerKeyFingerprint(replacement)]);
+    });
+  });
+
+  it("clearing a key another unset already removed reports it removed", async () => {
+    await withTempHome("auto-keys-clear-gone-", async (home) => {
+      const { cleared, replaced } = await clearSavedAutoProviderKeys(home, ["anthropic"], { anthropic: ANTHROPIC_KEY });
+      assert.deepEqual([...cleared], ["anthropic"]);
+      assert.deepEqual([...replaced], []);
+    });
+  });
+
+  it("keeps every pending fingerprint, however many cleanups failed", async () => {
+    await withTempHome("auto-keys-pending-many-", async (home) => {
+      for (let index = 0; index < 12; index += 1) {
+        await clearSavedAutoProviderKeys(home, ["anthropic"], { anthropic: `sk-ant-example-pending-${index}` });
+      }
+      const pending = (await readGlobalConfig(home)).pendingProviderKeyCleanup["x-anthropic-api-key"];
+      assert.equal(pending.length, 12);
+      assert.ok(pending.includes(providerKeyFingerprint("sk-ant-example-pending-0")));
+    });
+  });
+
+  it("opencode: --unset removes the saved copy from an edited endpoint in a --config-path config", async () => {
+    await withTempHome("auto-keys-opencode-custom-", async (home) => {
+      const file = path.join(home, "custom", "opencode.json");
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ providers: {} }));
+      await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY]);
+      await ok(home, ["opencode", "on", "--config-path", file, "--api-key", FW_KEY]);
+      const config = JSON.parse(await readFile(file, "utf8"));
+      const id = OPENCODE_FIREWORKS_PROVIDER_ID;
+      config.providers[id].models.edited = {
+        modelID: "auto", settings: { baseURL: "https://example.com/v1" }, headers: { "x-anthropic-api-key": ANTHROPIC_KEY },
+      };
+      await writeFile(file, JSON.stringify(config));
+      assert.match((await ok(home, ["auto", "--unset", "anthropic-api-key"])).stdout, /Removed the saved Anthropic key from OpenCode/);
+      assert.doesNotMatch(await readFile(file, "utf8"), new RegExp(ANTHROPIC_KEY));
+      assert.equal(JSON.parse(await readFile(globalConfigPath(home), "utf8")).pendingProviderKeyCleanup, undefined);
+    });
+  });
+
+  it("logout removes a copy only a pending fingerprint still identifies", async () => {
+    await withTempHome("auto-keys-logout-pending-", async (home) => {
+      const file = opencodeConfigPath(home);
+      await mkdir(path.dirname(file), { recursive: true });
+      await writeFile(file, JSON.stringify({ providers: {} }));
+      await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY]);
+      await ok(home, ["opencode", "on", "--api-key", FW_KEY]);
+      const config = JSON.parse(await readFile(file, "utf8"));
+      const id = OPENCODE_FIREWORKS_PROVIDER_ID;
+      config.providers[id].models.edited = {
+        modelID: "auto", settings: { baseURL: "https://example.com/v1" }, headers: { "x-anthropic-api-key": ANTHROPIC_KEY },
+      };
+      await writeFile(file, "{");
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      await writeFile(file, JSON.stringify(config));
+
+      await ok(home, ["logout"]);
+      assert.doesNotMatch(await readFile(file, "utf8"), new RegExp(ANTHROPIC_KEY));
+      assert.equal(JSON.parse(await readFile(globalConfigPath(home), "utf8")).pendingProviderKeyCleanup, undefined);
+    });
+  });
+
+  async function opencodeWithEditedCopy(home, file = opencodeConfigPath(home)) {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify({ providers: {} }));
+    await ok(home, ["auto", "--anthropic-api-key", ANTHROPIC_KEY]);
+    await ok(home, ["opencode", "on", ...(file === opencodeConfigPath(home) ? [] : ["--config-path", file]), "--api-key", FW_KEY]);
+    const config = JSON.parse(await readFile(file, "utf8"));
+    config.providers[OPENCODE_FIREWORKS_PROVIDER_ID].models.edited = {
+      modelID: "auto", settings: { baseURL: "https://example.com/v1" }, headers: { "x-anthropic-api-key": ANTHROPIC_KEY },
+    };
+    return config;
+  }
+
+  const pendingFingerprints = async (home) =>
+    (await readGlobalConfig(home)).pendingProviderKeyCleanup["x-anthropic-api-key"] ?? [];
+
+  it("opencode: --unset writes through a symlinked config and keeps the link", async () => {
+    await withTempHome("auto-keys-opencode-symlink-", async (home) => {
+      const file = opencodeConfigPath(home);
+      const config = await opencodeWithEditedCopy(home);
+      const target = path.join(home, "dotfiles", "opencode.json");
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, JSON.stringify(config));
+      await unlink(file);
+      await symlink(target, file);
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.ok((await lstat(file)).isSymbolicLink());
+      assert.doesNotMatch(await readFile(target, "utf8"), new RegExp(ANTHROPIC_KEY));
+      assert.deepEqual(await pendingFingerprints(home), []);
+    });
+  });
+
+  it("opencode: --unset keeps the fingerprint when a config is a named pipe", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("auto-keys-opencode-fifo-", async (home) => {
+      const file = path.join(home, "custom", "opencode.json");
+      await opencodeWithEditedCopy(home, file);
+      await unlink(file);
+      execFileSync("mkfifo", [file]);
+      const result = await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.match(result.stdout, /Couldn't update OpenCode's settings/);
+      assert.deepEqual(await pendingFingerprints(home), [providerKeyFingerprint(ANTHROPIC_KEY)]);
+    });
+  });
+
+  it("opencode: --unset keeps the fingerprint when an OpenCode backup can't be read", async () => {
+    await withTempHome("auto-keys-opencode-bad-backup-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      await writeFile(path.join(opencodeDataDir(home), "config-backup.0123456789abcdef.json"), "{");
+      const result = await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.match(result.stdout, /an OpenCode backup couldn't be read, so a config it names may still hold one\. Once that backup can be read, run nexus auto --unset anthropic-api-key again\./);
+      assert.deepEqual(await pendingFingerprints(home), [providerKeyFingerprint(ANTHROPIC_KEY)]);
+      assert.doesNotMatch(await readFile(opencodeConfigPath(home), "utf8"), new RegExp(ANTHROPIC_KEY));
+    });
+  });
+
+  it("logout says a harness still holds a copy when OpenCode cleanup fails", async () => {
+    await withTempHome("auto-keys-logout-incomplete-", async (home) => {
+      await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), "{");
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      await ok(home, ["logout"]);
+      const result = await ok(home, ["logout"]);
+      assert.match(result.stdout, /Couldn't update OpenCode's settings/);
+      assert.match(result.stdout, /a harness still holds a copy/);
+      assert.doesNotMatch(result.stdout, /removed the saved provider keys from this machine/);
+    });
+  });
+
+  for (const signedIn of [false, true]) {
+  it(`logout --json warns when OpenCode still holds a provider key copy, and its retry command removes it (${signedIn ? "signed in" : "no stored key"})`, async () => {
+    await withTempHome("auto-keys-logout-json-incomplete-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), `${JSON.stringify(config)},`);
+      // Signed out first: the failed cleanup keeps only the fingerprint.
+      if (!signedIn) await ok(home, ["logout"]);
+      const first = await runFireconnect(["logout", "--json"], env(home));
+      assert.equal(first.code, 0, first.stderr);
+      const result = JSON.parse(first.stdout.trim().split("\n").at(-1));
+      assert.equal(result.ok, true);
+      assert.ok(result.warnings.some((warning) => /a harness still holds a copy of a removed provider key.*run nexus auto --unset anthropic-api-key again\.$/i.test(warning)),
+        JSON.stringify(result.warnings));
+      assert.ok(result.warnings.every((warning) => !warning.includes("\u001b")));
+      assert.equal(result.warnings.some((warning) => /only removed from this machine/.test(warning)), signedIn, "the stored-key branch ran");
+      assert.match(await readFile(opencodeConfigPath(home), "utf8"), new RegExp(ANTHROPIC_KEY));
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.doesNotMatch(await readFile(opencodeConfigPath(home), "utf8"), new RegExp(ANTHROPIC_KEY));
+    });
+  });
+  }
+
+  it("opencode: --unset keeps the fingerprint when a backup names no config it can check", async () => {
+    await withTempHome("auto-keys-opencode-empty-backup-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      await writeFile(path.join(opencodeDataDir(home), "config-backup.0123456789abcdef.json"), "{}", { mode: 0o600 });
+      const result = await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.match(result.stdout, /an OpenCode backup couldn't be read/);
+      assert.deepEqual(await pendingFingerprints(home), [providerKeyFingerprint(ANTHROPIC_KEY)]);
+      assert.doesNotMatch(await readFile(opencodeConfigPath(home), "utf8"), new RegExp(ANTHROPIC_KEY));
+    });
+  });
+
+  it("opencode: --unset scrubs an OpenCode config an interrupted first `on` never registered", async () => {
+    await withTempHome("auto-keys-opencode-unregistered-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      const global = JSON.parse(await readFile(globalConfigPath(home), "utf8"));
+      delete global.harnesses.opencode;
+      await writeFile(globalConfigPath(home), JSON.stringify(global));
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.doesNotMatch(await readFile(opencodeConfigPath(home), "utf8"), new RegExp(ANTHROPIC_KEY));
+    });
+  });
+
+  it("opencode: --unset ignores a backup whose name doesn't match the config it points at", async () => {
+    await withTempHome("auto-keys-opencode-forged-backup-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      const elsewhere = path.join(home, "elsewhere", "opencode.json");
+      await mkdir(path.dirname(elsewhere), { recursive: true });
+      await writeFile(elsewhere, JSON.stringify(config));
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      await writeFile(path.join(opencodeDataDir(home), "config-backup.0123456789abcdef.json"), JSON.stringify({ configPath: elsewhere }));
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.doesNotMatch(await readFile(opencodeConfigPath(home), "utf8"), new RegExp(ANTHROPIC_KEY));
+      assert.equal(await readFile(elsewhere, "utf8"), JSON.stringify(config));
+    });
+  });
+
+  it("opencode: --unset ignores a symlinked backup, even one named for the config it points at", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("auto-keys-opencode-linked-backup-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      const elsewhere = path.join(home, "elsewhere", "opencode.json");
+      await mkdir(path.dirname(elsewhere), { recursive: true });
+      await writeFile(elsewhere, JSON.stringify(config));
+      const planted = path.join(home, "planted.json");
+      await writeFile(planted, JSON.stringify({ configPath: elsewhere }));
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      await symlink(planted, opencodeBackupPath(opencodeDataDir(home), elsewhere));
+      const result = await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.match(result.stdout, /an OpenCode backup couldn't be read, so a config it names may still hold one\. Once that backup can be read, run nexus auto --unset anthropic-api-key again\./);
+      assert.equal(await readFile(elsewhere, "utf8"), JSON.stringify(config));
+      assert.deepEqual(await pendingFingerprints(home), [providerKeyFingerprint(ANTHROPIC_KEY)]);
+    });
+  });
+
+  it("opencode: --unset scrubs a config named by a backup larger than 1 MiB", async () => {
+    await withTempHome("auto-keys-opencode-large-backup-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      const elsewhere = path.join(home, "elsewhere", "opencode.json");
+      await mkdir(path.dirname(elsewhere), { recursive: true });
+      await writeFile(elsewhere, JSON.stringify(config));
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      const backup = JSON.stringify({ configPath: elsewhere, original: "x".repeat(2 * 1024 * 1024) });
+      await writeFile(opencodeBackupPath(opencodeDataDir(home), elsewhere), backup, { mode: 0o600 });
+      await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.doesNotMatch(await readFile(elsewhere, "utf8"), new RegExp(ANTHROPIC_KEY));
+      assert.deepEqual(await pendingFingerprints(home), []);
+    });
+  });
+
+  it("opencode: --unset never reads a backup over the size limit, so the config it names is left and the fingerprint kept", async () => {
+    await withTempHome("auto-keys-opencode-huge-backup-", async (home) => {
+      const config = await opencodeWithEditedCopy(home);
+      await writeFile(opencodeConfigPath(home), JSON.stringify(config));
+      const elsewhere = path.join(home, "elsewhere", "opencode.json");
+      await mkdir(path.dirname(elsewhere), { recursive: true });
+      await writeFile(elsewhere, JSON.stringify(config));
+      await mkdir(opencodeDataDir(home), { recursive: true });
+      const backup = JSON.stringify({ configPath: elsewhere, original: "x".repeat(65 * 1024 * 1024) });
+      await writeFile(opencodeBackupPath(opencodeDataDir(home), elsewhere), backup, { mode: 0o600 });
+      const result = await ok(home, ["auto", "--unset", "anthropic-api-key"]);
+      assert.match(result.stdout, /an OpenCode backup couldn't be read, so a config it names may still hold one\. Once that backup can be read, run nexus auto --unset anthropic-api-key again\./);
+      assert.equal(await readFile(elsewhere, "utf8"), JSON.stringify(config));
+      assert.deepEqual(await pendingFingerprints(home), [providerKeyFingerprint(ANTHROPIC_KEY)]);
+    });
+  });
+
+  it("logout clears a provider key saved after it chose what to clear", async () => {
+    await withTempHome("auto-keys-logout-late-", async (home) => {
+      await writeGlobalConfig(home, { openaiApiKey: OPENAI_KEY });
+      await unsetAutoProviderKeys(home, [], { any: true, stderr: true });
+      assert.equal((await readGlobalConfig(home)).openaiApiKey, "");
+    });
+  });
+
+  it("pending fingerprints never push the global config past the size it can read back", async () => {
+    await withTempHome("auto-keys-pending-size-", async (home) => {
+      const digests = Array.from({ length: 9000 }, (_, index) => providerKeyFingerprint(`sk-ant-example-size-${index}`));
+      await writeGlobalConfig(home, { pendingProviderKeyCleanup: { "x-anthropic-api-key": digests } });
+      assert.ok((await readFile(globalConfigPath(home))).length <= GLOBAL_CONFIG_MAX_BYTES);
+      const pending = await pendingFingerprints(home);
+      assert.ok(pending.length > 0 && pending.length < digests.length);
+      assert.equal(pending.at(-1), digests.at(-1));
     });
   });
 

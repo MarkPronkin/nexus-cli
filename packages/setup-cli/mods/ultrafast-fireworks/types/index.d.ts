@@ -10,8 +10,21 @@ export type Run = {
   status: { reason: string; expiresAt: number | null }
 }
 
+export type FeedbackPrompt = {
+  sessionId: string
+  status: 'remind' | 'tip' | 'submitting' | 'rated' | 'error'
+  grade?: '' | 'good' | 'bad'
+  message?: string
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    'nexus-ultrafast': { run: Shaped<Run | null>; tick: number; played: string }
+    'nexus-ultrafast': {
+      run: Shaped<Run | null>
+      tick: number
+      played: string
+      feedbackHint: string
+      feedbackPrompt: Shaped<FeedbackPrompt | null>
+    }
   }
 }

@@ -11,9 +11,9 @@ import { resolveFireworksApiKeyValue } from "../../lib/keys/api-key.mjs";
 import { FIREWORKS_API_KEY_KEYCHAIN_REF, readGlobalConfig, writeGlobalConfig } from "../../lib/config/global-config.mjs";
 import { connect } from "node:net";
 import { after, before, describe, it } from "node:test";
-import { grpcWebCall, pbDecode, pbField, pbString, pbStringAt } from "../../lib/auth/grpc-web.mjs";
+import { grpcWebCall, pbDecode, pbField, pbString, pbStringAt, pbUint } from "../../lib/auth/grpc-web.mjs";
 import { defaultReturnTo, jwtClaims, signInViaDeviceFlow, signInViaLocalhostCallback, trustedVerificationUrl } from "../../lib/auth/browser-auth.mjs";
-import { listAccountsForIdToken, mintApiKeyForAccount, mintApiKeyFromIdToken, mintedKeyName, mintedKeyStatePath, readMintedKeyState } from "../../lib/keys/mint-api-key.mjs";
+import { findAccountForIdToken, listAccountsForIdToken, mintApiKeyForAccount, mintApiKeyFromIdToken, mintedKeyName, mintedKeyStatePath, readMintedKeyState } from "../../lib/keys/mint-api-key.mjs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -70,6 +70,10 @@ describe("grpc-web codec", () => {
     // field 3, wire type 0 (varint 300) followed by a string field
     const message = Buffer.concat([Buffer.from([0x18, 0xac, 0x02]), pbString(1, "x")]);
     assert.equal(pbStringAt(pbDecode(message), 1), "x");
+  });
+
+  it("encodes a varint above the 32-bit range", () => {
+    assert.deepEqual(pbUint(1, 2 ** 32), Buffer.from([8, 128, 128, 128, 128, 16]));
   });
 
   it("parses message + trailer frames and percent-decoded errors", async () => {
@@ -1722,17 +1726,26 @@ const ROTATION_OLD_RECORD = { keyId: "old-key-id", userName: "accounts/test/user
  * `remembered` is the SSO account a previous sign-in left, offered (and
  * accepted) first.
  */
-async function rotateMachineKey(t, { rotate: rotating = true, before = "minted", verifyNew = 200, deleteStatus = 0, seed = async () => {}, sso = "", remembered = "" } = {}) {
+async function rotateMachineKey(t, { rotate: rotating = true, before = "minted", verifyNew = 200, deleteStatus = 0, seed = async () => {}, sso = "", remembered = "", keyExpiry, nexusAccount = false, accountLookupStatus = 0, accountLookupDetail = "", listedAccount = "", paginatedAccount = false } = {}) {
   return withTempHome("login-rotation-", async (home) => {
-    const envKeys = ["HOME", "DSH_HOME", "FIREWORKS_API_KEY", "SSH_CONNECTION", "NEXUS_SECRET_STORE", "NEXUS_TEST"];
+    const envKeys = ["HOME", "DSH_HOME", "FIREWORKS_API_KEY", "SSH_CONNECTION", "NEXUS_CACHE_DIR", "NEXUS_SECRET_STORE", "NEXUS_TEST"];
     const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const exitCodeBefore = process.exitCode;
+    process.exitCode = undefined;
     Object.assign(process.env, { HOME: home, FIREWORKS_API_KEY: "", SSH_CONNECTION: "test", NEXUS_SECRET_STORE: "memory", NEXUS_TEST: "1" });
     delete process.env.DSH_HOME;
+    process.env.NEXUS_CACHE_DIR = path.join(home, ".cache");
     resetSecretStoreForTests();
     const realFetch = globalThis.fetch;
     const deletes = [];
     const verified = [];
     const lines = [];
+    let requestedBrowserLifetime;
+    let requestedExpirySeconds;
+    const errorLines = [];
+    const mintedAnnotations = [];
+    const mintedParents = [];
+    let createApiKeyCalls = 0;
     let callback;
     const fetchMock = t.mock.method(globalThis, "fetch", async (input, options = {}) => {
       const url = String(input);
@@ -1743,11 +1756,43 @@ async function rotateMachineKey(t, { rotate: rotating = true, before = "minted",
         ])));
       }
       if (url.endsWith("/CreateUser")) return new Response(grpcWebFrames(Buffer.alloc(0)));
-      if (url.endsWith("/ListAccounts")) return new Response(grpcWebFrames(pbField(1, pbString(1, "accounts/test"))));
-      if (url.endsWith("/ListUsers")) return new Response(grpcWebFrames(pbField(1, pbString(1, "accounts/test/users/dev"))));
+      if (url.endsWith("/ListAccounts")) {
+        if (accountLookupStatus) return new Response(grpcWebFrames(null, { status: accountLookupStatus, detail: accountLookupDetail }));
+        if (paginatedAccount) {
+          const pageToken = pbStringAt(pbDecode(options.body.subarray(5)), 3);
+          if (!pageToken) {
+            return new Response(grpcWebFrames(Buffer.concat([
+              pbField(1, pbString(1, "accounts/page-one-account")),
+              pbString(2, "page-2"),
+            ])));
+          }
+          assert.equal(pageToken, "page-2");
+        }
+        const account = Buffer.concat([
+          pbString(1, `accounts/${listedAccount || sso || remembered || "test"}`),
+          ...(nexusAccount ? [Buffer.from([0xe0, 0x01, 0x01])] : []),
+        ]);
+        return new Response(grpcWebFrames(pbField(1, account)));
+      }
+      if (url.endsWith("/ListUsers")) {
+        const parent = pbStringAt(pbDecode(options.body.subarray(5)), 1) || `accounts/${sso || remembered || "test"}`;
+        return new Response(grpcWebFrames(pbField(1, pbString(1, `${parent}/users/dev`))));
+      }
       if (url.endsWith("/CreateApiKey")) {
+        createApiKeyCalls += 1;
+        const request = pbDecode(options.body.subarray(5));
+        requestedBrowserLifetime = request.get(3)?.[0];
+        mintedParents.push(pbStringAt(request, 1));
+        const apiKey = pbDecode(request.get(2)[0]);
+        const expiry = apiKey.get(9)?.[0];
+        requestedExpirySeconds = expiry && pbDecode(expiry).get(1)?.[0];
+        mintedAnnotations.push(...(apiKey.get(11) ?? []).map((entry) => {
+          const annotation = pbDecode(entry);
+          return [pbStringAt(annotation, 1), pbStringAt(annotation, 2)];
+        }));
         return new Response(grpcWebFrames(Buffer.concat([
           pbString(1, "new-key-id"), pbString(2, "nexus-cli-new-host"), pbString(3, ROTATION_NEW_KEY),
+          ...(keyExpiry ? [pbField(9, keyExpiry)] : []),
         ])));
       }
       if (url.endsWith("/DeleteApiKey")) {
@@ -1773,6 +1818,9 @@ async function rotateMachineKey(t, { rotate: rotating = true, before = "minted",
         callback.catch(() => {});
       }
     });
+    const errorMock = t.mock.method(console, "error", (...args) => {
+      errorLines.push(args.join(" "));
+    });
     try {
       if (before === "minted") {
         await storeApiKey(home, ROTATION_OLD_KEY, "platform", { mintedKey: ROTATION_OLD_RECORD });
@@ -1782,6 +1830,7 @@ async function rotateMachineKey(t, { rotate: rotating = true, before = "minted",
         await setSecret("fw_rotation_pasted_000000000000000000", home);
       }
       await seed(home);
+      const report = {};
       let signedIn;
       if (remembered) {
         await writeGlobalConfig(home, { ssoAccountId: remembered });
@@ -1789,27 +1838,38 @@ async function rotateMachineKey(t, { rotate: rotating = true, before = "minted",
         signedIn = await runInteractiveSignIn(home, {
           nextHint: false,
           rotate: rotating,
+          report,
           confirm: async (question) => { asked.push(question); return true; },
         });
         assert.match(asked.join("\n"), new RegExp(`${remembered}.*company SSO\\. Use it again\\?`));
       } else {
         signedIn = sso
-          ? await runSsoBrowserFlow(home, sso, { nextHint: false, rotate: rotating })
-          : await runInteractiveSignIn(home, { accountType: "platform", nextHint: false, rotate: rotating });
+          ? await runSsoBrowserFlow(home, sso, { nextHint: false, rotate: rotating, report })
+          : await runInteractiveSignIn(home, { accountType: "platform", nextHint: false, rotate: rotating, report });
       }
       await callback;
       return {
         signedIn,
+        exitCode: process.exitCode,
+        report,
+        createApiKeyCalls,
         deletes,
         verified,
         lines,
+        requestedBrowserLifetime,
+        requestedExpirySeconds,
+        errorLines,
+        mintedAnnotations,
+        mintedParents,
         storedKey: await resolveFireworksApiKeyValue({ apiKey: "", home }),
         record: await readMintedKeyState(home),
       };
     } finally {
       fetchMock.mock.restore();
       logMock.mock.restore();
+      errorMock.mock.restore();
       resetSecretStoreForTests();
+      process.exitCode = exitCodeBefore;
       for (const key of envKeys) {
         if (saved[key] === undefined) delete process.env[key];
         else process.env[key] = saved[key];
@@ -1845,6 +1905,8 @@ describe("login --force on a Platform or SSO sign-in", () => {
     assert.equal(result.signedIn, true);
     assert.equal(result.storedKey, ROTATION_NEW_KEY);
     assert.equal(result.record.keyId, "new-key-id");
+    assert.equal(result.requestedBrowserLifetime, undefined);
+    assert.equal(result.requestedExpirySeconds, undefined);
     assert.deepEqual(result.deletes.map(({ userName, keyId }) => ({ userName, keyId })), [
       { userName: ROTATION_OLD_RECORD.userName, keyId: ROTATION_OLD_RECORD.keyId },
     ]);
@@ -1926,10 +1988,21 @@ describe("login --force on a Platform or SSO sign-in", () => {
   });
 
   it("rotates through a company-SSO sign-in with that sign-in's token", async (t) => {
+    const before = Math.floor(Date.now() / 1000);
     const result = await rotateMachineKey(t, { sso: "example-account" });
     assert.equal(result.storedKey, ROTATION_NEW_KEY);
+    assert.equal(result.requestedBrowserLifetime, undefined);
+    assert.ok(result.requestedExpirySeconds >= before + 7 * 86400);
+    assert.ok(result.requestedExpirySeconds <= Math.floor(Date.now() / 1000) + 7 * 86400);
+    assert.equal(result.record.expiresAt, undefined);
     assert.deepEqual(result.deletes.map(({ keyId }) => keyId), [ROTATION_OLD_RECORD.keyId]);
     assert.equal(String(result.deletes[0].auth).toLowerCase(), `bearer ${ID_TOKEN}`.toLowerCase());
+  });
+
+  it("records the expiry returned after a company-SSO sign-in", async (t) => {
+    const keyExpiry = Buffer.from([8, 128, 177, 239, 134, 7, 16, 192, 132, 61]);
+    const result = await rotateMachineKey(t, { sso: "example-account", rotate: false, keyExpiry });
+    assert.equal(result.record.expiresAt, "2030-01-01T00:00:00.001Z");
   });
 
   it("rotates through the remembered company-SSO account offered first", async (t) => {
@@ -1942,6 +2015,68 @@ describe("login --force on a Platform or SSO sign-in", () => {
     const result = await rotateMachineKey(t, { sso: "example-account", rotate: false });
     assert.equal(result.storedKey, ROTATION_NEW_KEY);
     assert.deepEqual(result.deletes, []);
+  });
+
+  for (const nexusAccount of [true, false]) {
+    it(`mints a ${nexusAccount ? "Nexus-scoped" : "Platform unscoped"} key after company SSO`, async (t) => {
+      const result = await rotateMachineKey(t, { sso: "example-account", rotate: false, nexusAccount });
+      assert.equal(result.signedIn, true);
+      assert.equal(result.storedKey, ROTATION_NEW_KEY);
+      assert.deepEqual(result.mintedParents, ["accounts/example-account/users/dev"]);
+      assert.equal(result.record.userName, "accounts/example-account/users/dev");
+      assert.deepEqual(result.mintedAnnotations, nexusAccount ? [["fireworks.ai/key-scope", "nexus"]] : []);
+    });
+  }
+
+  it("fails closed without minting a key or echoing gateway error escapes when the company SSO account lookup fails", async (t) => {
+    const result = await rotateMachineKey(t, {
+      sso: "example-account",
+      rotate: false,
+      accountLookupStatus: 14,
+      accountLookupDetail: "\x1b]52;c;ZWFzdGVy\x07injected",
+    });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.report.signedIn, undefined);
+    assert.equal(result.report.error?.code, "server_error");
+    assert.equal(result.createApiKeyCalls, 0);
+    assert.equal(result.storedKey, ROTATION_OLD_KEY);
+    assert.deepEqual(result.mintedAnnotations, []);
+    const stderr = result.errorLines.join("\n");
+    assert.doesNotMatch(stderr, /\x1b\]|injected/);
+    assert.match(stderr, /nexus login --account example-account/);
+  });
+
+  it("returns false and suggests nexus login --force when remembered SSO rotation fails account lookup", async (t) => {
+    const result = await rotateMachineKey(t, {
+      remembered: "example-account",
+      rotate: true,
+      accountLookupStatus: 14,
+    });
+    assert.equal(result.signedIn, false);
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.createApiKeyCalls, 0);
+    assert.equal(result.storedKey, ROTATION_OLD_KEY);
+    assert.deepEqual(result.mintedAnnotations, []);
+    assert.match(result.errorLines.join("\n"), /nexus login --force/);
+  });
+
+  it("follows ListAccounts pagination before minting a Nexus-scoped company SSO key", async (t) => {
+    const result = await rotateMachineKey(t, { sso: "example-account", rotate: false, nexusAccount: true, paginatedAccount: true });
+    assert.equal(result.signedIn, true);
+    assert.equal(result.storedKey, ROTATION_NEW_KEY);
+    assert.deepEqual(result.mintedParents, ["accounts/example-account/users/dev"]);
+    assert.deepEqual(result.mintedAnnotations, [["fireworks.ai/key-scope", "nexus"]]);
+  });
+
+  it("fails closed with admin-contact guidance when the company SSO account is omitted from ListAccounts", async (t) => {
+    const result = await rotateMachineKey(t, { sso: "example-account", rotate: false, listedAccount: "other-account" });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.report.signedIn, undefined);
+    assert.equal(result.report.error?.code, "permission_denied");
+    assert.equal(result.createApiKeyCalls, 0);
+    assert.equal(result.storedKey, ROTATION_OLD_KEY);
+    assert.deepEqual(result.mintedAnnotations, []);
+    assert.match(result.errorLines.join("\n"), /not a member of "example-account" yet — ask your account admin to add you/);
   });
 
   it("says so when it can't tell whether the previous key was made here", async (t) => {
@@ -1967,5 +2102,250 @@ describe("login --force on a Platform or SSO sign-in", () => {
     const confirmed = await revokeReplacedKey(previous, { idToken: ID_TOKEN, newKeyWorks: true, stillUsing: [] }, { revoke });
     assert.equal(confirmed.outcome, "deleted");
     assert.deepEqual(calls, [{ idToken: ID_TOKEN, keyId: ROTATION_OLD_RECORD.keyId, userName: ROTATION_OLD_RECORD.userName }]);
+  });
+
+  it("findAccountForIdToken stops on page 1 when the target account is found and listAccountsForIdToken keeps single-page behavior", async (t) => {
+    let calls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/ListAccounts")) {
+        calls += 1;
+        if (calls > 1) {
+          return new Response(grpcWebFrames(null, { status: 14, detail: "page 2 unavailable" }));
+        }
+        return new Response(grpcWebFrames(Buffer.concat([
+          pbField(1, Buffer.concat([pbString(1, "accounts/target"), Buffer.from([0xe0, 0x01, 0x01])])),
+          pbString(2, "page-2"),
+        ])));
+      }
+      return origFetch(url);
+    };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const found = await findAccountForIdToken(ID_TOKEN, "accounts/target");
+    assert.deepEqual(found, { ok: true, found: true, isNexus: true, failure: "" });
+    assert.equal(calls, 1);
+
+    calls = 0;
+    const listed = await listAccountsForIdToken(ID_TOKEN);
+    assert.equal(listed.ok, true);
+    assert.deepEqual(listed.accountNames, ["accounts/target"]);
+    assert.equal(calls, 1);
+  });
+
+  it("findAccountForIdToken fails closed on oversized page tokens and grpcWebCall bounds response size", async (t) => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/ListAccounts")) {
+        return new Response(grpcWebFrames(Buffer.concat([
+          pbField(1, pbString(1, "accounts/other")),
+          pbString(2, "x".repeat(2048)),
+        ])));
+      }
+      if (String(url).endsWith("/Huge")) {
+        return new Response(new Uint8Array(2048));
+      }
+      return origFetch(url);
+    };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const res = await findAccountForIdToken(ID_TOKEN, "accounts/target");
+    assert.equal(res.ok, false);
+    assert.match(res.failure, /oversized page token/);
+
+    await assert.rejects(
+      grpcWebCall("https://gateway.example.test", "Huge", Buffer.alloc(0), "", { maxResponseBytes: 1024 }),
+      /response too large/,
+    );
+  });
+
+  it("mintApiKeyForAccount uses a bounded gateway Date header for SSO expiry and ignores oversized expire_time", async (t) => {
+    const serverTimeSeconds = Math.floor(Date.now() / 1000) + 1800;
+    const serverDate = new Date(serverTimeSeconds * 1000).toUTCString();
+    let requestedExpirySeconds;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith("/ListUsers")) {
+        const entries = [pbField(1, pbString(1, "accounts/example-account/users/dev"))];
+        for (let i = 0; i < 50; i += 1) {
+          entries.push(pbField(1, pbString(1, `accounts/example-account/users/other-${i}`)));
+        }
+        return new Response(grpcWebFrames(Buffer.concat(entries)), { headers: { date: serverDate } });
+      }
+      if (String(url).endsWith("/CreateApiKey")) {
+        const reqBytes = Buffer.from(init.body).subarray(5);
+        const apiKeyField = pbDecode(reqBytes).get(2)?.[0];
+        const expiryField = pbDecode(apiKeyField).get(9)?.[0];
+        requestedExpirySeconds = pbDecode(expiryField).get(1)?.[0];
+        // Oversized expire_time (> 64 bytes) must be ignored instead of decoded.
+        const oversizedExpiry = Buffer.alloc(1024, 0x08);
+        const reply = Buffer.concat([
+          pbString(1, "key-oversized-expiry"),
+          pbString(3, "fw_test_oversized_expiry_key_0000"),
+          pbField(9, oversizedExpiry),
+        ]);
+        return new Response(grpcWebFrames(reply), { headers: { date: serverDate } });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const minted = await mintApiKeyForAccount(ID_TOKEN, "accounts/example-account", {
+      email: "dev@example.com",
+      baseUrl: "https://gateway.example.test",
+      ssoSignIn: true,
+    });
+    assert.equal(minted.ok, true);
+    assert.equal(requestedExpirySeconds, serverTimeSeconds + 7 * 24 * 3600);
+    assert.equal(minted.expiresAt, undefined);
+  });
+
+  it("mintApiKeyForAccount rejects malformed ListUsers replies without calling CreateApiKey", async (t) => {
+    let createCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/ListUsers")) {
+        const payload = Buffer.concat([
+          pbField(1, pbString(1, "accounts/example-account/users/dev")),
+          Buffer.from([0x0e]), // invalid wire type 6 after the first user
+        ]);
+        return new Response(grpcWebFrames(payload));
+      }
+      if (String(url).endsWith("/CreateApiKey")) {
+        createCalls += 1;
+        return new Response("", { status: 500 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const minted = await mintApiKeyForAccount(ID_TOKEN, "accounts/example-account", {
+      email: "dev@example.com",
+      baseUrl: "https://gateway.example.test",
+      ssoSignIn: true,
+    });
+    assert.equal(minted.ok, false);
+    assert.match(minted.failure, /malformed user lookup/i);
+    assert.equal(createCalls, 0);
+  });
+
+  it("mintApiKeyForAccount ignores a far-future gateway Date header when computing SSO expiry", async (t) => {
+    const farFutureDate = new Date(Date.now() + 30 * 24 * 3600 * 1000).toUTCString();
+    let requestedExpirySeconds;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith("/ListUsers")) {
+        const payload = pbField(1, pbString(1, "accounts/example-account/users/dev"));
+        return new Response(grpcWebFrames(payload), { headers: { date: farFutureDate } });
+      }
+      if (String(url).endsWith("/CreateApiKey")) {
+        const reqBytes = Buffer.from(init.body).subarray(5);
+        const apiKeyField = pbDecode(reqBytes).get(2)?.[0];
+        const expiryField = pbDecode(apiKeyField).get(9)?.[0];
+        requestedExpirySeconds = pbDecode(expiryField).get(1)?.[0];
+        const reply = Buffer.concat([
+          pbString(1, "key-bounded-date"),
+          pbString(3, "fw_test_bounded_date_key_0000000"),
+        ]);
+        return new Response(grpcWebFrames(reply), { headers: { date: farFutureDate } });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const beforeSeconds = Math.floor(Date.now() / 1000);
+    const minted = await mintApiKeyForAccount(ID_TOKEN, "accounts/example-account", {
+      email: "dev@example.com",
+      baseUrl: "https://gateway.example.test",
+      ssoSignIn: true,
+    });
+    const afterSeconds = Math.floor(Date.now() / 1000);
+    assert.equal(minted.ok, true);
+    assert.ok(requestedExpirySeconds >= beforeSeconds + 7 * 24 * 3600);
+    assert.ok(requestedExpirySeconds <= afterSeconds + 7 * 24 * 3600);
+  });
+
+  it("createApiKey returns a complete keyId and key even when a trailing reply field is truncated", async (t) => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/ListUsers")) {
+        const payload = pbField(1, pbString(1, "accounts/example-account/users/dev"));
+        return new Response(grpcWebFrames(payload));
+      }
+      if (String(url).endsWith("/CreateApiKey")) {
+        // Complete field 1 (keyId) and field 3 (key), followed by a truncated length-delimited field 9.
+        const reply = Buffer.concat([
+          pbString(1, "key-truncated-tail"),
+          pbString(3, "fw_test_truncated_tail_key_00000"),
+          Buffer.from([(9 << 3) | 2, 10, 0x08, 0x01]),
+        ]);
+        return new Response(grpcWebFrames(reply));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const minted = await mintApiKeyForAccount(ID_TOKEN, "accounts/example-account", {
+      email: "dev@example.com",
+      baseUrl: "https://gateway.example.test",
+      ssoSignIn: true,
+    });
+    assert.equal(minted.ok, true);
+    assert.equal(minted.keyId, "key-truncated-tail");
+    assert.equal(minted.key, "fw_test_truncated_tail_key_00000");
+    assert.equal(minted.expiresAt, undefined);
+  });
+
+  it("createApiKey returns a note when an SSO reply omits expire_time", async (t) => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/ListUsers")) {
+        return new Response(grpcWebFrames(pbField(1, pbString(1, "accounts/example-account/users/dev"))));
+      }
+      if (String(url).endsWith("/CreateApiKey")) {
+        const reply = Buffer.concat([
+          pbString(1, "key-no-expiry"),
+          pbString(3, "fw_test_no_expiry_key_0000000000"),
+        ]);
+        return new Response(grpcWebFrames(reply));
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    };
+    t.after(() => { globalThis.fetch = origFetch; });
+
+    const minted = await mintApiKeyForAccount(ID_TOKEN, "accounts/example-account", {
+      email: "dev@example.com",
+      baseUrl: "https://gateway.example.test",
+      ssoSignIn: true,
+    });
+    assert.equal(minted.ok, true);
+    assert.equal(minted.expiresAt, undefined);
+    assert.equal(minted.notes?.length, 1);
+    assert.match(minted.notes[0], /did not return a valid expire_time/i);
+  });
+
+  it("pbDecode rejects overlong varints instead of computing NaN", () => {
+    const overlongLen = Buffer.concat([Buffer.from([0x0a]), Buffer.alloc(150, 0x80), Buffer.from([0x01])]);
+    assert.throws(() => pbDecode(overlongLen), /protobuf varint too long/);
+  });
+
+  it("listAccountsForIdToken and findAccountForIdToken return a failure instead of throwing on truncated ListAccounts replies", async () => {
+    const truncated = Buffer.from([0x0a, 0x20, 0x0a, 0x04]);
+    const { server, url } = await startServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/grpc-web" });
+      res.end(grpcWebFrames(truncated));
+    });
+    try {
+      const listed = await listAccountsForIdToken(ID_TOKEN, { baseUrl: url });
+      assert.equal(listed.ok, false);
+      assert.match(listed.failure, /malformed account lookup response/i);
+
+      const found = await findAccountForIdToken(ID_TOKEN, "accounts/acme", { baseUrl: url });
+      assert.equal(found.ok, false);
+      assert.equal(found.found, false);
+      assert.match(found.failure, /malformed account lookup response/i);
+    } finally {
+      server.close();
+    }
   });
 });

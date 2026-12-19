@@ -182,15 +182,17 @@ describe("the plan saved with the catalog cache", () => {
 
   it("forgets the plan when another key takes over, keeping the rest of the cache", () => {
     withTempHome(() => {
-      cacheServerlessCatalogSnapshot(emptySnapshot("PRO"), { apiKey: "fw_first_key" });
+      cacheServerlessCatalogSnapshot({ ...emptySnapshot("PRO"), limitedToAuto: true }, { apiKey: "fw_first_key" });
       const before = readCatalogCache();
       // Same key: nothing changes.
       forgetCachedPlanForOtherKey("fw_first_key");
       assert.equal(readCatalogCache()?.snapshot?.planTier, "PRO");
+      assert.equal(readCatalogCache()?.snapshot?.limitedToAuto, true);
       // Another key: the plan goes, in memory and on disk; the age stays.
       forgetCachedPlanForOtherKey("fw_second_key");
       const after = readCatalogCache();
       assert.equal(after?.snapshot?.planTier, "");
+      assert.equal(after?.snapshot?.limitedToAuto, false);
       assert.equal(after?.cachedAt, before?.cachedAt);
       assert.equal(after?.keyFingerprint, before?.keyFingerprint);
       assert.deepEqual(cachedNexusPlan(), { tier: "", state: "" });

@@ -1,15 +1,14 @@
-import { lstat, mkdir, realpath, stat, unlink } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { shellQuote } from "../../cli/path.mjs";
 import { FIREWORKS_GATEWAY_URL } from "../../fireworks/models.mjs";
-import { writeFileAtomic } from "../../io/atomic-write.mjs";
 import { readJsonIfExists } from "../../io/json.mjs";
+import { isWindowsUncPath } from "../../io/safe-read.mjs";
 import { verifyFireworksApiKey } from "../../keys/verify-api-key.mjs";
 import {
-  readSmallRegularTextNoFollow,
   readStoredRateKeyReadOnly,
   resolveRateAccountId,
   resolveStoredRateKeyOutcome,
@@ -27,9 +26,22 @@ import {
   submitRatingSignal,
   USAGE_MESSAGE,
 } from "../../ratings/rate-core.mjs";
+import { readFeedbackConfig, recordClaudeSessionRated } from "../../ratings/feedback-store.mjs";
 import { preferDataDirPath } from "../../system/data-dir.mjs";
 import { stableNodeExec } from "../../system/node-exec.mjs";
 import { claudeFireworksKeyFrom } from "./env-key.mjs";
+import {
+  claudeCommandBaseDir,
+  claudeCommandPath,
+  hasUserOwnedClaudeCommandInDir,
+  installManagedClaudeCommand,
+  installManagedClaudeCommandWithStatus,
+  isClaudeDirName,
+  isUserClaudeConfigDir,
+  removeManagedClaudeCommand,
+  removeManagedClaudeCommandInDir,
+  removeManagedClaudeCommandInDirWithStatus,
+} from "./managed-command.mjs";
 
 export {
   DEFAULT_RATE_TIMEOUT_MS,
@@ -42,9 +54,10 @@ export {
 
 const RATE_HOOK_MARKER = "bin/claude-rate-hook.mjs";
 export const RATE_COMMAND_MARKER = "<!-- nexus-managed: rate-command -->";
-// Compatibility marker preserved for earlier /rate command installations.
+// Compatibility marker preserved in RATE_COMMAND_CONTENT for earlier /rate installers.
 const COMPAT_TRIAL_RATE_COMMAND_MARKER = "<!-- managed-by: nexus-claude-trial -->";
 
+export const RATE_COMMAND_FILE = "rate.md";
 const RATE_COMMAND_MAX_BYTES = 16 * 1024;
 const EXTERNAL_RATE_HOOK_RE = /(?:^|[/\\'"\s])(?:claude-)?rate(?:-reason)?-hook\.m?js(?=$|['"\s])/i;
 
@@ -220,108 +233,114 @@ export function stripClaudeRateHook(settings) {
   return { settings: next, changed: true };
 }
 
-export function claudeRateCommandPath(settingsPath) {
-  return path.join(path.dirname(path.resolve(settingsPath)), "commands", "rate.md");
+export function claudeRateCommandPath(settingsPath, opts) {
+  return claudeCommandPath(settingsPath, RATE_COMMAND_FILE, opts);
 }
 
-async function inspectManagedRateCommand(settingsPath) {
-  const settingsDir = path.dirname(path.resolve(settingsPath));
-  const commandsDir = path.join(settingsDir, "commands");
-  const target = path.join(commandsDir, "rate.md");
-  try {
-    const dirInfo = await lstat(commandsDir);
-    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) {
-      return { status: "unsafe-dir", settingsDir, commandsDir, target };
-    }
-  } catch (error) {
-    if (error?.code === "ENOENT") {
-      return { status: "missing-dir", settingsDir, commandsDir, target };
-    }
-    if (error?.code === "EACCES" || error?.code === "EPERM") {
-      return { status: "unreadable", error, settingsDir, commandsDir, target };
-    }
-    return { status: "unsafe-dir", settingsDir, commandsDir, target };
+/**
+ * Legacy pre-extraction `/rate` command base dir beside a custom `--settings-path`
+ * outside `.claude`, or `""` when it matches the current command base dir.
+ */
+export function legacyClaudeRateCommandBaseDir(settingsPath, { home = "", env = process.env } = {}) {
+  if (!settingsPath || isWindowsUncPath(settingsPath)) return "";
+  const resolvedSettings = path.resolve(settingsPath);
+  if (isWindowsUncPath(resolvedSettings)) return "";
+  const settingsDir = path.dirname(resolvedSettings);
+  if (isWindowsUncPath(settingsDir) || isClaudeDirName(path.basename(settingsDir))) {
+    return "";
   }
-  try {
-    const [realSettingsDir, realCommandsDir] = await Promise.all([
-      realpath(settingsDir),
-      realpath(commandsDir),
-    ]);
-    if (realCommandsDir !== path.join(realSettingsDir, "commands")) {
-      return { status: "unsafe-dir", settingsDir, commandsDir, target };
-    }
-  } catch (error) {
-    if (error?.code === "EACCES" || error?.code === "EPERM") {
-      return { status: "unreadable", error, settingsDir, commandsDir, target };
-    }
-    return { status: "unsafe-dir", settingsDir, commandsDir, target };
-  }
-
-  const file = await readSmallRegularTextNoFollow(target, RATE_COMMAND_MAX_BYTES);
-  if (file.status === "missing") {
-    return { status: "missing-file", settingsDir, commandsDir, target };
-  }
-  if (file.status === "unreadable") {
-    return { status: "unreadable", error: file.error, settingsDir, commandsDir, target };
-  }
-  if (file.status !== "ok" || !file.content.includes(RATE_COMMAND_MARKER)) {
-    return { status: "unmanaged", settingsDir, commandsDir, target };
-  }
-  return { status: "managed", content: file.content, settingsDir, commandsDir, target };
+  const currentBase = claudeCommandBaseDir(settingsPath, { home, env });
+  const currentDir = currentBase ? path.resolve(currentBase) : "";
+  return settingsDir === currentDir ? "" : settingsDir;
 }
 
 /**
  * True when `commands/rate.md` already exists and is not Nexus-managed, so
  * setup avoids installing a hook that would intercept the user's slash command.
  */
-export async function hasUserOwnedClaudeRateCommand(settingsPath, { treatUnreadableAsOwned = true } = {}) {
-  if (!settingsPath) return false;
-  const inspected = await inspectManagedRateCommand(settingsPath);
-  if (inspected.status === "unmanaged") {
+export async function hasUserOwnedClaudeRateCommand(
+  settingsPath,
+  { treatUnreadableAsOwned = true, home = "", env = process.env } = {},
+) {
+  if (!settingsPath || isWindowsUncPath(settingsPath)) return false;
+  const opts = {
+    fileName: RATE_COMMAND_FILE,
+    markers: RATE_COMMAND_MARKER,
+    maxBytes: RATE_COMMAND_MAX_BYTES,
+    treatUnreadableAsOwned,
+  };
+  const primaryDir = claudeCommandBaseDir(settingsPath, { home, env });
+  if (primaryDir && await hasUserOwnedClaudeCommandInDir(primaryDir, {
+    ...opts,
+    allowSettingsDirSymlink: isUserClaudeConfigDir(primaryDir, { home, env }),
+  })) {
     return true;
   }
-  if (inspected.status === "unreadable") {
-    return treatUnreadableAsOwned;
-  }
-  if (inspected.status === "unsafe-dir") {
-    // Dotfiles-linked commands/ directory: only treat as user-owned if a
-    // non-managed rate.md actually exists inside it.
-    const file = await readSmallRegularTextNoFollow(inspected.target, RATE_COMMAND_MAX_BYTES);
-    if (file.status === "missing") return false;
-    if (file.status === "unreadable") return treatUnreadableAsOwned;
-    return file.status !== "ok" || !file.content.includes(RATE_COMMAND_MARKER);
-  }
-  return false;
+  const legacyDir = legacyClaudeRateCommandBaseDir(settingsPath, { home, env });
+  return Boolean(legacyDir && await hasUserOwnedClaudeCommandInDir(legacyDir, opts));
+}
+
+/**
+ * Write `~/.claude/commands/rate.md` for slash-command autocomplete without
+ * overwriting symlinks or user-owned files, returning whether the file changed
+ * and whether it is Nexus-managed afterward.
+ */
+export async function installClaudeRateCommandWithStatus(
+  settingsPath,
+  { home = "", env = process.env } = {},
+) {
+  return installManagedClaudeCommandWithStatus(settingsPath, {
+    fileName: RATE_COMMAND_FILE,
+    markers: RATE_COMMAND_MARKER,
+    maxBytes: RATE_COMMAND_MAX_BYTES,
+    content: RATE_COMMAND_CONTENT,
+    home,
+    env,
+  });
 }
 
 /**
  * Write `~/.claude/commands/rate.md` for slash-command autocomplete without
  * overwriting symlinks or user-owned files.
  */
-export async function installClaudeRateCommand(settingsPath) {
-  if (!settingsPath) return false;
-  const inspected = await inspectManagedRateCommand(settingsPath);
-  if (inspected.status === "unreadable") {
-    throw inspected.error;
-  }
-  if (inspected.status === "unsafe-dir" || inspected.status === "unmanaged") {
-    return false;
-  }
-  if (inspected.status === "managed" && inspected.content === RATE_COMMAND_CONTENT) {
-    return false;
-  }
-  if (inspected.status === "missing-dir") {
-    await mkdir(inspected.commandsDir, { recursive: true, mode: 0o700 });
-    const afterDir = await inspectManagedRateCommand(settingsPath);
-    if (afterDir.status === "unreadable") {
-      throw afterDir.error;
-    }
-    if (afterDir.status !== "missing-file") {
-      return false;
-    }
-  }
-  await writeFileAtomic(inspected.target, RATE_COMMAND_CONTENT, { mode: 0o600 });
-  return true;
+export async function installClaudeRateCommand(
+  settingsPath,
+  { home = "", env = process.env } = {},
+) {
+  return installManagedClaudeCommand(settingsPath, {
+    fileName: RATE_COMMAND_FILE,
+    markers: RATE_COMMAND_MARKER,
+    maxBytes: RATE_COMMAND_MAX_BYTES,
+    content: RATE_COMMAND_CONTENT,
+    home,
+    env,
+  });
+}
+
+export async function removeClaudeRateCommandInDirWithStatus(
+  settingsDir,
+  { requireManagedRead = false, allowSettingsDirSymlink = false } = {},
+) {
+  return removeManagedClaudeCommandInDirWithStatus(settingsDir, {
+    fileName: RATE_COMMAND_FILE,
+    markers: RATE_COMMAND_MARKER,
+    maxBytes: RATE_COMMAND_MAX_BYTES,
+    requireManagedRead,
+    allowSettingsDirSymlink,
+  });
+}
+
+export async function removeClaudeRateCommandInDir(
+  settingsDir,
+  { requireManagedRead = false, allowSettingsDirSymlink = false } = {},
+) {
+  return removeManagedClaudeCommandInDir(settingsDir, {
+    fileName: RATE_COMMAND_FILE,
+    markers: RATE_COMMAND_MARKER,
+    maxBytes: RATE_COMMAND_MAX_BYTES,
+    requireManagedRead,
+    allowSettingsDirSymlink,
+  });
 }
 
 /**
@@ -331,37 +350,27 @@ export async function installClaudeRateCommand(settingsPath) {
  * or removing a verified managed file fails (other than `ENOENT`), so `claude off`
  * never silently strands a managed `/rate` command on an unrouted profile.
  */
-export async function removeClaudeRateCommand(settingsPath, { requireManagedRead = false } = {}) {
+export async function removeClaudeRateCommand(
+  settingsPath,
+  { requireManagedRead = false, home = "", env = process.env } = {},
+) {
   if (!settingsPath) return false;
-  const inspected = await inspectManagedRateCommand(settingsPath);
-  if (inspected.status === "unreadable") {
-    if (requireManagedRead) {
-      throw inspected.error;
-    }
-    return false;
+  const removedPrimary = await removeManagedClaudeCommand(settingsPath, {
+    fileName: RATE_COMMAND_FILE,
+    markers: RATE_COMMAND_MARKER,
+    maxBytes: RATE_COMMAND_MAX_BYTES,
+    requireManagedRead,
+    home,
+    env,
+  });
+  const legacyDir = legacyClaudeRateCommandBaseDir(settingsPath, { home, env });
+  if (!legacyDir) {
+    return removedPrimary;
   }
-  if (inspected.status !== "managed") {
-    return false;
-  }
-  const [dirInfo, fileInfo] = await Promise.all([
-    lstat(inspected.commandsDir).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error))),
-    lstat(inspected.target).catch((error) => (error?.code === "ENOENT" ? null : Promise.reject(error))),
-  ]);
-  if (!dirInfo || !fileInfo) {
-    return false;
-  }
-  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory() || fileInfo.isSymbolicLink() || !fileInfo.isFile()) {
-    return false;
-  }
-  try {
-    await unlink(inspected.target);
-    return true;
-  } catch (error) {
-    if (error?.code === "ENOENT") {
-      return false;
-    }
-    throw error;
-  }
+  const removedLegacy = await removeClaudeRateCommandInDir(legacyDir, {
+    requireManagedRead: requireManagedRead && !removedPrimary,
+  });
+  return removedPrimary || removedLegacy;
 }
 
 const MAX_SETTINGS_READ_BYTES = 512 * 1024;
@@ -405,9 +414,10 @@ async function resolveRateApiKey(
 }
 
 /**
- * Stateless Claude Code `UserPromptSubmit` hook handler for `/rate`.
+ * Claude Code `UserPromptSubmit` hook handler for `/rate`.
  * Returns `null` for normal prompts and `{ decision: "block", reason }` for `/rate`.
- * Never writes to disk and never throws.
+ * Never throws; writes only `feedback-state.json` after a successful rating when
+ * opt-in feedback mode is enabled (skipped when `NEXUS_TEST=1`).
  */
 export async function executeClaudeRateHook(
   payload,
@@ -434,7 +444,7 @@ export async function executeClaudeRateHook(
     const promptHooks = activeSettings?.hooks?.UserPromptSubmit;
     if (
       (Array.isArray(promptHooks) && hasExternalRateHook(promptHooks))
-      || (activeSettingsPath && await hasUserOwnedClaudeRateCommand(activeSettingsPath, { treatUnreadableAsOwned: false }))
+      || (activeSettingsPath && await hasUserOwnedClaudeRateCommand(activeSettingsPath, { treatUnreadableAsOwned: false, home, env }))
     ) {
       return null;
     }
@@ -502,7 +512,18 @@ export async function executeClaudeRateHook(
       fetchFn,
       env,
     });
-    return { decision: "block", reason: formatSubmitMessage(result) };
+    let feedbackStateWarning = "";
+    if (result.ok && home && env?.NEXUS_TEST !== "1") {
+      const feedback = await readFeedbackConfig(home).catch(() => null);
+      if (feedback?.enabled) {
+        const persisted = await recordClaudeSessionRated(home, { sessionId, grade: parsed.grade })
+          .catch(() => false);
+        if (!persisted) {
+          feedbackStateWarning = " Warning: could not update local feedback state.";
+        }
+      }
+    }
+    return { decision: "block", reason: `${formatSubmitMessage(result)}${feedbackStateWarning}` };
   } catch {
     return { decision: "block", reason: "Could not send rating right now — please try /rate again." };
   }

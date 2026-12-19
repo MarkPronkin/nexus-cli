@@ -204,6 +204,10 @@ export const FIREWORKS_MODEL_SPECS = {
     label: "NVIDIA Nemotron 3 Ultra NVFP4",
     capabilities: { contextWindow: 262_144, maxOutputTokens: 32_768, vision: false, toolCalling: true },
   },
+  "gemini-4-neon": {
+    label: "Gemini 4 Neon",
+    capabilities: { vision: true },
+  },
   firerouter: {
     label: "Nexus Auto",
     capabilities: {
@@ -284,6 +288,23 @@ export function canonicalAutoModelId(model) {
  */
 export function isAutoModelId(model) {
   return canonicalAutoModelId(model) !== "";
+}
+
+const THIRD_PARTY_MODEL_ID_RE = /^(?:claude-|gpt-[0-9]|gemini-)[a-z0-9.-]*(?:\[1m\])?$/i;
+
+/**
+ * Whether a model reference is a provider (Anthropic, OpenAI, Google) model,
+ * served under its bare id with no `accounts/fireworks` path.
+ * `claude-default` is Claude Code's own sentinel, not a model.
+ * @param {string} model
+ * @returns {boolean}
+ */
+export function isThirdPartyModelId(model) {
+  if (typeof model !== "string") {
+    return false;
+  }
+  const bare = model.replace(/\[1m\]$/i, "").trim();
+  return bare !== "claude-default" && THIRD_PARTY_MODEL_ID_RE.test(bare);
 }
 
 /** True when any path segment matches the `firerouter*` prefix. */
@@ -435,7 +456,7 @@ function isUsRouterShortId(shortId) {
  * own id ends in `-us`. A `-us` slug is a router when the path says so, a US
  * spec names it, or the live catalog lists it as one.
  */
-function isUsRouterRef(modelRef) {
+export function isUsRouterRef(modelRef) {
   const shortId = String(specShortIdFromModelRef(modelRef)).toLowerCase();
   if (!isUsRouterShortId(shortId)) {
     return false;

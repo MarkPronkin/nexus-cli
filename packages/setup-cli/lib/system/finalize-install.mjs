@@ -172,7 +172,8 @@ export async function finalizeInstallOrUpgrade({
     // After the rebake, so a legacy env-reference config already holds a
     // literal key for the re-`on` to reuse.
     for (const note of await codexSignIn(home)) {
-      emit(note);
+      // Auto backfill may have already reported the same skipped picker.
+      if (!notes.includes(note)) emit(note);
     }
 
     // Before the provider-keys re-`on`, which would move the key silently.

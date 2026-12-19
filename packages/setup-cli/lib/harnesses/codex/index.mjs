@@ -66,7 +66,12 @@ import {
   removeCustomCodexRateHooks,
   resolveCodexRateHookOptIn,
 } from "./rate-hook.mjs";
-import { refreshCodexStockModels } from "./stock-models.mjs";
+import {
+  CODEX_PROBE_SKIPPED_NOTE,
+  codexProbeReadRows,
+  codexProbeSkippedUntrusted,
+  refreshCodexStockModels,
+} from "./stock-models.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
 import { configuredCodexUltrafastServer } from "./ultrafast-patch.mjs";
 import { planCodexKeyExport } from "./key-export-plan.mjs";
@@ -288,6 +293,7 @@ export default defineHarnessProfile({
       effectiveApiKey: effectiveKey,
       modelId,
       catalogPath: paths.catalogPath,
+      preserveCustomCodexCatalog: ctx.preserveCustomCodexCatalog,
       catalog: codexCatalog,
       catalogSnapshot: snapshot,
       catalogAvailable,
@@ -330,6 +336,9 @@ export default defineHarnessProfile({
     );
     if (result.removedProviderKeys) {
       printNote(CODEX_PROVIDER_KEYS_REMOVED_NOTE);
+    }
+    if (codexProbeSkippedUntrusted() && !codexProbeReadRows()) {
+      printNote(CODEX_PROBE_SKIPPED_NOTE);
     }
     if (result.keyInConfigNote) {
       printNote(result.keyInConfigNote);

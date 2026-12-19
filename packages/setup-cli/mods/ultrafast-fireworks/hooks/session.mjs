@@ -58,17 +58,22 @@ export const MODEL_READ_TIMEOUT_MS = 2_000;
 /**
  * The session's main loop model from `read` (the hooks pass
  * `() => $.session.model()`), or "" when it can't say. `outcome.why` says
- * which: "ok", "timeout" (no answer within `timeoutMs`, timed with `after`,
- * the hooks' `$.clock.after`; the late answer is ignored), "no-clock" (the
- * deadline couldn't be set, so the read isn't waited on at all), "error"
- * (the call threw or rejected) or "not-string". Every path settles within
- * the deadline or at once, so a stalled read never holds up later checks.
- * Never throws; "" means no banner ({@link boostsModel}).
- * @param {() => unknown} read
+ * which: "ok", "unavailable" (`read` isn't a function, e.g. older builds
+ * without `$.session.model`), "timeout" (no answer within `timeoutMs`, timed
+ * with `after`, the hooks' `$.clock.after`; the late answer is ignored),
+ * "no-clock" (the deadline couldn't be set, so the read isn't waited on at
+ * all), "error" (the call threw or rejected) or "not-string". Every path
+ * settles within the deadline or at once, so a stalled read never holds up
+ * later checks. Never throws; "" means no banner ({@link boostsModel}).
+ * @param {(() => unknown) | undefined} read
  * @param {{ timeoutMs?: number, after?: (ms: number, fn: () => void) => { cancel?(): void } | undefined, outcome?: { why?: string } }} [options]
  * @returns {Promise<string>}
  */
 export function sessionModel(read, { timeoutMs = MODEL_READ_TIMEOUT_MS, after, outcome = {} } = {}) {
+  if (typeof read !== "function") {
+    outcome.why = "unavailable";
+    return Promise.resolve("");
+  }
   const schedule = after ?? ((ms, fn) => {
     const id = setTimeout(fn, ms);
     return { cancel: () => clearTimeout(id) };

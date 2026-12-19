@@ -33,6 +33,7 @@ import {
 import {
   apiKeyFingerprint,
   formatExpiry,
+  keyExpired,
   keyExpiresSoon,
   readMintedKeyState,
 } from "../../keys/mint-api-key.mjs";
@@ -240,11 +241,6 @@ async function storedKeyExpiry(home, key) {
   return minted?.expiresAt && minted.keyFingerprint === apiKeyFingerprint(key) ? minted.expiresAt : "";
 }
 
-/** @param {string} expiresAt */
-function keyExpired(expiresAt) {
-  return Boolean(expiresAt) && Date.parse(expiresAt) <= Date.now();
-}
-
 /**
  * The stored key's expiry, and a warning in its last day.
  * @param {string} expiresAt
@@ -261,8 +257,9 @@ function printKeyExpiry(expiresAt, auth) {
     console.log(warn(`This machine's API key has expired. Run ${accent("nexus login")} to replace it.`));
     return;
   }
-  const days = Math.ceil(remainingMs / 86_400_000);
-  printField("Key expires", `${expiresAt.slice(0, 10)} (${days === 1 ? "in 1 day" : `in ${days} days`})`);
+  const unit = remainingMs < 86_400_000 ? "hour" : "day";
+  const remaining = Math.ceil(remainingMs / (unit === "hour" ? 3_600_000 : 86_400_000));
+  printField("Key expires", `${expiresAt.slice(0, 10)} (in ${remaining} ${unit}${remaining === 1 ? "" : "s"})`);
   if (keyExpiresSoon(expiresAt)) {
     console.log(warn(`This machine's API key expires ${formatExpiry(expiresAt)}. Run ${accent("nexus login")} to replace it.`));
   }

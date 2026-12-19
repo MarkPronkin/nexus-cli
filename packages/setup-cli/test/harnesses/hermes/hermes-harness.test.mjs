@@ -21,7 +21,7 @@ import {
   removeHermesSavedProviderKeys,
 } from "../../../lib/harnesses/hermes/core.mjs";
 import hermesAdapter from "../../../lib/harnesses/hermes/index.mjs";
-import { IS_WINDOWS, itIfSymlinks, runFireconnect, withIsolatedProfileEnv, withTempHome as withBareTempHome } from "../../helpers.mjs";
+import { IS_WINDOWS, itIfSymlinks, runFireconnect, withIsolatedProfileEnv, withTempHomeEnv, withTempHome as withBareTempHome } from "../../helpers.mjs";
 
 /**
  * A temp home with the profile env (LOCALAPPDATA and friends) pointed into it:
@@ -335,6 +335,16 @@ describe("Hermes Agent core", () => {
       ({ config } = await readHermesConfigIfExists(paths.configPath));
       assert.deepEqual(Object.keys(config.providers.fireworks.models), ["nexus-auto", "other-latest"]);
     });
+  });
+
+  it("keeps an explicit Neon picker row after switching to Auto", async () => {
+    await withTempHomeEnv("hermes-neon-", (home) => withIsolatedProfileEnv(home, async () => {
+      const paths = await seed(home);
+      const opts = { ...paths, effectiveApiKey: KEY, catalogModelIds: ["auto"] };
+      await enableHermesFireworks({ ...opts, modelId: "gemini-4-neon" });
+      const result = await enableHermesFireworks({ ...opts, modelId: "auto" });
+      assert.ok(result.modelsAdded.includes("gemini-4-neon"));
+    }));
   });
 
   it("a repeat on drops provider-key headers that are no longer saved", async () => {

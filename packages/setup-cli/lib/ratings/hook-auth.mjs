@@ -3,13 +3,11 @@
  * stateless CLI `/rate` hooks (Claude Code and Codex).
  */
 
-import { Buffer } from "node:buffer";
-import { constants as fsConstants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
 import process from "node:process";
 
-import { globalConfigPath } from "../config/global-config.mjs";
+import { GLOBAL_CONFIG_MAX_BYTES, globalConfigPath } from "../config/global-config.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
+import { readSmallRegularTextNoFollow } from "../io/safe-read.mjs";
 import {
   isEnvConfigRef,
   isKeychainConfigRef,
@@ -28,69 +26,10 @@ import { readKeyStorageCacheEntry } from "../keys/storage-cache.mjs";
 import { verifyFireworksApiKey } from "../keys/verify-api-key.mjs";
 import { ACCOUNT_ID_RE } from "./rate-core.mjs";
 
-const GLOBAL_CONFIG_MAX_BYTES = 512 * 1024;
 const MINTED_KEY_STATE_MAX_BYTES = 16 * 1024;
 
 export const UNREAD_KEY_MESSAGE =
   "Could not read your Fireworks key from the macOS Keychain — run `nexus login` to re-save it.";
-
-export async function readSmallRegularTextNoFollow(
-  filePath,
-  maxBytes,
-  { requireOwnerUid = false, requireOwnerOnlyMode = false } = {},
-) {
-  let handle;
-  try {
-    if (!fsConstants.O_NOFOLLOW) {
-      const linkInfo = await lstat(filePath);
-      if (linkInfo.isSymbolicLink() || !linkInfo.isFile()) {
-        return { status: "unmanaged" };
-      }
-    }
-    handle = await open(
-      filePath,
-      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
-    );
-    const info = await handle.stat();
-    if (!info.isFile()) {
-      return { status: "unmanaged" };
-    }
-    if (requireOwnerUid && process.platform !== "win32" && typeof process.getuid === "function" && info.uid !== process.getuid()) {
-      return { status: "unmanaged" };
-    }
-    if (requireOwnerOnlyMode && process.platform !== "win32" && (info.mode & 0o077) !== 0) {
-      return { status: "unmanaged", reason: "unsafe-mode" };
-    }
-    if (info.size > maxBytes) {
-      return { status: "unmanaged", reason: "too-large" };
-    }
-    const chunks = [];
-    let length = 0;
-    const chunkSize = Math.min(64 * 1024, maxBytes + 1);
-    while (length <= maxBytes) {
-      const toRead = Math.min(chunkSize, maxBytes + 1 - length);
-      const chunk = Buffer.allocUnsafe(toRead);
-      const { bytesRead } = await handle.read(chunk, 0, toRead, length);
-      if (bytesRead === 0) break;
-      chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead));
-      length += bytesRead;
-    }
-    if (length > maxBytes) {
-      return { status: "unmanaged", reason: "too-large" };
-    }
-    return { status: "ok", content: Buffer.concat(chunks, length).toString("utf8"), mode: info.mode & 0o777 };
-  } catch (error) {
-    if (error?.code === "ENOENT") {
-      return { status: "missing" };
-    }
-    if (error?.code === "EACCES" || error?.code === "EPERM") {
-      return { status: "unreadable", error };
-    }
-    return { status: "unmanaged" };
-  } finally {
-    await handle?.close().catch(() => {});
-  }
-}
 
 async function readGlobalConfigApiKeyReadOnly(home) {
   const filePath = globalConfigPath(home);

@@ -1,9 +1,8 @@
 /**
  * Billing state for the live cost meter: what a call cost, and what a turn is.
  *
- * Nothing here renders or computes cost: every call is priced by
- * `computeClaudeUsageCost`, the helper behind one-shot `nexus claude usage`,
- * so the live figures and the snapshot cannot disagree.
+ * Every call is priced by `computeClaudeUsageCost`, the helper behind one-shot
+ * `nexus claude usage`, so the live figures and the snapshot cannot disagree.
  */
 
 import { dropTrailingQualifier, providerListPricing, splitCloudCopy, splitCloudLabel } from "../../../demo/list-pricing.mjs";
@@ -14,11 +13,8 @@ import { computeClaudeUsageCost } from "./pricing.mjs";
 // ── pricing one call ─────────────────────────────────────────────────────────
 
 /**
- * Price one API call via the CLI's own cost path.
- *
- * Returns the token split with the cost so no renderer re-derives the 5m/1h
- * cache-write breakdown, which `computeClaudeUsageCost` already does
- * (including the flat-total fallback for older logs without `cache_creation`).
+ * Price one API call via the CLI's own cost path, returning the token split
+ * with the cost so no renderer re-derives the 5m/1h cache-write breakdown.
  *
  * `estimated` (the id matched no known model, so the rate is a reference) and
  * `cost: null` (no rate at all) both count as unpriced and are excluded: a
@@ -51,9 +47,9 @@ export function priceCall(model, usage) {
 export function labelFor(model, priced) {
   if (/claude|opus|sonnet|haiku|fable/i.test(model)) {
     const a = providerListPricing({ provider: "anthropic", modelId: model });
-    // Only a concrete list-price row may name the model; the estimated
-    // reference row ("Claude Sonnet (reference)") would mislabel an
-    // unrecognized id, so those rows read back their own id instead.
+    // Only a concrete list-price row may name the model: the estimated
+    // reference row ("Claude Sonnet (reference)") would mislabel an unknown
+    // id, so those rows read back their own id instead.
     const reference = !a.estimated && a.label ? a.label : model;
     return anthropicLabel(model, textOr(priced.rates?.label, reference));
   }
@@ -78,10 +74,8 @@ function textOr(value, fallback) {
 
 /**
  * Compact badge for a turn row: "Opus 5" -> "Opus5", "GLM 5.2" -> "GLM5.2".
- *
- * Keeps the version: the first word alone would collapse Opus 5 and Opus 4.8
- * into one "Opus" badge. Spaces go so a multi-model turn reads as one token
- * per model ("GLM5.2+Opus5").
+ * Keeps the version so Opus 5 and Opus 4.8 stay distinct; drops spaces so a
+ * multi-model turn reads as one token per model ("GLM5.2+Opus5").
  */
 export function badgeName(label) {
   // Badges omit the qualifier and cloud name. The footer keeps the cloud name
@@ -103,7 +97,7 @@ function anthropicLabel(model, fallback) {
 
 /**
  * Per-model bookkeeping: which bucket a served id aggregates under, and which
- * ids the CLI could not price. Pricing itself lives in `priceCall`.
+ * ids the CLI could not price.
  */
 export class ModelIndex {
   constructor() {
@@ -138,7 +132,7 @@ export class Tally {
     this.cost = 0;
   }
 
-  /** Accumulate one priced call (the shape `priceCall` returns). */
+  /** Add one `priceCall` result. */
   add(priced) {
     this.input += priced.input;
     this.cacheRead += priced.cacheRead;
@@ -177,8 +171,8 @@ export class Turn {
     this.calls = 0;
     this.done = false;
     // `done`: a later prompt superseded this turn. `settled`: the model stopped
-    // talking. The newest turn is settled but not done; without `settled` an
-    // idle session's last turn would spin until a next prompt arrives.
+    // talking; without it an idle session's last turn would spin until the
+    // next prompt.
     this.settled = false;
   }
 
@@ -204,10 +198,9 @@ const SETTLED_STOP_REASONS = new Set([
 /**
  * Whether an assistant record's `stop_reason` means the model is done talking.
  *
- * A missing/null stop_reason is a streaming record that has not landed yet:
+ * A missing or null stop_reason is a streaming record that has not landed yet:
  * "still going", or the spinner would flicker off mid-turn. An unrecognised
- * value is treated the same way, so a future continuation reason never reads
- * as idle.
+ * value reads the same way, so a future continuation reason never reads as idle.
  */
 export function isSettledStopReason(reason) {
   return typeof reason === "string" && SETTLED_STOP_REASONS.has(reason);

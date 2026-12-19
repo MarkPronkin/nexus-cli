@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   isAutoModelId,
   isAutoInstantModelId,
+  isGemini4NeonModelId,
   isRetiredModelId,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
@@ -169,7 +170,7 @@ export async function enableCopilotFireworks({
     catalogAvailable: !catalogUnavailable,
     freshInstall: !existing,
     selectedId: resolvedModel,
-    keepUnserved: (id) => isAutoModelId(id) && !isAutoInstantModelId(id),
+    keepUnserved: (id) => isGemini4NeonModelId(id) || (isAutoModelId(id) && !isAutoInstantModelId(id)),
   });
   const models = describeCopilotAppModels(toRegister);
 

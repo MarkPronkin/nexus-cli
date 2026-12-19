@@ -7,6 +7,7 @@ import {
   isAutoModelId,
   isFirerouterModelPattern,
   isRouterShortId,
+  isThirdPartyModelId,
 } from "./model-specs.mjs";
 
 export {
@@ -17,12 +18,14 @@ export {
   canonicalAutoModelId,
   isAutoModelId,
   isFirerouterModelPattern,
+  isThirdPartyModelId,
 };
 
 export const FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference";
 /** The global OpenAI-compatible inference URL every OpenAI-style harness config uses. */
 export const FIREWORKS_OPENAI_BASE_URL = `${FIREWORKS_BASE_URL}/v1`;
 export const FIREROUTER_MODEL_ID = "firerouter";
+export const GEMINI_4_NEON_MODEL_ID = ["gemini", "4", "neon"].join("-");
 // Reserved slot value meaning "don't pin this Claude Code slot — let it fall back
 // to Claude's own (Anthropic) default model." The Fireworks gateway serves
 // Anthropic models even though they aren't in the serverless catalog, so the
@@ -241,6 +244,10 @@ export function isAnthropicModelId(model) {
   return /^claude-[a-z0-9.-]+(\[1m\])?$/i.test(bare);
 }
 
+export function isGemini4NeonModelId(model) {
+  return typeof model === "string" && shortFireworksModelRef(model).toLowerCase() === GEMINI_4_NEON_MODEL_ID;
+}
+
 /** Whether a user-supplied slot value is the native-default alias (`native`). */
 export function isClaudeNativeSlotAlias(model) {
   if (typeof model !== "string") {
@@ -351,6 +358,9 @@ export function fullFireworksResourceId(model) {
   if (isAutoModelId(bare)) {
     return canonicalAutoModelId(bare);
   }
+  if (isThirdPartyModelId(bare)) {
+    return bare;
+  }
   // Classify routers by the same suffix/alias heuristic spec lookups use
   // (`isRouterShortId`), not a hand-maintained list. A stale list would expand a
   // real router slug (e.g. kimi-k3-fast) to a non-existent models/ path, which
@@ -441,7 +451,7 @@ export function canonicalRequestedModelId(model, flag = "--model") {
   if (normalized) {
     validateModelId(normalized, flag);
   }
-  return normalized;
+  return isGemini4NeonModelId(normalized) ? GEMINI_4_NEON_MODEL_ID : normalized;
 }
 
 /** Shape only: bare slug or an `accounts/…` resource. FireRouter routes are rejected above this gate. */

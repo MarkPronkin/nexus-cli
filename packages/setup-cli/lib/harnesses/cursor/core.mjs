@@ -10,6 +10,7 @@ import {
   fullFireworksResourceId,
   isAutoModelId,
   isFirerouterModelPattern,
+  isGemini4NeonModelId,
   isRetiredModelId,
   normalizeModelId,
   shortFireworksModelRef,
@@ -907,6 +908,7 @@ export async function enableCursorFireworks({ dbPath, dataDir, apiKey, modelId, 
       ? [resolveCursorModelId(requestedModel)]
       : []),
     ...extraModels,
+    ...fireconnectRegisteredModels(blob).filter(isGemini4NeonModelId),
     ...(catalogUnavailable
       ? fireconnectRegisteredModels(blob).filter(
         (id) => !cursorBuiltinNames.has(id)

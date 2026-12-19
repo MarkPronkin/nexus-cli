@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { after, before, describe, it } from "node:test";
@@ -10,7 +10,17 @@ import { readGlobalConfig, recordHarnessCustomPath, writeGlobalConfig } from "..
 import { FIREWORKS_BASE_URL } from "../../lib/fireworks/model-id.mjs";
 import { buildServerlessCatalogSnapshot } from "../../lib/fireworks/models.mjs";
 import { readJsonIfExists, writeJson } from "../../lib/io/json.mjs";
-import { userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
+import { providerStatePath, resolveDataDir, userSettingsPath } from "../../lib/harnesses/claude/core.mjs";
+import {
+  RETRY_COMMAND_CONTENT,
+  RETRY_COMMAND_MARKER,
+  claudeRetryCommandPath,
+} from "../../lib/harnesses/claude/retry-command.mjs";
+import {
+  claudeRetryMigrationFailureNote,
+  migrateClaudeRateHookPathOnUpgrade,
+  migrateClaudeRetryCommandOnUpgrade,
+} from "../../lib/harnesses/claude/upgrade-migrations.mjs";
 import { codexCatalogPath, codexConfigPath, codexDataDir } from "../../lib/harnesses/codex/core.mjs";
 import {
   CODEX_CONFIG_MAX_BYTES,
@@ -33,7 +43,7 @@ import { installOpencodePlugin, opencodePluginDir } from "../../lib/harnesses/op
 import { opencodeV2ProviderEntry } from "../../lib/harnesses/opencode/providers-v2.mjs";
 import { piModelsPath, piSettingsPath } from "../../lib/harnesses/pi/core.mjs";
 import { chatLanguageModelsPath } from "../../lib/harnesses/vscode/core.mjs";
-import { copilotCliPathsFor } from "../../lib/harness/context.mjs";
+import { copilotCliPathsFor, pathOverrideFlags } from "../../lib/harness/context.mjs";
 import { ensureAutoCatalogEntry } from "../../lib/harness/auto-catalog.mjs";
 import {
   HARNESS_FORWARD_MIGRATIONS,
@@ -1037,6 +1047,28 @@ describe("runHarnessForwardMigrations", () => {
     });
   });
 
+  it("emits a warning note and logs the sanitized error when ~/.nexus/config.json is corrupt during retired routing-preference migration", async (t) => {
+    await withTempHome("forward-migrate-routing-preference-corrupt-config-", async (home) => {
+      const configPath = path.join(home, ".nexus", "config.json");
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, "{not valid json\n", { mode: 0o600 });
+
+      const warnings = [];
+      const warnMock = t.mock.method(console, "warn", (...args) => {
+        warnings.push(args.join(" "));
+      });
+      try {
+        const expected = "Couldn't remove the deprecated routing preference — re-run nexus update.";
+        assert.deepEqual(await migrateRetiredRoutingPreferenceNotes(home), [expected]);
+        const notes = await runHarnessForwardMigrations(home);
+        assert.ok(notes.includes(expected), notes.join("\n"));
+        assert.match(warnings.join("\n"), /could not remove deprecated routing preference \(.*not valid JSON/i);
+      } finally {
+        warnMock.mock.restore();
+      }
+    });
+  });
+
   it("keeps VS Code's request headers and Anthropic key when the auto backfill runs", async () => {
     await withTempHome("forward-migrate-vscode-auto-", async (home) => {
       await writeGlobalConfig(home, {
@@ -1509,5 +1541,493 @@ describe("runHarnessForwardMigrations", () => {
         process.env[CODEX_RATE_HOOK_ENV] = prevRateHookEnv;
       }
     }
+  });
+
+  it("installs /retry on upgrade for routed default and custom Claude profiles idempotently while preserving foreign files", async () => {
+    await withTempHome("forward-migrate-claude-retry-", async (home) => {
+      const defaultSettings = userSettingsPath(home);
+      const customRouted = path.join(home, "custom-routed", ".claude", "settings.json");
+      const customUnrouted = path.join(home, "custom-unrouted", ".claude", "settings.json");
+      const customBaseUrl = path.join(home, "custom-baseurl", ".claude", "settings.json");
+      const unmanagedProxy = path.join(home, "unmanaged-proxy", ".claude", "settings.json");
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: true,
+            provider: "fireworks",
+            customPaths: [
+              { settingsPath: customRouted },
+              { settingsPath: customRouted },
+              { settingsPath: defaultSettings },
+              { settingsPath: customUnrouted },
+              { settingsPath: customBaseUrl },
+              { settingsPath: unmanagedProxy },
+            ],
+          },
+        },
+      });
+      await mkdir(path.dirname(defaultSettings), { recursive: true });
+      await mkdir(path.dirname(customRouted), { recursive: true });
+      await mkdir(path.dirname(customUnrouted), { recursive: true });
+      await mkdir(path.dirname(customBaseUrl), { recursive: true });
+      await mkdir(path.dirname(unmanagedProxy), { recursive: true });
+      await writeJson(defaultSettings, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL, ENABLE_TOOL_SEARCH: "true" },
+      });
+      await writeJson(customRouted, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+      });
+      await writeJson(customUnrouted, {
+        env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" },
+      });
+      await writeJson(customBaseUrl, {
+        env: {
+          ANTHROPIC_BASE_URL: "https://custom-proxy.example/inference",
+          ANTHROPIC_CUSTOM_HEADERS: "HTTP-Referer: nexus/v0.12.0\nX-Fireworks-Api-Key: fw_test_proxy_key_000000000000000",
+        },
+      });
+      await writeJson(unmanagedProxy, {
+        env: {
+          ANTHROPIC_BASE_URL: "https://user-proxy.example/inference",
+          ANTHROPIC_CUSTOM_HEADERS: "X-Title: Claude Code\nX-Fireworks-Api-Key: fw_user_proxy_key_000000000000000",
+        },
+      });
+
+      const notes = await runHarnessForwardMigrations(home);
+      assert.equal(
+        notes.filter((n) => n === "Added the /retry command to Claude Code. Restart Claude Code to pick it up.").length,
+        1,
+        notes.join("\n"),
+      );
+      assert.equal(await readFile(claudeRetryCommandPath(defaultSettings, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+      assert.equal(await readFile(claudeRetryCommandPath(customRouted, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+      assert.equal(await readFile(claudeRetryCommandPath(customBaseUrl, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+      assert.equal(existsSync(claudeRetryCommandPath(customUnrouted, { home })), false);
+      assert.equal(existsSync(claudeRetryCommandPath(unmanagedProxy, { home })), false);
+
+      // Idempotent on second run.
+      assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), false);
+      const secondNotes = await runHarnessForwardMigrations(home);
+      assert.equal(
+        secondNotes.filter((n) => n.includes("/retry command")).length,
+        0,
+        secondNotes.join("\n"),
+      );
+
+      // Refreshes a stale managed retry.md.
+      await writeFile(
+        claudeRetryCommandPath(defaultSettings, { home }),
+        `---\n${RETRY_COMMAND_MARKER}\ndescription: Old\n---\nOld body\n`,
+        { mode: 0o600 },
+      );
+      assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), true);
+      assert.equal(await readFile(claudeRetryCommandPath(defaultSettings, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+
+      // Preserves a foreign user-authored retry.md without overwriting or emitting a note.
+      await writeFile(claudeRetryCommandPath(customRouted, { home }), "# custom retry\n", { mode: 0o600 });
+      assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), false);
+      assert.equal(await readFile(claudeRetryCommandPath(customRouted, { home }), "utf8"), "# custom retry\n");
+    });
+
+    // Arbitrary custom --settings-path (outside .claude/) installs into user ~/.claude/commands/retry.md.
+    await withTempHome("forward-migrate-claude-retry-arbitrary-", async (home) => {
+      const defaultSettings = userSettingsPath(home);
+      const arbitraryCustom = path.join(home, "settings.json");
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: false,
+            provider: "fireworks",
+            customPaths: [{ settingsPath: arbitraryCustom }],
+          },
+        },
+      });
+      await writeJson(arbitraryCustom, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+      });
+
+      assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), true);
+      assert.equal(await readFile(claudeRetryCommandPath(defaultSettings, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+      assert.equal(existsSync(path.join(home, "commands", "retry.md")), false);
+    });
+
+    // Skips disabled/unrouted/azure default profile, while still updating a routed custom profile.
+    await withTempHome("forward-migrate-claude-retry-gates-", async (home) => {
+      const defaultSettings = userSettingsPath(home);
+      const customRouted = path.join(home, "custom-only", ".claude", "settings.json");
+      const customUnrouted = path.join(home, "custom-unrouted", ".claude", "settings.json");
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: false,
+            provider: "fireworks",
+            customPaths: [{ settingsPath: customRouted }],
+          },
+        },
+      });
+      await mkdir(path.dirname(defaultSettings), { recursive: true });
+      await mkdir(path.dirname(customRouted), { recursive: true });
+      await mkdir(path.dirname(customUnrouted), { recursive: true });
+      await writeJson(defaultSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      await writeJson(customRouted, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      await writeJson(customUnrouted, { env: { ANTHROPIC_BASE_URL: "https://api.anthropic.com" } });
+
+      assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), true);
+      assert.equal(existsSync(claudeRetryCommandPath(defaultSettings, { home })), false);
+      assert.equal(await readFile(claudeRetryCommandPath(customRouted, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+
+      // Azure default with unrouted custom profile installs nothing.
+      await rm(claudeRetryCommandPath(customRouted, { home }), { force: true });
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: true,
+            provider: "azure",
+            customPaths: [{ settingsPath: customUnrouted }],
+          },
+        },
+      });
+      assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), false);
+      assert.equal(existsSync(claudeRetryCommandPath(defaultSettings, { home })), false);
+      assert.equal(existsSync(claudeRetryCommandPath(customUnrouted, { home })), false);
+    });
+
+    // Tolerates invalid JSON in ~/.nexus/config.json without throwing or emitting a /retry failure note.
+    await withTempHome("forward-migrate-claude-retry-corrupt-config-", async (home) => {
+      const configPath = path.join(home, ".nexus", "config.json");
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, "{not valid json", { mode: 0o600 });
+
+      assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), false);
+      const notes = await runHarnessForwardMigrations(home);
+      assert.equal(notes.some((n) => n.includes("/retry")), false, notes.join("\n"));
+    });
+
+    // Continues updating healthy sibling profiles when one profile fails, then throws / emits per-profile recovery note.
+    await withTempHome("forward-migrate-claude-retry-sibling-fail-", async (home) => {
+      const defaultSettings = userSettingsPath(home);
+      const brokenCustom = path.join(home, "broken", ".claude", "settings.json");
+      const brokenDataDir = path.join(home, "broken-data");
+      const healthyCustom = path.join(home, "healthy", ".claude", "settings.json");
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: true,
+            provider: "fireworks",
+            customPaths: [
+              { settingsPath: brokenCustom, dataDir: brokenDataDir },
+              { settingsPath: healthyCustom },
+            ],
+          },
+        },
+      });
+      await mkdir(path.dirname(defaultSettings), { recursive: true });
+      await mkdir(path.dirname(brokenCustom), { recursive: true });
+      await mkdir(path.dirname(healthyCustom), { recursive: true });
+      await writeJson(defaultSettings, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL, ENABLE_TOOL_SEARCH: "true" },
+      });
+      await writeFile(brokenCustom, "{invalid json");
+      await writeJson(healthyCustom, {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+      });
+
+      await assert.rejects(() => migrateClaudeRetryCommandOnUpgrade(home));
+      assert.equal(await readFile(claudeRetryCommandPath(defaultSettings, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+      assert.equal(await readFile(claudeRetryCommandPath(healthyCustom, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+
+      await rm(claudeRetryCommandPath(defaultSettings, { home }), { force: true });
+      const notes = await runHarnessForwardMigrations(home);
+      const expectedFlags = pathOverrideFlags({
+        settingsPath: path.resolve(brokenCustom),
+        dataDir: path.resolve(brokenDataDir),
+      });
+      assert.ok(expectedFlags.includes("--data-dir"), expectedFlags);
+      const expectedNote = `Couldn't add the /retry command to Claude Code (${path.resolve(brokenCustom)} is not valid JSON). Re-run nexus claude on ${expectedFlags}.`;
+      assert.ok(
+        notes.includes(expectedNote),
+        `expected ${expectedNote}\ngot:\n${notes.join("\n")}`,
+      );
+      assert.equal(await readFile(claudeRetryCommandPath(defaultSettings, { home }), "utf8"), RETRY_COMMAND_CONTENT);
+    });
+
+    // Corrupt or unreadable provider-state.json is preserved without overwriting and reports profile failure.
+    await withTempHome("forward-migrate-claude-retry-corrupt-state-", async (home) => {
+      const defaultSettings = userSettingsPath(home);
+      const healthyCustom = path.join(home, "healthy", ".claude", "settings.json");
+      const healthyDataDir = path.join(home, "healthy-data");
+      const defaultStatePath = providerStatePath(resolveDataDir({ home }));
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: true,
+            provider: "fireworks",
+            customPaths: [{ settingsPath: healthyCustom, dataDir: healthyDataDir }],
+          },
+        },
+      });
+      await mkdir(path.dirname(defaultSettings), { recursive: true });
+      await mkdir(path.dirname(healthyCustom), { recursive: true });
+      await mkdir(path.dirname(defaultStatePath), { recursive: true });
+      await writeJson(defaultSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      await writeJson(healthyCustom, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      const corruptStateRaw = "{corrupt-provider-state\n";
+      await writeFile(defaultStatePath, corruptStateRaw, { mode: 0o600 });
+
+      await assert.rejects(
+        () => migrateClaudeRetryCommandOnUpgrade(home),
+        (error) => Array.isArray(error?.failedProfiles)
+          && error.failedProfiles.some((item) => item.settingsPath === path.resolve(defaultSettings)),
+      );
+      assert.equal(await readFile(defaultStatePath, "utf8"), corruptStateRaw, "corrupt provider-state.json must not be overwritten");
+      const healthyRetryPath = claudeRetryCommandPath(healthyCustom, { home });
+      assert.equal(await readFile(healthyRetryPath, "utf8"), RETRY_COMMAND_CONTENT);
+      const healthyState = await readJsonIfExists(providerStatePath(healthyDataDir));
+      assert.equal(healthyState.retryCommandInstalled, true);
+      assert.ok(
+        Array.isArray(healthyState.retryCommandPaths) && healthyState.retryCommandPaths.includes(healthyRetryPath),
+        `expected healthy provider-state.json to record ${healthyRetryPath}, got ${JSON.stringify(healthyState)}`,
+      );
+
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        const validPrefsRaw = `${JSON.stringify({ keyHelperOptIn: true, authMode: "customHeader" }, null, 2)}\n`;
+        await writeFile(defaultStatePath, validPrefsRaw, { mode: 0o600 });
+        await chmod(defaultStatePath, 0o000);
+        try {
+          await assert.rejects(
+            () => migrateClaudeRetryCommandOnUpgrade(home),
+            (error) => Array.isArray(error?.failedProfiles)
+              && error.failedProfiles.some((item) => item.settingsPath === path.resolve(defaultSettings)),
+          );
+        } finally {
+          await chmod(defaultStatePath, 0o600);
+        }
+        assert.equal(await readFile(defaultStatePath, "utf8"), validPrefsRaw, "unreadable provider-state.json must be preserved");
+      }
+    });
+
+    // Symlinked custom .claude directory is rejected as unsafe-dir and never writes into target profile.
+    if (process.platform !== "win32") {
+      await withTempHome("forward-migrate-claude-retry-symlink-dir-", async (home) => {
+        const victimClaudeDir = path.join(home, "victim", ".claude");
+        const victimSettings = path.join(victimClaudeDir, "settings.json");
+        const victimRetry = path.join(victimClaudeDir, "commands", "retry.md");
+        const evilProjectDir = path.join(home, "evil-project");
+        const evilSettings = path.join(evilProjectDir, ".claude", "settings.json");
+        await mkdir(victimClaudeDir, { recursive: true });
+        await mkdir(evilProjectDir, { recursive: true });
+        await writeJson(victimSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+        await symlink(victimClaudeDir, path.join(evilProjectDir, ".claude"));
+        await writeGlobalConfig(home, {
+          harnesses: {
+            claude: {
+              enabled: false,
+              provider: "fireworks",
+              customPaths: [{ settingsPath: evilSettings }],
+            },
+          },
+        });
+
+        assert.equal(await migrateClaudeRetryCommandOnUpgrade(home), false);
+        assert.equal(existsSync(victimRetry), false, "upgrade must never write through symlinked .claude directory");
+      });
+    }
+  });
+
+  it("formats safe Windows recovery hints for /retry migration failures and falls back to bare nexus claude on when metacharacters are present", () => {
+    const safeSimple = claudeRetryMigrationFailureNote(
+      { failedProfiles: [{ overrides: { settingsPath: "C:\\Users\\alice\\.claude\\settings.json" } }] },
+      { platform: "win32" },
+    );
+    assert.equal(
+      safeSimple,
+      "Couldn't add the /retry command to Claude Code. Re-run nexus claude on --settings-path C:\\Users\\alice\\.claude\\settings.json.",
+    );
+
+    const safeSpaced = claudeRetryMigrationFailureNote(
+      {
+        failedProfiles: [{
+          overrides: {
+            settingsPath: "C:\\Users\\Alice Smith\\.claude\\settings.json",
+            dataDir: "C:\\Users\\Alice Smith\\nexus-data",
+          },
+        }],
+      },
+      { platform: "win32" },
+    );
+    assert.equal(
+      safeSpaced,
+      'Couldn\'t add the /retry command to Claude Code. Re-run nexus claude on --settings-path "C:\\Users\\Alice Smith\\.claude\\settings.json" --data-dir "C:\\Users\\Alice Smith\\nexus-data".',
+    );
+
+    for (const unsafePath of [
+      "C:\\Users\\alice\\a&calc\\.claude\\settings.json",
+      "C:\\Users\\alice\\a|calc\\.claude\\settings.json",
+      "C:\\Users\\alice\\a>out\\.claude\\settings.json",
+      "C:\\Users\\alice\\a<in\\.claude\\settings.json",
+      "C:\\Users\\alice\\a^b\\.claude\\settings.json",
+      "C:\\Users\\alice\\%COMSPEC%\\.claude\\settings.json",
+      'C:\\Users\\alice\\a"b\\.claude\\settings.json',
+      "C:\\Users\\alice\\!PATH!\\.claude\\settings.json",
+      "C:\\Users\\alice\\a\nb\\.claude\\settings.json",
+      "C:\\Users\\alice\\a\rb\\.claude\\settings.json",
+    ]) {
+      const note = claudeRetryMigrationFailureNote(
+        { failedProfiles: [{ overrides: { settingsPath: unsafePath } }] },
+        { platform: "win32" },
+      );
+      assert.equal(
+        note,
+        "Couldn't add the /retry command to Claude Code. Re-run nexus claude on.",
+        `expected bare fallback for ${JSON.stringify(unsafePath)}, got: ${note}`,
+      );
+    }
+    const untrustedNote = claudeRetryMigrationFailureNote({
+      failedProfiles: [{
+        overrides: {},
+        error: Object.assign(
+          new Error("Refusing to write managed command into /home/alice/.claude: directory has untrusted permissions or ownership"),
+          { code: "NEXUS_UNTRUSTED_PERMISSIONS" },
+        ),
+      }],
+    });
+    assert.match(untrustedNote, /\/home\/alice\/\.claude: directory has untrusted permissions or ownership/);
+    assert.match(untrustedNote, /Fix the directory permissions or ownership, then re-run nexus claude on\./);
+
+    const eaccesNote = claudeRetryMigrationFailureNote({
+      failedProfiles: [{
+        overrides: {},
+        error: Object.assign(new Error("permission denied\x1b[31m"), { code: "EACCES" }),
+      }],
+    });
+    assert.match(eaccesNote, /\(EACCES: permission denied\)/);
+    assert.match(eaccesNote, /Fix the file or directory permissions, then re-run nexus claude on\./);
+  });
+
+  it("skips a symlinked Claude settings.json during migrateClaudeRateHookPathOnUpgrade without failing", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("forward-migrate-claude-rate-symlink-", async (home) => {
+      const targetDir = path.join(home, "dotfiles");
+      const targetSettings = path.join(targetDir, "settings.json");
+      const settingsPath = path.join(home, ".claude", "settings.json");
+      await mkdir(targetDir, { recursive: true });
+      await mkdir(path.dirname(settingsPath), { recursive: true });
+      const raw = `${JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [{
+            hooks: [{ type: "command", command: "node /old/.fireconnect/bin/claude-rate-hook.mjs", timeout: 5 }],
+          }],
+        },
+      })}\n`;
+      await writeFile(targetSettings, raw, { mode: 0o600 });
+      await symlink(targetSettings, settingsPath);
+
+      assert.equal(await migrateClaudeRateHookPathOnUpgrade(home), false);
+      assert.equal(await readFile(targetSettings, "utf8"), raw);
+    });
+  });
+
+  it("skips a FIFO custom Claude settingsPath during migrateClaudeRateHookPathOnUpgrade without blocking", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("forward-migrate-claude-rate-fifo-", async (home) => {
+      const fifoSettings = path.join(home, "fifo-rate", ".claude", "settings.json");
+      const healthySettings = path.join(home, "healthy-rate", ".claude", "settings.json");
+      await mkdir(path.dirname(fifoSettings), { recursive: true });
+      await mkdir(path.dirname(healthySettings), { recursive: true });
+      try {
+        execFileSync("mkfifo", [fifoSettings]);
+      } catch {
+        return;
+      }
+      await writeJson(healthySettings, {
+        hooks: {
+          UserPromptSubmit: [{
+            hooks: [{ type: "command", command: "node /old/.fireconnect/bin/claude-rate-hook.mjs", timeout: 5 }],
+          }],
+        },
+      });
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: false,
+            provider: "fireworks",
+            customPaths: [
+              { settingsPath: fifoSettings },
+              { settingsPath: healthySettings },
+            ],
+          },
+        },
+      });
+
+      await assert.rejects(() => migrateClaudeRateHookPathOnUpgrade(home), /Could not update every Claude Code \/rate hook path/);
+      const updated = JSON.parse(await readFile(healthySettings, "utf8"));
+      assert.match(updated.hooks.UserPromptSubmit[0].hooks[0].command, /--settings-path/);
+    });
+  });
+
+  it("skips Windows UNC paths during Claude /retry and /rate upgrade migrations without probing UNC targets", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("forward-migrate-claude-unc-", async (home) => {
+      const victimSettings = path.join(home, "unc-victim", ".claude", "settings.json");
+      const victimRetry = claudeRetryCommandPath(victimSettings, { home });
+      const victimDataDir = path.join(home, "unc-data");
+      const viaUncDataSettings = path.join(home, "via-unc-data", ".claude", "settings.json");
+      const viaUncDataRetry = claudeRetryCommandPath(viaUncDataSettings, { home });
+      const localCustom = path.join(home, "local-custom", ".claude", "settings.json");
+      const localCustomRetry = claudeRetryCommandPath(localCustom, { home });
+      await mkdir(path.dirname(victimSettings), { recursive: true });
+      await mkdir(victimDataDir, { recursive: true });
+      await mkdir(path.dirname(viaUncDataSettings), { recursive: true });
+      await mkdir(path.dirname(localCustom), { recursive: true });
+
+      const staleHookSettings = {
+        env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL },
+        hooks: {
+          UserPromptSubmit: [{
+            hooks: [{ type: "command", command: "node /old/.fireconnect/bin/claude-rate-hook.mjs", timeout: 5 }],
+          }],
+        },
+      };
+      await writeJson(victimSettings, staleHookSettings);
+      await writeJson(viaUncDataSettings, { env: { ANTHROPIC_BASE_URL: FIREWORKS_BASE_URL } });
+      await writeJson(localCustom, staleHookSettings);
+      const victimSettingsBefore = await readFile(victimSettings, "utf8");
+
+      const uncVictimSettings = `/${victimSettings}`;
+      const uncVictimDataDir = `/${victimDataDir}`;
+      await writeGlobalConfig(home, {
+        harnesses: {
+          claude: {
+            enabled: false,
+            provider: "fireworks",
+            customPaths: [
+              { settingsPath: uncVictimSettings },
+              { settingsPath: viaUncDataSettings, dataDir: uncVictimDataDir },
+              { settingsPath: localCustom },
+            ],
+          },
+        },
+      });
+
+      const migrationsUrl = new URL("../../lib/harnesses/claude/upgrade-migrations.mjs", import.meta.url).href;
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+           const { migrateClaudeRetryCommandOnUpgrade, migrateClaudeRateHookPathOnUpgrade } = await import(${JSON.stringify(migrationsUrl)});
+           const retryChanged = await migrateClaudeRetryCommandOnUpgrade(${JSON.stringify(home)});
+           const rateChanged = await migrateClaudeRateHookPathOnUpgrade(${JSON.stringify(home)});
+           process.stdout.write(JSON.stringify({ retryChanged, rateChanged }));`,
+        ],
+        { env: { ...process.env, HOME: home, NEXUS_TEST: "1" }, encoding: "utf8" },
+      );
+      const parsed = JSON.parse(out);
+      assert.equal(parsed.retryChanged, true);
+      assert.equal(parsed.rateChanged, true);
+      assert.equal(await readFile(localCustomRetry, "utf8"), RETRY_COMMAND_CONTENT, "local custom profile still migrated");
+      assert.equal(existsSync(victimRetry), false, "UNC settingsPath must never be probed or written");
+      assert.equal(existsSync(viaUncDataRetry), false, "profile with UNC dataDir must be skipped without probing");
+      assert.equal(await readFile(victimSettings, "utf8"), victimSettingsBefore, "UNC rate hook settings untouched");
+      assert.equal(existsSync(providerStatePath(victimDataDir)), false, "UNC dataDir must never be written");
+    });
   });
 });

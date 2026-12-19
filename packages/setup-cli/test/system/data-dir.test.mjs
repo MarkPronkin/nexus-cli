@@ -300,11 +300,12 @@ describe("migrateLegacyDataDir", () => {
         ".api-key",
         ".secret-memory",
         "ultrafast-boost.json",
+        "config.json.lock",
         "set-aside.json",
         "rename-merging",
       ];
       assert.deepEqual(
-        [...(dataDirModule.NEXUS_OWNED_FILENAMES ?? ownedFilenames)].filter((name) => !["cli", "claude-desktop", "statusline-refresh"].includes(name)),
+        [...(dataDirModule.NEXUS_OWNED_FILENAMES ?? ownedFilenames)].filter((name) => !["cli", "claude", "claude-desktop", "statusline-refresh"].includes(name)),
         ownedFilenames,
       );
       for (const filename of ownedFilenames) {
@@ -319,9 +320,9 @@ describe("migrateLegacyDataDir", () => {
       await writeFile(path.join(dir, ".secret-memory-example-account"), "{}\n");
       assert.equal(isNexusDataDir(dir), true, "a suffixed .secret-memory file is ours");
       // Directories left by writers that never run the migration — the
-      // installer checkout, the Claude Desktop shim, the status line
-      // helper — count the same way.
-      for (const dirname of ["cli", "claude-desktop", "statusline-refresh"]) {
+      // installer checkout, the Claude feedback state dir, the Claude
+      // Desktop shim, the status line helper — count the same way.
+      for (const dirname of ["cli", "claude", "claude-desktop", "statusline-refresh"]) {
         await rm(dir, { recursive: true, force: true });
         await mkdir(path.join(dir, dirname), { recursive: true });
         assert.equal(isNexusDataDir(dir), true, `a lone ${dirname}/ is ours`);
@@ -363,6 +364,21 @@ describe("migrateLegacyDataDir", () => {
 
       assert.equal(migrateLegacyDataDir(home), "moved");
       assert.equal(await readFile(path.join(home, ".nexus/config.json"), "utf8"), NEXUS_CONFIG);
+      assert.equal(await readlink(path.join(home, ".fireconnect")), linkTarget(home, ".nexus"));
+    });
+  });
+
+  it("migrates when the Claude feedback state directory beat the rename to ~/.nexus", async () => {
+    await withTempHome("data-dir-claude-feedback-race-", async (home) => {
+      await mkdir(path.join(home, ".fireconnect"));
+      await writeFile(path.join(home, ".fireconnect/config.json"), NEXUS_CONFIG);
+      await mkdir(path.join(home, ".nexus/claude"), { recursive: true });
+      await writeFile(path.join(home, ".nexus/claude/feedback-state.json"), "{\"ratedTimestamps\":[]}\n");
+
+      assert.equal(hasForeignDataDir(home), false);
+      assert.equal(migrateLegacyDataDir(home), "moved");
+      assert.equal(await readFile(path.join(home, ".nexus/config.json"), "utf8"), NEXUS_CONFIG);
+      assert.equal(await readFile(path.join(home, ".nexus/claude/feedback-state.json"), "utf8"), "{\"ratedTimestamps\":[]}\n");
       assert.equal(await readlink(path.join(home, ".fireconnect")), linkTarget(home, ".nexus"));
     });
   });

@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { printOpenCodeRestartHint } from "../../cli/messages.mjs";
 import {
   printStructuredHarnessStatus,
@@ -8,6 +9,7 @@ import { readJsonIfExists } from "../../io/json.mjs";
 import {
   OPENCODE_API_KEY_ENV_REF,
   OPENCODE_AZURE_PROVIDER_ID,
+  OPENCODE_CONFIG_MAX_BYTES,
   disableOpencodeFireworks,
   effectiveOpencodeApiKey,
   enableOpencodeAzure,
@@ -164,6 +166,15 @@ export default defineHarnessProfile({
   async providerStatus(ctx) {
     ensureHomeForHarness(ctx, HARNESS.OPENCODE);
     const { configPath } = opencodePathsFor(ctx);
+    // A named pipe would block the read; a throw counts as routed, so off
+    // reports it.
+    const info = await stat(configPath).catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (info && (!info.isFile() || info.size > OPENCODE_CONFIG_MAX_BYTES)) {
+      throw new Error(`${configPath} is not a regular OpenCode config`);
+    }
     const config = await readJsonIfExists(configPath);
     return opencodeProviderStatus(config);
   },

@@ -1,4 +1,5 @@
-import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync } from "node:fs";
+import { constants, closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readlinkSync } from "node:fs";
+import { Buffer } from "node:buffer";
 import { lstat, mkdir, open, readdir, readlink, realpath, symlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -186,9 +187,10 @@ export function ensurePrivateParent(filePath, options = {}) {
  * or multi-linked (`nlink > 1`) leaf files while preserving restore
  * compatibility for pre-existing `0644` backups created by older CLI versions.
  * Returns null when the parent directory or file does not exist, without
- * modifying directory permissions.
+ * modifying directory permissions. With `maxBytes`, throws instead of reading
+ * past that many bytes, even if the file grows while it is read.
  */
-export function readPrivateFileIfExists(filePath, { root, platform = process.platform, uid = process.getuid?.() } = {}) {
+export function readPrivateFileIfExists(filePath, { root, platform = process.platform, uid = process.getuid?.(), maxBytes } = {}) {
   const resolved = path.resolve(filePath);
   const name = path.basename(resolved);
   const useProcFd = supportsProcSelfFd(platform);
@@ -233,8 +235,21 @@ export function readPrivateFileIfExists(filePath, { root, platform = process.pla
     if (platform !== "win32" && hasWritableDir) {
       throw new Error(PRIVATE_DIR_ERROR);
     }
-    validatePrivateLeafStat(fstatSync(fileFd), { platform, uid });
-    return readFileSync(fileFd, "utf8");
+    const leaf = fstatSync(fileFd);
+    validatePrivateLeafStat(leaf, { platform, uid });
+    if (maxBytes === undefined) return readFileSync(fileFd, "utf8");
+    if (leaf.size > maxBytes) throw new Error(`${resolved} is larger than ${maxBytes} bytes`);
+    const chunks = [];
+    let length = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1 - length));
+      const read = readSync(fileFd, chunk, 0, chunk.length, null);
+      if (read === 0) break;
+      chunks.push(chunk.subarray(0, read));
+      length += read;
+      if (length > maxBytes) throw new Error(`${resolved} is larger than ${maxBytes} bytes`);
+    }
+    return Buffer.concat(chunks, length).toString("utf8");
   } finally {
     if (fileFd !== null) closeSync(fileFd);
     if (dirFd !== null) closeSync(dirFd);

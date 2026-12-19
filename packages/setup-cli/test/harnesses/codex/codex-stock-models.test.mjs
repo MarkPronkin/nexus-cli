@@ -15,11 +15,14 @@ import {
   withCodexConstantFields,
   withCodexSignInRows,
 } from "../../../lib/harnesses/codex/catalog.mjs";
+import codexProfile from "../../../lib/harnesses/codex/index.mjs";
 import {
+  CODEX_PROBE_SKIPPED_NOTE,
   cachedCodexStockModels,
   chatgptAppCodexCommand,
   chatgptAppCodexCommands,
   codexDesktopApps,
+  codexProbeSkippedUntrusted,
   installedCodexVersion,
   codexVersionCore,
   pickCodexProbeCommand,
@@ -30,7 +33,13 @@ import {
   setCodexStockModelsForTests,
 } from "../../../lib/harnesses/codex/stock-models.mjs";
 import { scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
-import { withTempHome as withTempHomePath, withTempHomeEnv } from "../../helpers.mjs";
+import {
+  defaultTestCatalogApiModels,
+  seedKeychainConfig,
+  seedServerlessCatalogCache,
+  withTempHome as withTempHomePath,
+  withTempHomeEnv,
+} from "../../helpers.mjs";
 
 const withTempHome = (prefix, fn) => withTempHomePath(prefix, async (home) => fn(await realpath(home)));
 
@@ -791,6 +800,147 @@ exec /bin/sleep 15
       await chmod(target, 0o755);
       assert.deepEqual(await probe(), [{ slug: "gpt-example-brew" }]);
       assert.deepEqual(calls, [target]);
+    });
+  });
+
+  it("trusts Homebrew directories owned by the user and writable by admin, and reports a skipped install", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHome("codex-homebrew-admin-", async (home) => {
+      const prefix = path.join(home, "opt", "homebrew");
+      const launcher = path.join(prefix, "bin", "codex");
+      const target = path.join(prefix, "Caskroom", "codex", "example-version", "codex");
+      const local = path.join(home, ".local", "bin");
+      await mkdir(path.dirname(target), { recursive: true, mode: 0o755 });
+      await writeFile(target, "", { mode: 0o755 });
+      await mkdir(path.dirname(launcher), { recursive: true, mode: 0o755 });
+      await mkdir(local, { recursive: true, mode: 0o755 });
+      await symlink(target, launcher);
+      const user = process.getuid() || 501;
+      const uid = t.mock.method(process, "getuid", () => user);
+      const adminDir = { uid: user, gid: 80, mode: 0o40775 };
+      const adminDirs = new Set([prefix, path.dirname(launcher), path.join(prefix, "Caskroom"), path.join(prefix, "Caskroom", "codex"), local]);
+      const mocks = ["statSync", "lstatSync"].map((method) => {
+        const original = fs[method];
+        return t.mock.method(fs, method, (file, ...args) => {
+          const info = original(file, ...args);
+          return adminDirs.has(file) ? Object.assign(info, adminDir) : info;
+        });
+      });
+      syncBuiltinESMExports();
+      try {
+        const calls = [];
+        const probe = () => readStockCatalog({
+          ...noHostCodex(home),
+          run: async (_args, _probeHome, bin) => {
+            calls.push(bin);
+            return [{ slug: "gpt-example-brew" }];
+          },
+        });
+        assert.deepEqual(await probe(), [{ slug: "gpt-example-brew" }]);
+        assert.deepEqual(calls, [target]);
+        assert.equal(codexProbeSkippedUntrusted(), 0);
+        for (const [reason, overrides] of [
+          ["another group", { gid: 81 }],
+          ["another user", { uid: user + 1 }],
+          ["everyone", { mode: 0o40777 }],
+        ]) {
+          Object.assign(adminDir, { uid: user, gid: 80, mode: 0o40775 }, overrides);
+          assert.deepEqual(await probe(), [], `rejects Homebrew directories writable by ${reason}`);
+          assert.equal(codexProbeSkippedUntrusted(), 1);
+        }
+        Object.assign(adminDir, { uid: user, gid: 80, mode: 0o40775 });
+        await rm(launcher);
+        assert.deepEqual(await probe(), []);
+        assert.equal(codexProbeSkippedUntrusted(), 0, "no install, nothing skipped");
+        const npmPrefix = path.join(home, "npm-prefix");
+        const npmLauncher = path.join(npmPrefix, "lib", "node_modules", "@openai", "codex", "bin", "codex.js");
+        await mkdir(path.dirname(npmLauncher), { recursive: true, mode: 0o755 });
+        await writeFile(npmLauncher, "", { mode: 0o666 });
+        await chmod(npmLauncher, 0o666);
+        assert.deepEqual(await readStockCatalog({ home, resolverOptions: { platform: "darwin", root: home, installPrefix: npmPrefix }, run: async () => [{ slug: "gpt-example-npm" }] }), []);
+        assert.equal(codexProbeSkippedUntrusted(), 1, "a rejected npm install is reported");
+        await writeFile(path.join(local, "codex"), "", { mode: 0o755 });
+        calls.length = 0;
+        assert.deepEqual(await probe(), [], "admin-writable directories outside Homebrew stay untrusted");
+        assert.deepEqual(calls, []);
+        assert.equal(codexProbeSkippedUntrusted(), 1);
+
+        const savedDebug = process.env.NEXUS_DEBUG;
+        process.env.NEXUS_DEBUG = "1";
+        const stderr = t.mock.method(process.stderr, "write", () => true);
+        const written = (mock) => mock.mock.calls.map((call) => call.arguments.join(" ")).join("\n");
+        try {
+          await probe();
+          assert.match(written(stderr), /codex model probe: skipped 1 installed codex \(failed ownership or permission checks, or incomplete\)/);
+          assert.doesNotMatch(written(stderr), /no codex found/);
+
+          stderr.mock.resetCalls();
+          await rm(path.join(local, "codex"));
+          await probe();
+          assert.match(written(stderr), /codex model probe: no codex found/);
+          assert.doesNotMatch(written(stderr), /skipped/);
+        } finally {
+          stderr.mock.restore();
+          if (savedDebug === undefined) delete process.env.NEXUS_DEBUG;
+          else process.env.NEXUS_DEBUG = savedDebug;
+        }
+      } finally {
+        for (const mock of mocks) mock.mock.restore();
+        uid.mock.restore();
+        syncBuiltinESMExports();
+      }
+    });
+  });
+
+  it("codex on notes an installed Codex the probe skipped", { skip: process.platform === "win32" }, async (t) => {
+    await withTempHomeEnv("codex-skipped-note-", async (tempHome) => {
+      const home = await realpath(tempHome);
+      const bin = path.join(home, ".local", "bin", "codex");
+      await mkdir(path.dirname(bin), { recursive: true, mode: 0o755 });
+      await writeFile(bin, "", { mode: 0o755 });
+      await chmod(bin, 0o777);
+      await seedKeychainConfig(home, "fw_test_cataloged_skipped_note");
+      // A fresh cache, so `on` reads the catalog from disk and makes no request.
+      seedServerlessCatalogCache(home, defaultTestCatalogApiModels());
+      const log = t.mock.method(console, "log", () => {});
+      const printed = () => log.mock.calls.map((call) => call.arguments.join(" ")).join("\n");
+      const savedProbe = process.env.NEXUS_CODEX_MODEL_PROBE;
+      const probe = () => readStockCatalog({
+        home,
+        resolverOptions: { root: home, platform: process.platform, env: { PATH: "", NEXUS_DETECT_LOGIN_SHELL: "0" } },
+        run: async () => [{ slug: "gpt-example" }],
+      });
+      try {
+        assert.deepEqual(await probe(), []);
+        assert.equal(codexProbeSkippedUntrusted(), 1);
+        // Keep `on` from re-probing the host, so the count above is what it reports.
+        process.env.NEXUS_CODEX_MODEL_PROBE = "0";
+        await codexProfile.on({ home, skipInstallCheck: true });
+        assert.ok(printed().includes(CODEX_PROBE_SKIPPED_NOTE), printed());
+
+        log.mock.resetCalls();
+        delete process.env.NEXUS_CODEX_MODEL_PROBE;
+        const trusted = path.join(home, ".bun", "bin", "codex");
+        await mkdir(path.dirname(trusted), { recursive: true, mode: 0o755 });
+        await writeFile(trusted, "", { mode: 0o755 });
+        assert.deepEqual(await probe(), [{ slug: "gpt-example" }]);
+        assert.equal(codexProbeSkippedUntrusted(), 1);
+        process.env.NEXUS_CODEX_MODEL_PROBE = "0";
+        await codexProfile.on({ home, skipInstallCheck: true });
+        assert.ok(!printed().includes(CODEX_PROBE_SKIPPED_NOTE), "another install supplied the model list");
+
+        log.mock.resetCalls();
+        delete process.env.NEXUS_CODEX_MODEL_PROBE;
+        await rm(trusted);
+        await rm(bin);
+        assert.deepEqual(await probe(), []);
+        process.env.NEXUS_CODEX_MODEL_PROBE = "0";
+        await codexProfile.on({ home, skipInstallCheck: true });
+        assert.ok(!printed().includes(CODEX_PROBE_SKIPPED_NOTE), printed());
+      } finally {
+        log.mock.restore();
+        if (savedProbe === undefined) delete process.env.NEXUS_CODEX_MODEL_PROBE;
+        else process.env.NEXUS_CODEX_MODEL_PROBE = savedProbe;
+      }
     });
   });
 

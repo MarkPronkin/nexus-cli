@@ -443,7 +443,12 @@ describe("migrateVscodeThinkingOnUpgrade", () => {
   it("the note shell-quotes each failed path in its re-run command", () => {
     const tricky = "/tmp/it's \"$(touch pwned)\" `id`/chatLanguageModels.json";
     const note = vscodeThinkingMigrationNote({ updated: 0, failed: [tricky], stillResponses: [] });
-    assert.ok(note.includes(`nexus vscode ${pathOverrideFlags({ vscodePath: tricky })}`), note);
+    const flags = pathOverrideFlags({ vscodePath: tricky });
+    if (flags) {
+      assert.ok(note.includes(`nexus vscode ${flags}`), note);
+    } else {
+      assert.match(note, /run `nexus vscode --vscode-path` with that file's path/);
+    }
     assert.equal(/now sends earlier reasoning back/.test(note), false);
   });
 

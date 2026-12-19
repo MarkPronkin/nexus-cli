@@ -4,6 +4,7 @@ import {
   MODEL_API_OVERRIDES as MODEL_OVERRIDES,
   DEFAULT_FIREWORKS_MODEL_LIMITS,
   DEFAULT_MODEL_CAPABILITIES,
+  lookupFireworksModelLimits,
   lookupModelSpec,
   resolveFireworksModelLabel,
 } from "../../fireworks/model-specs.mjs";
@@ -19,6 +20,7 @@ import {
   isAutoModelId,
   isFirerouterModelPattern,
   isFirerouterModel,
+  isGemini4NeonModelId,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import { rowSupportsImageInput } from "../../fireworks/vision.mjs";
@@ -111,7 +113,10 @@ export function withCodexConstantFields(models = [], stock = cachedCodexStockMod
     if (row.base_instructions) {
       return { ...row, ...CODEX_TRANSPORT_FIELDS, supports_search_tool: stockSupportsSearchTool(row.slug, stock) };
     }
-    return { ...row, ...constants };
+    const imageFields = isGemini4NeonModelId(row.slug)
+      ? codexImageFields(lookupFireworksModelLimits(row.slug).vision)
+      : {};
+    return { ...row, ...constants, ...imageFields };
   });
 }
 
@@ -290,6 +295,14 @@ function effectiveModelFields(model) {
   };
 }
 
+function codexImageFields(supportsImageInput) {
+  return {
+    input_modalities: supportsImageInput ? ["text", "image"] : ["text"],
+    web_search_tool_type: supportsImageInput ? "text_and_image" : "text",
+    supports_image_detail_original: supportsImageInput,
+  };
+}
+
 export function buildCodexCatalogEntry(model) {
   const { contextLength, supportsImageInput, supportsTools } = effectiveModelFields(model);
 
@@ -309,12 +322,10 @@ export function buildCodexCatalogEntry(model) {
     // slug so `approvals_reviewer = "auto_review"` routes through Fireworks.
     // Older Codex clients ignore unknown catalog fields, so this is safe.
     auto_review_model_override: slug,
-    input_modalities: supportsImageInput ? ["text", "image"] : ["text"],
+    ...codexImageFields(supportsImageInput),
     supports_parallel_tool_calls: supportsTools,
     supported_reasoning_levels: reasoning.levels,
     reasoning_summary_format: reasoningSummaryFormat,
-    web_search_tool_type: supportsImageInput ? "text_and_image" : "text",
-    supports_image_detail_original: supportsImageInput,
     context_window: contextLength,
     max_context_window: contextLength,
     auto_compact_token_limit: codexAutoCompactTokenLimit(contextLength),
@@ -642,6 +653,7 @@ export function refreshCodexCatalogRows(models = [], snapshot = null, freshModel
       !isCodexUnsupportedMiniMaxModel(slug)
       && !isFirerouterModelPattern(slug)
       && (canonicalAutoModelId(codexModelRef(slug)) === AUTO_MODEL_ID
+        || isGemini4NeonModelId(slug)
         || isCodexOpenaiModelSlug(slug)
         || Boolean(findSnapshotEntry(snapshot, slug)))
     ),
@@ -666,6 +678,16 @@ export function addCodexSelectedModel(models, catalog, modelId) {
     entry = buildCodexOpenaiCatalogEntry(modelId);
   } else {
     entry = catalog?.models?.find((row) => codexRowMatchesModelId(row, modelId));
+    if (!entry && isGemini4NeonModelId(modelId)) {
+      entry = {
+        ...buildCodexCatalogEntry({
+          name: modelId,
+          displayName: "Gemini 4 Neon",
+          supportsImageInput: lookupFireworksModelLimits(modelId).vision,
+        }),
+        slug: codexModelRef(modelId),
+      };
+    }
   }
   return entry ? [...models, entry] : models;
 }

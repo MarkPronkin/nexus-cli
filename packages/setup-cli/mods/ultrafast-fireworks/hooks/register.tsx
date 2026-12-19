@@ -8,7 +8,16 @@ import {
   bannerRows,
   COLORS,
   MAX_ROWS,
+  showsBanner,
 } from './frames.mjs'
+import {
+  FEEDBACK_BANNER_HEADLINE,
+  FEEDBACK_RATE_TIP_COMPACT,
+  FEEDBACK_RATE_TIP_HEADLINE,
+  formatFeedbackRatedNotice,
+  formatFeedbackSubmitError,
+} from './feedback.mjs'
+import { createFeedbackHooks } from './feedback-hooks.mjs'
 import { fetchBoostStatus, fireworksKeyFromEnv, helperNodeCandidates, keyFingerprint, keyFromNexusHelper, mockOrigin, nexusKeyHelperArgv } from './rewards.mjs'
 import type { BoostStatus, HelperKeyCache } from './rewards.mjs'
 import { abandonPlay, afterBoostCheck, confirmAutoModel, conversationSeen, frameDrawn, loadMarker, newSession, nextCheck, saveFailed, modelStatsLine, sessionEnded, sessionModel, startPlay, stopForModel, takeSave } from './session.mjs'
@@ -22,6 +31,13 @@ const tick = atom({ plugin: 'nexus-ultrafast', key: 'tick' } as const, 0)
 // The activation this conversation has shown. In $.state rather than module
 // memory, so a hot reload of the mod doesn't replay it; a /clear resets it.
 const played = atom({ plugin: 'nexus-ultrafast', key: 'played' } as const, '')
+// Dim prompt-footer tail hint when Feedback Mode is active on Nexus Auto.
+const feedbackHint = atom({ plugin: 'nexus-ultrafast', key: 'feedbackHint' } as const, '')
+const feedbackPrompt = atom(
+  { plugin: 'nexus-ultrafast', key: 'feedbackPrompt' } as const,
+  null,
+  { shape: 'feedback-prompt-1' },
+)
 
 const DEFAULT_FPS = 20
 const MAX_FPS = 60
@@ -187,8 +203,11 @@ async function play($: EngineInterface, status: Run['status'], fps: number, rows
 }
 
 async function readSessionModel($: EngineInterface) {
+  const read = typeof ($.session as { model?: unknown } | undefined)?.model === 'function'
+    ? () => $.session.model()
+    : undefined
   const modelRead: { why?: string } = {}
-  const model = await sessionModel(() => $.session.model(), { after: (ms, fn) => $.clock.after(ms, fn), outcome: modelRead })
+  const model = await sessionModel(read, { after: (ms, fn) => $.clock.after(ms, fn), outcome: modelRead })
   const result = { model, why: modelRead.why ?? '' }
   local.lastModel = result
   return result
@@ -347,8 +366,19 @@ async function decideAndPlay($: EngineInterface, status: BoostStatus, model: str
   )
 }
 
+const feedback = createFeedbackHooks({
+  read,
+  update,
+  feedbackHint,
+  feedbackPrompt,
+  readSessionModel,
+  userKey,
+  isBannerTimerActive: () => Boolean(local.timer),
+})
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    await feedback.onSessionStart($)
     await $.command.register({
       name: COMMAND,
       description: 'Play the Ultra-fast activation banner',
@@ -372,12 +402,19 @@ export const register: Register = on => {
           .then(off => (off ? undefined : startOver($)))
           .catch(() => {})
       }
+      feedback.onSessionEnd($, e).catch(() => {})
     } catch {}
+    return next(e)
+  })
+
+  on('prompt.submit', ($, e, next) => {
+    feedback.onPromptSubmit($, e).catch(() => {})
     return next(e)
   })
 
   on('turn.complete', ($, e, next) => {
     checkBoost($).catch(() => {})
+    feedback.onTurnComplete($, e).catch(() => {})
     return next(e)
   })
 
@@ -402,50 +439,141 @@ export const register: Register = on => {
     try {
       const current = await read($, run)
       await read($, tick)
-      if (!current || e.props.hasSurvey) return next(e)
-      const now = await $.clock.now()
-      const elapsedMs = now - current.startedAt
-      const frame = bannerFrame({
-        elapsedMs,
-        columns: e.props.bodyColumns,
-        rows: bannerRows(e.props.maxRows, current.rows),
-        status: current.status,
-        now,
-      })
-      if (!frame) return next(e)
-      // Only marks the play: a render can't write $.state (see savePlayed).
-      frameDrawn(local.session, local.demo)
-      const stats = local.stats
-      if (stats) {
-        stats.renders += 1
-        if (stats.lastRenderAt) stats.renderGaps.push(now - stats.lastRenderAt)
-        stats.lastRenderAt = now
-        stats.maxRows = e.props.maxRows
-        stats.bodyColumns = e.props.bodyColumns
+      const prompt = await read($, feedbackPrompt)
+      const hasSurvey = Boolean(e.props.hasSurvey)
+      const isWorking = Boolean(e.props.isWorking)
+      let frame: ReturnType<typeof bannerFrame> = null
+      let bannerNow = 0
+      if (!hasSurvey && current) {
+        bannerNow = await $.clock.now()
+        const elapsedMs = bannerNow - current.startedAt
+        frame = bannerFrame({
+          elapsedMs,
+          columns: e.props.bodyColumns,
+          rows: bannerRows(e.props.maxRows, current.rows),
+          status: current.status,
+          now: bannerNow,
+        })
       }
-      const { Box, Text } = $.ui.resolve(e)
+      const { customRateOverride } = feedback.onAbovePromptRender($, {
+        hasSurvey,
+        isWorking,
+        bannerShowing: Boolean(frame),
+        promptStatus: prompt?.status ?? null,
+      })
+      if (hasSurvey) return next(e)
+      if (frame) {
+        // Only marks the play: a render can't write $.state (see savePlayed).
+        frameDrawn(local.session, local.demo)
+        const stats = local.stats
+        if (stats) {
+          stats.renders += 1
+          if (stats.lastRenderAt) stats.renderGaps.push(bannerNow - stats.lastRenderAt)
+          stats.lastRenderAt = bannerNow
+          stats.maxRows = e.props.maxRows
+          stats.bodyColumns = e.props.bodyColumns
+        }
+        const { Box, Text } = $.ui.resolve(e)
+        return (
+          <Box flexDirection="column">
+            {frame.map(runs => (
+              <Text wrap="truncate-end">
+                {runs.length === 0
+                  ? ' '
+                  : runs.map(r => (
+                      <Text
+                        color={toneColor(r.tone)}
+                        bold={r.bold}
+                      >
+                        {r.text}
+                      </Text>
+                    ))}
+              </Text>
+            ))}
+          </Box>
+        )
+      }
+      if (!prompt || e.props.isWorking) return next(e)
+      const { Box, Text, Button } = $.ui.resolve(e)
+      if (prompt.status === 'submitting') {
+        return (
+          <Box flexDirection="column">
+            <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>
+              {'  Saving rating...'}
+            </Text>
+          </Box>
+        )
+      }
+      if (prompt.status === 'rated') {
+        return (
+          <Box flexDirection="column">
+            <Text wrap="truncate-end" color="#34d399" bold>
+              {`  ${formatFeedbackRatedNotice(prompt.grade)}`}
+            </Text>
+          </Box>
+        )
+      }
+      if (prompt.status === 'error') {
+        return (
+          <Box flexDirection="column">
+            <Text wrap="truncate-end" color={COLORS.amber ?? undefined}>
+              {`  ${prompt.message || formatFeedbackSubmitError(null, { allowRateCommand: !customRateOverride })}`}
+            </Text>
+          </Box>
+        )
+      }
+      const press = (action: 'good' | 'bad' | 'dismiss') => () =>
+        feedback.handleAction($, prompt.sessionId, action)
+      if (prompt.status === 'tip') {
+        if (e.props.maxRows < 2) {
+          return (
+            <Box flexDirection="row" columnGap={2} paddingLeft={2}>
+              <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>{FEEDBACK_RATE_TIP_COMPACT}</Text>
+              <Button key="rate-tip-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
+            </Box>
+          )
+        }
+        return (
+          <Box flexDirection="column">
+            <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>
+              {`  ${FEEDBACK_RATE_TIP_HEADLINE}`}
+            </Text>
+            <Box flexDirection="row" columnGap={3} paddingLeft={2}>
+              <Button key="rate-tip-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
+            </Box>
+          </Box>
+        )
+      }
+      if (e.props.maxRows < 2) {
+        return (
+          <Box flexDirection="row" columnGap={2} paddingLeft={2}>
+            <Text color={COLORS.amber ?? undefined} bold>{'✦ Rate Auto:'}</Text>
+            <Button key="rate-good" hotkey="1" plain label="Good" onPress={press('good')} />
+            <Button key="rate-bad" hotkey="2" plain label="Bad" onPress={press('bad')} />
+            <Button key="rate-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
+          </Box>
+        )
+      }
       return (
         <Box flexDirection="column">
-          {frame.map(runs => (
-            <Text wrap="truncate-end">
-              {runs.length === 0
-                ? ' '
-                : runs.map(r => (
-                    <Text
-                      color={toneColor(r.tone)}
-                      bold={r.bold}
-                    >
-                      {r.text}
-                    </Text>
-                  ))}
-            </Text>
-          ))}
+          <Text wrap="truncate-end" color={COLORS.amber ?? undefined} bold>
+            {`  ${FEEDBACK_BANNER_HEADLINE}`}
+          </Text>
+          <Box flexDirection="row" columnGap={3} paddingLeft={2}>
+            <Button key="rate-good" hotkey="1" plain label="Good" onPress={press('good')} />
+            <Button key="rate-bad" hotkey="2" plain label="Bad" onPress={press('bad')} />
+            <Button key="rate-dismiss" hotkey="0" plain role="dismiss" label="Dismiss" onPress={press('dismiss')} />
+          </Box>
         </Box>
       )
     } catch {
       return next(e)
     }
   })
+
+  on('ui.render', { component: 'PromptHint' }, ($, e, next) => (
+    feedback.onPromptHintRender($, e, next)
+  ))
 }
 
 // A named tone's color, or the tone itself when it is already a hex color

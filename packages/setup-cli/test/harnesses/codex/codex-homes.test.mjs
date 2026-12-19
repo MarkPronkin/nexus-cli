@@ -49,6 +49,26 @@ async function legacyCustom(home, custom, cli) {
 }
 
 describe("Codex config and model catalog scope", () => {
+  it("keeps the Nexus picker attached when pinning Neon outside the serverless catalog", async () => {
+    await withTempHomeEnv("codex-neon-picker", async (home) => {
+      const { cli, custom } = await fixture(home);
+      const on = ["codex", "on", "--config-path", custom];
+      const env = { NEXUS_GATEWAY_URL: "http://127.0.0.1:9" };
+      await cli(on, env);
+      const originalCatalog = (await root(custom)).model_catalog_json;
+      assert.ok(path.isAbsolute(originalCatalog));
+
+      await cli([...on, "--model", "gemini-4-neon"], env);
+      const config = await root(custom);
+      assert.equal(config.model, "gemini-4-neon");
+      assert.equal(config.model_catalog_json, originalCatalog);
+      const { models } = JSON.parse(await readFile(originalCatalog, "utf8"));
+      assert.ok(models.some(({ slug }) => slug === "gemini-4-neon"));
+      assert.deepEqual(models.find(({ slug }) => slug === "gemini-4-neon").input_modalities, ["text", "image"]);
+      assert.ok(models.some(({ slug }) => slug === "example-model"));
+    });
+  });
+
   it("keeps explicit --home in recovery hints when it overrides CODEX_HOME", async () => {
     await withTempHomeEnv("codex-hint", async (home) => {
       const saved = process.env.CODEX_HOME;

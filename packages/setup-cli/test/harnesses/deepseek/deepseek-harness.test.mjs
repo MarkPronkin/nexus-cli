@@ -52,6 +52,7 @@ import { removeSavedProviderKeysFromHarnesses, syncBakedKeys } from "../../../li
 import {
   runFireconnect as invokeNexus,
   seedKeychainConfig,
+  withTempHomeEnv,
 } from "../../helpers.mjs";
 
 function runFireconnect(args, env) {
@@ -2221,6 +2222,13 @@ describe("deepseek picker catalog", () => {
     settings = await profileSettings(home);
     assert.deepEqual(ids(settings), ["auto", "example-latest"], "example-model is no longer served");
   });
+
+  it("keeps an explicit Neon picker row after switching to Auto", () => withTempHomeEnv("deepseek-neon", async (home) => {
+    const catalogModelIds = ["auto", "example-latest"];
+    await enable(home, { modelId: "gemini-4-neon", catalogModelIds });
+    await enable(home, { modelId: "auto", catalogModelIds });
+    assert.ok(ids(await profileSettings(home)).includes("gemini-4-neon"));
+  }));
 
   it("an unavailable catalog keeps the registered list as it is", async () => {
     const home = await mkdtemp(path.join(tmpRoot, "fc-deepseek-catalog-offline-"));

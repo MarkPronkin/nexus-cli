@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { GEMINI_4_NEON_MODEL_ID } from "../../../lib/fireworks/model-id.mjs";
 
 import {
   copilotProviderStatus,
@@ -35,6 +36,7 @@ import {
   runCliJson,
   runFireconnect,
   seedKeychainConfig,
+  withIsolatedProfileEnv,
   withTempHome,
   FW_OPENCODE_KEY,
 } from "../../helpers.mjs";
@@ -344,6 +346,17 @@ describeIf(HAS_SQLITE, "copilot enable/disable (core)", () => {
       assert.deepEqual(providerModels(dbPath, providerId), ["auto", "deepseek-v4-pro", "kimi-k3"]);
     });
   });
+
+  itIfSqlite("keeps a previously registered Neon picker row when pinning another model", () =>
+    withTempHome("copilot-neon-", (home) => withIsolatedProfileEnv(home, async () => {
+      const dbPath = path.join(home, "data.db");
+      await writeCopilotDb(dbPath);
+      const opts = { dbPath, apiKey: FW_OPENCODE_KEY, extraModels: ["glm-5p2"] };
+      await enableCopilotFireworks({ ...opts, modelId: GEMINI_4_NEON_MODEL_ID });
+      const { providerId, model } = await enableCopilotFireworks({ ...opts, modelId: "glm-5p2" });
+      assert.equal(model, "glm-5p2");
+      assert.ok(providerModels(dbPath, providerId).includes(GEMINI_4_NEON_MODEL_ID));
+    })));
 
   itIfSqlite("stores the key as an Authorization header and reads it back", async () => {
     await withCopilotDb(async (dbPath) => {

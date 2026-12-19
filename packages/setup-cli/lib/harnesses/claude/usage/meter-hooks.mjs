@@ -3,9 +3,9 @@
  *
  * `runUsageMeter` reads Claude-shaped records. Another harness (Codex) hands
  * in a translator from its own log lines, and may refresh slow-changing facts
- * (which model served a call) in the background. Both are kept here so the
- * tail loop in `meter.mjs` stays about tailing. No in-folder imports: this sits
- * at the bottom of the layering with `meter-style`.
+ * (which model served a call) in the background. Kept here so the tail loop in
+ * `meter.mjs` stays about tailing. No in-folder imports: this sits at the
+ * bottom of the layering with `meter-style`.
  */
 
 /**
@@ -15,11 +15,9 @@
  * turn is open, which model a turn uses), so a replay or a rewritten log
  * starts a fresh one with `reset()`. Without a factory every record passes
  * through unchanged. A translator that fails (to build, or on a line) drops
- * lines rather than pass a foreign log through raw, and `failure` keeps the
- * first error so the meter can say why it shows nothing.
- *
- * `onFailure` hears the first error as it happens, so a live frame can say so
- * at once rather than only after the meter closes.
+ * lines rather than pass a foreign log through raw. `failure` keeps the first
+ * error, and `onFailure` hears it as it happens so a live frame can say why
+ * it shows nothing.
  *
  * @param {(() => (record: any) => any[]) | undefined} translate
  * @param {{ onFailure?: (error: Error) => void }} [options]

@@ -7,7 +7,7 @@ import path from "node:path";
 
 /** @typedef {{ slug: string, label: string, input: number, cachedInput: number, output: number, tier: string, source: string }} ServerlessPricing */
 
-/** @typedef {{ entries: import("./models.mjs").CatalogEntry[], pricingById: Map<string, ServerlessPricing>, inputModalitiesById: Map<string, string[]>, routerBaseModelById: Map<string, string>, contextLengthById: Map<string, number>, supportsToolsById: Map<string, boolean>, planTier?: string, planState?: string }} ServerlessCatalogSnapshot */
+/** @typedef {{ entries: import("./models.mjs").CatalogEntry[], pricingById: Map<string, ServerlessPricing>, inputModalitiesById: Map<string, string[]>, routerBaseModelById: Map<string, string>, contextLengthById: Map<string, number>, supportsToolsById: Map<string, boolean>, planTier?: string, planState?: string, limitedToAuto?: boolean }} ServerlessCatalogSnapshot */
 
 /** @type {ServerlessCatalogSnapshot | null} */
 let activeSnapshot = null;
@@ -70,6 +70,7 @@ function serializeSnapshot(snapshot) {
     contextLengthById: pairs(snapshot.contextLengthById),
     supportsToolsById: pairs(snapshot.supportsToolsById),
     ...(snapshot.planTier ? { planTier: snapshot.planTier, planState: snapshot.planState ?? "" } : {}),
+    ...(snapshot.limitedToAuto ? { limitedToAuto: true } : {}),
   };
 }
 
@@ -86,6 +87,7 @@ function deserializeSnapshot(value) {
     supportsToolsById: toMap(value.supportsToolsById),
     planTier: typeof value.planTier === "string" ? value.planTier : "",
     planState: typeof value.planState === "string" ? value.planState : "",
+    limitedToAuto: value.limitedToAuto === true,
   };
 }
 
@@ -224,7 +226,7 @@ export function cachedNexusPlan() {
 export function forgetCachedPlanForOtherKey(apiKey) {
   try {
     const cache = readCatalogCache();
-    if (!cache?.snapshot?.planTier) return;
+    if (!cache?.snapshot?.planTier && !cache?.snapshot?.limitedToAuto) return;
     if (apiKey && cache.keyFingerprint === catalogKeyFingerprint(apiKey)) return;
     const file = cacheFilePath();
     // Refuses a symlinked cache directory, as every other cache write does.
@@ -233,9 +235,10 @@ export function forgetCachedPlanForOtherKey(apiKey) {
     if (value?.snapshot && typeof value.snapshot === "object") {
       delete value.snapshot.planTier;
       delete value.snapshot.planState;
+      delete value.snapshot.limitedToAuto;
       writeFileAtomicSync(file, JSON.stringify(value), { mode: 0o600 });
     }
-    if (activeSnapshot) activeSnapshot = { ...activeSnapshot, planTier: "", planState: "" };
+    if (activeSnapshot) activeSnapshot = { ...activeSnapshot, planTier: "", planState: "", limitedToAuto: false };
   } catch {
     // Best effort: pricing falls back to the Ultra-fast rate on the next refresh.
   }

@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import { Buffer } from "node:buffer";
+import { createHash, randomBytes } from "node:crypto";
+import { constants as fsConstants, readFileSync } from "node:fs";
+import { link, lstat, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import {
@@ -7,14 +10,23 @@ import {
   isAzureApiKeyEnvRef,
   normalizeAzureBaseUrl,
 } from "../fireworks/azure-core.mjs";
-import { readJsonIfExists, writeJson } from "../io/json.mjs";
+import { writeJson } from "../io/json.mjs";
 import { ensurePrivateParent } from "../io/private-files.mjs";
+import { readSmallRegularJsonIfExists } from "../io/safe-read.mjs";
 import { isFireworksShapedKey } from "../keys/key-type.mjs";
 import { HARNESS, HARNESSES } from "../harness/id.mjs";
 import { normalizeAutoSettings } from "./auto-providers.mjs";
+import { normalizeFeedbackSettings } from "../ratings/feedback-mode.mjs";
 import { supportedResidency } from "../fireworks/residency-regions.mjs";
 
 const GLOBAL_CONFIG_RELATIVE_PATH = ".nexus/config.json";
+const GLOBAL_CONFIG_LOCK_RELATIVE_PATH = ".nexus/config.json.lock";
+const GLOBAL_CONFIG_LOCK_STALE_MS = 10_000;
+const GLOBAL_CONFIG_LOCK_WAIT_MS = 5_000;
+const GLOBAL_CONFIG_LOCK_RETRY_MS = 15;
+const GLOBAL_CONFIG_LOCK_FUTURE_SKEW_MS = 60_000;
+const GLOBAL_CONFIG_LOCK_MAX_BYTES = 1024;
+export const GLOBAL_CONFIG_MAX_BYTES = 512 * 1024;
 export const FIREWORKS_API_KEY_ENV_REF = "{env:FIREWORKS_API_KEY}";
 export const ANTHROPIC_API_KEY_ENV_REF = "{env:ANTHROPIC_API_KEY}";
 export const OPENAI_API_KEY_ENV_REF = "{env:OPENAI_API_KEY}";
@@ -50,6 +62,160 @@ export function isEnabledFireworksHarness(harnesses, harnessId) {
 
 export function globalConfigPath(home) {
   return path.join(home, GLOBAL_CONFIG_RELATIVE_PATH);
+}
+
+export function globalConfigLockPath(home) {
+  return path.join(home, GLOBAL_CONFIG_LOCK_RELATIVE_PATH);
+}
+
+async function readBoundedLockJson(lockPath) {
+  let handle;
+  try {
+    const noFollow = process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+    if (!noFollow) {
+      const info = await lstat(lockPath);
+      if (info.isSymbolicLink() || !info.isFile()) return null;
+    }
+    const flags = fsConstants.O_RDONLY
+      | (process.platform === "win32" ? 0 : (fsConstants.O_NONBLOCK ?? 0))
+      | noFollow;
+    handle = await open(lockPath, flags);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > GLOBAL_CONFIG_LOCK_MAX_BYTES) return null;
+    const buf = Buffer.allocUnsafe(GLOBAL_CONFIG_LOCK_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buf, 0, GLOBAL_CONFIG_LOCK_MAX_BYTES + 1, 0);
+    if (bytesRead > GLOBAL_CONFIG_LOCK_MAX_BYTES) return null;
+    const parsed = JSON.parse(buf.subarray(0, bytesRead).toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+function isConfigLockStale(info, parsed, clockMs, staleMs) {
+  const createdAt = typeof parsed?.createdAt === "number" && Number.isFinite(parsed.createdAt) && parsed.createdAt > 0
+    ? parsed.createdAt
+    : 0;
+  const refTs = createdAt || info.mtimeMs;
+  if (!(refTs > 0)) return false;
+  return (clockMs - refTs >= staleMs) || (refTs - clockMs > GLOBAL_CONFIG_LOCK_FUTURE_SKEW_MS);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function releaseGlobalConfigLock(lockPath, token) {
+  try {
+    const info = await lstat(lockPath);
+    if (info.isSymbolicLink() || !info.isFile()) return;
+    const parsed = await readBoundedLockJson(lockPath);
+    if (parsed?.token !== token) return;
+    await unlink(lockPath);
+  } catch {
+    // Best-effort cleanup if the lock was already released or reclaimed after staleness.
+  }
+}
+
+async function tryClearStaleConfigLock(lockPath, expectedToken, clock, staleMs) {
+  const asidePath = `${lockPath}.stale.${randomBytes(6).toString("hex")}`;
+  try {
+    await rename(lockPath, asidePath);
+  } catch {
+    return false;
+  }
+  try {
+    const asideInfo = await lstat(asidePath);
+    if (asideInfo.isSymbolicLink() || !asideInfo.isFile()) {
+      return false;
+    }
+    const asideParsed = await readBoundedLockJson(asidePath);
+    const sameHolder = !expectedToken || asideParsed?.token === expectedToken;
+    if (sameHolder && isConfigLockStale(asideInfo, asideParsed, clock(), staleMs)) {
+      await unlink(asidePath).catch(() => {});
+      return true;
+    }
+    await link(asidePath, lockPath).catch(() => {});
+    await unlink(asidePath).catch(() => {});
+    return false;
+  } catch {
+    await unlink(asidePath).catch(() => {});
+    return false;
+  }
+}
+
+export async function withGlobalConfigLock(
+  home,
+  fn,
+  {
+    clock = Date.now,
+    staleMs = GLOBAL_CONFIG_LOCK_STALE_MS,
+    waitMs = GLOBAL_CONFIG_LOCK_WAIT_MS,
+    retryMs = GLOBAL_CONFIG_LOCK_RETRY_MS,
+  } = {},
+) {
+  const lockPath = globalConfigLockPath(home);
+  const existing = await lstat(lockPath).catch(() => null);
+  if (existing?.isSymbolicLink() || (existing && !existing.isFile())) {
+    throw new Error(`Refusing to use non-regular config lockfile: ${lockPath}`);
+  }
+  ensurePrivateParent(lockPath);
+
+  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+  const openFlags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+    | (process.platform === "win32" ? 0 : fsConstants.O_NOFOLLOW);
+  const deadline = clock() + Math.max(0, waitMs);
+  const maxAttempts = Math.max(1, Math.ceil(Math.max(1, waitMs) / Math.max(1, retryMs)) + 8);
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let handle;
+    let created = false;
+    try {
+      handle = await open(lockPath, openFlags, 0o600);
+      created = true;
+      await handle.writeFile(`${JSON.stringify({ token, createdAt: clock() })}\n`, "utf8");
+      await handle.close();
+      handle = null;
+    } catch (error) {
+      await handle?.close().catch(() => {});
+      if (created) {
+        await unlink(lockPath).catch(() => {});
+        throw error;
+      }
+      if (error?.code !== "EEXIST") {
+        throw error;
+      }
+      const info = await lstat(lockPath).catch(() => null);
+      if (!info) continue;
+      if (info.isSymbolicLink() || !info.isFile()) {
+        throw new Error(`Refusing to use non-regular config lockfile: ${lockPath}`);
+      }
+      const parsed = await readBoundedLockJson(lockPath);
+      if (isConfigLockStale(info, parsed, clock(), staleMs)) {
+        const cleared = await tryClearStaleConfigLock(
+          lockPath,
+          typeof parsed?.token === "string" ? parsed.token : "",
+          clock,
+          staleMs,
+        );
+        if (cleared) continue;
+      }
+      if (clock() >= deadline) {
+        throw new Error(`Timed out waiting for config lock: ${lockPath}`);
+      }
+      await sleep(retryMs);
+      continue;
+    }
+
+    try {
+      return await fn();
+    } finally {
+      await releaseGlobalConfigLock(lockPath, token);
+    }
+  }
+  throw new Error(`Timed out waiting for config lock: ${lockPath}`);
 }
 
 /**
@@ -167,10 +333,12 @@ export async function hasHarnessCustomPath(home, harnessId, overrides) {
  */
 export async function recordHarnessCustomPath(home, harnessId, overrides, connected) {
   if (Object.keys(overrides).length === 0) return;
-  const config = await readGlobalConfig(home);
-  const key = customPathKey(overrides);
-  const others = (config.harnesses[harnessId]?.customPaths ?? []).filter((item) => customPathKey(item) !== key);
-  await setHarnessState(home, harnessId, { customPaths: connected ? [...others, overrides] : others });
+  await withGlobalConfigLock(home, async () => {
+    const config = await readGlobalConfig(home);
+    const key = customPathKey(overrides);
+    const others = (config.harnesses[harnessId]?.customPaths ?? []).filter((item) => customPathKey(item) !== key);
+    await setHarnessStateUnlocked(home, harnessId, { customPaths: connected ? [...others, overrides] : others });
+  });
 }
 
 /**
@@ -269,15 +437,69 @@ function readAccountType(existing) {
 }
 
 /**
+ * Non-secret evidence of a saved provider key: unset clears the key but keeps
+ * this until every harness copy is gone, so a retry can still recognize a
+ * copy on a user-edited endpoint.
+ * @param {string} value
+ */
+export function providerKeyFingerprint(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** @returns {Record<string, string[]>} header name (lowercase) → fingerprints */
+function normalizePendingProviderKeyCleanup(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const pending = {};
+  for (const [header, digests] of Object.entries(value)) {
+    if (!/^x-[a-z0-9-]+$/.test(header) || !Array.isArray(digests)) continue;
+    const kept = [...new Set(digests.filter((digest) => typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)))];
+    if (kept.length) pending[header] = kept;
+  }
+  return pending;
+}
+
+/**
+ * Drop the oldest pending fingerprints a write can't fit under
+ * GLOBAL_CONFIG_MAX_BYTES, which readGlobalConfig would otherwise reject.
+ * @param {{ pendingProviderKeyCleanup?: Record<string, string[]> }} payload
+ */
+function fitPendingProviderKeyCleanup(payload) {
+  const pending = payload.pendingProviderKeyCleanup;
+  if (!pending) return;
+  const size = () => Buffer.byteLength(`${JSON.stringify(payload, null, 2)}\n`);
+  let excess = size() - GLOBAL_CONFIG_MAX_BYTES;
+  while (excess > 0 && Object.keys(pending).length) {
+    // Each fingerprint line costs at least 64 bytes.
+    let drop = Math.ceil(excess / 64);
+    for (const header of Object.keys(pending)) {
+      const take = Math.min(drop, pending[header].length);
+      pending[header] = pending[header].slice(take);
+      drop -= take;
+      if (!pending[header].length) delete pending[header];
+      if (!drop) break;
+    }
+    excess = size() - GLOBAL_CONFIG_MAX_BYTES;
+  }
+  if (!Object.keys(pending).length) delete payload.pendingProviderKeyCleanup;
+}
+
+/**
+ * Read `~/.nexus/config.json` (following symlinks, rejecting non-regular files
+ * such as FIFOs, and enforcing `readSmallRegularJsonIfExists`'s 512 KiB
+ * small-file cap).
  * @param {string} home
  */
 export async function readGlobalConfig(home) {
-  const existing = await readJsonIfExists(globalConfigPath(home));
+  const existing = await readSmallRegularJsonIfExists(globalConfigPath(home), {
+    maxBytes: GLOBAL_CONFIG_MAX_BYTES,
+    followSymlinks: true,
+  });
   const accountType = readAccountType(existing);
   return {
     apiKey: typeof existing.apiKey === "string" ? existing.apiKey : "",
     anthropicApiKey: typeof existing.anthropicApiKey === "string" ? existing.anthropicApiKey : "",
     openaiApiKey: typeof existing.openaiApiKey === "string" ? existing.openaiApiKey : "",
+    pendingProviderKeyCleanup: normalizePendingProviderKeyCleanup(existing.pendingProviderKeyCleanup),
     // Remembered enterprise SSO account (not a secret — just the org slug),
     // so `login` can reuse it instead of re-asking every time.
     ssoAccountId: typeof existing.ssoAccountId === "string" ? existing.ssoAccountId : "",
@@ -289,6 +511,7 @@ export async function readGlobalConfig(home) {
     provider: normalizeProvider(existing.provider),
     azure: normalizeAzureSettings(existing.azure),
     auto: normalizeAutoSettings(existing.auto),
+    feedback: normalizeFeedbackSettings(existing.feedback),
     harnesses: normalizeHarnessMap(existing.harnesses),
     _exists: Object.keys(existing).length > 0,
   };
@@ -326,24 +549,32 @@ export function readConfiguredProviderSync(home) {
 }
 
 /**
+ * Merge and write `~/.nexus/config.json` (reading the existing file through
+ * `readSmallRegularJsonIfExists` with the same 512 KiB small-file cap).
  * @param {string} home
  * @param {{
  *   apiKey?: string,
  *   anthropicApiKey?: string,
  *   openaiApiKey?: string,
+ *   pendingProviderKeyCleanup?: Record<string, string[]>,
  *   ssoAccountId?: string,
  *   accountType?: AccountType,
  *   nexusAccount?: boolean,
  *   provider?: "azure" | "fireworks",
  *   azure?: { baseUrl?: string, apiKey?: string },
  *   auto?: { providers?: string[] | null },
+ *   feedback?: { enabled?: boolean, cooldownMinutes?: number },
  *   harnesses?: HarnessConfigMap,
  * }} config
  */
-export async function writeGlobalConfig(home, config) {
+async function writeGlobalConfigUnlocked(home, config) {
   const filePath = globalConfigPath(home);
-  const existing = await readJsonIfExists(filePath);
+  const existing = await readSmallRegularJsonIfExists(filePath, {
+    maxBytes: GLOBAL_CONFIG_MAX_BYTES,
+    followSymlinks: true,
+  });
   const existingAzure = normalizeAzureSettings(existing.azure);
+  const existingFeedback = normalizeFeedbackSettings(existing.feedback);
   const apiKey = config.apiKey !== undefined ? config.apiKey : (existing.apiKey ?? "");
   const anthropicApiKey = config.anthropicApiKey !== undefined
     ? config.anthropicApiKey
@@ -351,6 +582,9 @@ export async function writeGlobalConfig(home, config) {
   const openaiApiKey = config.openaiApiKey !== undefined
     ? config.openaiApiKey
     : (existing.openaiApiKey ?? "");
+  const pendingProviderKeyCleanup = normalizePendingProviderKeyCleanup(config.pendingProviderKeyCleanup !== undefined
+    ? config.pendingProviderKeyCleanup
+    : existing.pendingProviderKeyCleanup);
   const ssoAccountId = config.ssoAccountId !== undefined
     ? config.ssoAccountId
     : (typeof existing.ssoAccountId === "string" ? existing.ssoAccountId : "");
@@ -376,18 +610,28 @@ export async function writeGlobalConfig(home, config) {
   const auto = config.auto !== undefined
     ? normalizeAutoSettings(config.auto)
     : normalizeAutoSettings(existing.auto);
+  const hasFeedback = config.feedback !== undefined || existing.feedback !== undefined;
+  const feedback = config.feedback !== undefined
+    ? normalizeFeedbackSettings({
+      ...existingFeedback,
+      ...config.feedback,
+    })
+    : existingFeedback;
   const payload = {
     apiKey,
     anthropicApiKey,
     openaiApiKey,
+    ...(Object.keys(pendingProviderKeyCleanup).length ? { pendingProviderKeyCleanup } : {}),
     ssoAccountId,
     nexusAccount: accountType === "nexus",
     ...(accountType === "unknown" ? {} : { accountType }),
     provider,
     azure,
     auto,
+    ...(hasFeedback ? { feedback } : {}),
     harnesses,
   };
+  fitPendingProviderKeyCleanup(payload);
   const hasLiteralKey = (payload.apiKey && payload.apiKey !== FIREWORKS_API_KEY_ENV_REF && payload.apiKey !== FIREWORKS_API_KEY_KEYCHAIN_REF)
     || (payload.anthropicApiKey && payload.anthropicApiKey !== ANTHROPIC_API_KEY_ENV_REF)
     || (payload.openaiApiKey && payload.openaiApiKey !== OPENAI_API_KEY_ENV_REF)
@@ -395,6 +639,38 @@ export async function writeGlobalConfig(home, config) {
   ensurePrivateParent(filePath);
   await writeJson(filePath, payload, { mode: hasLiteralKey ? 0o600 : undefined });
   return payload;
+}
+
+export function writeGlobalConfig(home, config) {
+  return withGlobalConfigLock(home, () => writeGlobalConfigUnlocked(home, config));
+}
+
+/**
+ * Read, decide and write under one lock, so the decision can't act on a
+ * value another process replaced in between.
+ * @param {string} home
+ * @param {(config: Awaited<ReturnType<typeof readGlobalConfig>>) => Parameters<typeof writeGlobalConfig>[1] | null} decide
+ *   returns the fields to write, or null to write nothing
+ */
+export function updateGlobalConfig(home, decide) {
+  return withGlobalConfigLock(home, async () => {
+    const current = await readGlobalConfig(home);
+    const patch = decide(current);
+    return patch ? writeGlobalConfigUnlocked(home, patch) : null;
+  });
+}
+
+async function setHarnessStateUnlocked(home, harnessId, patch) {
+  const config = await readGlobalConfig(home);
+  const existing = config.harnesses[harnessId] ?? { enabled: false };
+  const harnesses = {
+    ...config.harnesses,
+    [harnessId]: normalizeHarnessEntry({
+      ...existing,
+      ...patch,
+    }),
+  };
+  await writeGlobalConfigUnlocked(home, { harnesses });
 }
 
 /**
@@ -420,16 +696,7 @@ export async function setHarnessEnabled(home, harnessId, enabled, provider = "",
  * @param {Partial<HarnessConfigEntry>} patch
  */
 export async function setHarnessState(home, harnessId, patch) {
-  const config = await readGlobalConfig(home);
-  const existing = config.harnesses[harnessId] ?? { enabled: false };
-  const harnesses = {
-    ...config.harnesses,
-    [harnessId]: normalizeHarnessEntry({
-      ...existing,
-      ...patch,
-    }),
-  };
-  await writeGlobalConfig(home, { harnesses });
+  await withGlobalConfigLock(home, () => setHarnessStateUnlocked(home, harnessId, patch));
 }
 
 /**

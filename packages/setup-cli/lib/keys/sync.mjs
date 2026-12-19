@@ -1,4 +1,4 @@
-import { lstat, readdir, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { userSettingsPath } from "../harnesses/claude/core.mjs";
 import { refreshFirerouterClaudeKey, removeClaudeSavedProviderKeys } from "../harnesses/claude/firerouter.mjs";
@@ -42,7 +42,11 @@ import {
 } from "../harnesses/droid/core.mjs";
 import {
   opencodeConfigPath,
+  opencodeBackupPath,
   opencodeDataDir,
+  OPENCODE_CONFIG_MAX_BYTES,
+  resolveOpencodeBackupLocation,
+  opencodeHoldsKey,
   refreshOpencodeGatewayKey,
   removeOpencodeSavedProviderKeys,
 } from "../harnesses/opencode/core.mjs";
@@ -99,6 +103,7 @@ import {
   vscodePathsFor,
 } from "../harness/context.mjs";
 import { readJsonIfExists } from "../io/json.mjs";
+import { readPrivateFileIfExists } from "../io/private-files.mjs";
 import { reconcileShellEnvHook } from "../io/shell-env-hook.mjs";
 import { printable } from "../ui.mjs";
 import { resolveFireworksApiKeyValue, tryReadKeychainSecret } from "./api-key.mjs";
@@ -147,7 +152,7 @@ export async function syncBakedKeysAfterStore(home, fireworksKey) {
  * send it.
  * @param {string} home
  * @param {string} fireworksKey
- * @returns {Promise<{ notes: string[], unconfirmed: { label: string, hint: string }[] }>}
+ * @returns {Promise<{ notes: string[], unconfirmed: { label: string, hint: string, why?: string }[] }>}
  */
 export async function syncBakedKeys(home, fireworksKey, { previousKey, readDesktopServiceKey } = {}) {
   if (!home || !fireworksKey?.trim()) {
@@ -351,6 +356,8 @@ async function keySyncTargets(home, fireworksKey, overrides, { authorizedDeepsee
       hint: "nexus opencode on",
       file: opencodePathsFor(ctx).configPath,
       refresh: () => refreshOpencodeGatewayKey({ configPath: opencodePathsFor(ctx).configPath, fireworksKey }),
+      readsStoredKey: () => opencodeHoldsKey(opencodePathsFor(ctx).configPath, fireworksKey),
+      readsStoredKeyAtPath: true,
     },
     {
       id: HARNESS.DEEPSEEK,
@@ -492,6 +499,103 @@ async function anyNonRegularFile(files, inspect = stat) {
   return false;
 }
 
+// A backup holds the whole original config as an escaped string, so it can
+// be about twice the largest config cleanup accepts.
+const OPENCODE_BACKUP_MAX_BYTES = 64 * 1024 * 1024;
+
+function ownedByUser(info) {
+  return typeof process.getuid !== "function" || info.uid === process.getuid();
+}
+
+/**
+ * The configs OpenCode backups say Nexus is connected at. A backup counts
+ * only when the validated read restore uses accepts it (root-anchored, no
+ * symlinks, the user's own private file) and it is named for the config it
+ * records; `incomplete` marks one that couldn't be read or checked, and
+ * `unreadable` names each such backup file.
+ * @param {string} home
+ * @returns {Promise<{ configs: string[], incomplete: boolean, unreadable: string[] }>}
+ */
+async function opencodeBackedUpConfigs(home) {
+  const configs = [];
+  const unreadable = [];
+  let incomplete = false;
+  const dir = opencodeDataDir(home, "");
+  const names = await readdir(dir).catch((error) => {
+    if (error.code !== "ENOENT") incomplete = true;
+    return [];
+  });
+  for (const name of names) {
+    if (!/^config-backup\.[0-9a-f]{16}\.json$/.test(name)) continue;
+    let raw;
+    try {
+      const { backupPath, root } = resolveOpencodeBackupLocation(dir, undefined, { filename: name, home });
+      raw = readPrivateFileIfExists(backupPath, { root, maxBytes: OPENCODE_BACKUP_MAX_BYTES });
+    } catch {
+      incomplete = true;
+      unreadable.push(name);
+      continue;
+    }
+    if (raw === null) continue;
+    let backup = null;
+    try {
+      backup = JSON.parse(raw);
+    } catch {
+      backup = null;
+    }
+    const configPath = backup?.configPath;
+    const isObject = backup && typeof backup === "object" && !Array.isArray(backup);
+    if (isObject && typeof configPath === "string" && path.isAbsolute(configPath)
+      && path.basename(opencodeBackupPath(dir, configPath)) === name) {
+      configs.push(path.resolve(configPath));
+    } else if (!(isObject && configPath === undefined
+      && path.basename(opencodeBackupPath(dir, opencodeConfigPath(home, ""))) === name)) {
+      // Only a default-config backup may omit configPath (written before it
+      // was recorded); any other backup names a config this can't check.
+      incomplete = true;
+      unreadable.push(name);
+    }
+  }
+  return { configs, incomplete, unreadable };
+}
+
+/**
+ * Every OpenCode config provider-key cleanup must visit: the default one, the
+ * recorded --config-path ones, and those its backups name.
+ * @param {string} home
+ * @param {Record<string, string>[]} [customPaths]
+ */
+async function opencodeCleanupTargets(home, customPaths = []) {
+  const files = new Set([path.resolve(opencodeConfigPath(home, ""))]);
+  for (const overrides of Array.isArray(customPaths) ? customPaths : []) {
+    if (typeof overrides?.configPath === "string" && overrides.configPath) files.add(path.resolve(overrides.configPath));
+  }
+  const { configs, incomplete } = await opencodeBackedUpConfigs(home);
+  for (const configPath of configs) files.add(configPath);
+  return { files: [...files], incomplete };
+}
+
+/**
+ * The file to rewrite for an OpenCode config, through a symlink to its
+ * target, or null when there is none. Anything but the user's own regular
+ * file of a sane size throws, so a named pipe can't block cleanup and a link
+ * can't redirect it into someone else's file.
+ * @param {string} file
+ */
+async function opencodeCleanupFile(file) {
+  const info = await lstat(file).catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!info) return null;
+  const target = info.isSymbolicLink() ? await realpath(file) : file;
+  const targetInfo = await stat(target);
+  if (!targetInfo.isFile() || !ownedByUser(targetInfo) || targetInfo.size > OPENCODE_CONFIG_MAX_BYTES) {
+    throw new Error(`${file} is not a regular OpenCode config this user owns`);
+  }
+  return target;
+}
+
 /**
  * The non-default configs a harness's backups say Nexus is connected at.
  * Never throws.
@@ -499,7 +603,7 @@ async function anyNonRegularFile(files, inspect = stat) {
  * @param {string} harnessId
  * @returns {Promise<Record<string, string>[]>}
  */
-async function backedUpCustomConfigs(home, harnessId) {
+async function backedUpCustomConfigs(home, harnessId, opencodeScan) {
   if (harnessId === HARNESS.PI) {
     const defaultPiPaths = piPathsFor({ home });
     const defaultSettings = path.resolve(defaultPiPaths.settingsPath);
@@ -520,6 +624,11 @@ async function backedUpCustomConfigs(home, harnessId) {
       }
     }
     return [...merged.values()];
+  }
+  if (harnessId === HARNESS.OPENCODE) {
+    const defaultConfig = path.resolve(opencodeConfigPath(home, ""));
+    const { configs } = opencodeScan ?? await opencodeBackedUpConfigs(home);
+    return [...new Set(configs)].filter((configPath) => configPath !== defaultConfig).map((configPath) => ({ configPath }));
   }
   const layout = BACKED_UP_CONFIGS[harnessId];
   if (!layout) return [];
@@ -628,7 +737,25 @@ async function syncCustomPathCopies(
     // copy elsewhere can still hold the Fireworks key.
     const seen = new Set();
     const known = id === HARNESS.DEEPSEEK ? deepseekRestoreOverrides(home).slice(1) : [];
-    const copies = [...recordedCustomPaths, ...known, ...await backedUpCustomConfigs(home, id)]
+    // A backup that couldn't be read may name a config this sync can't see:
+    // report it unconfirmed so rotation keeps the previous key.
+    const opencodeScan = id === HARNESS.OPENCODE ? await opencodeBackedUpConfigs(home) : undefined;
+    if (opencodeScan?.incomplete) {
+      const dir = printable(opencodeDataDir(home, ""));
+      const files = opencodeScan.unreadable.map((name) => printable(name)).join(", ");
+      // Never suggest deleting the backup: `off` restores the config from it.
+      const entry = {
+        label: "OpenCode",
+        hint: `nexus opencode on --config-path for the config an unreadable backup in ${dir} names, once that backup can be read (keep it: nexus opencode off restores from it)`,
+        why: files
+          ? `An OpenCode backup in ${dir} (${files}) couldn't be read, so Nexus couldn't check the config it names. Keep that backup: nexus opencode off restores the config from it.`
+          : `The OpenCode backup folder ${dir} couldn't be read, so Nexus couldn't check the configs its backups name.`,
+      };
+      const existing = unconfirmed.findIndex(({ label }) => label === entry.label);
+      if (existing === -1) unconfirmed.push(entry);
+      else unconfirmed[existing] = entry;
+    }
+    const copies = [...recordedCustomPaths, ...known, ...await backedUpCustomConfigs(home, id, opencodeScan)]
       .filter((overrides) => {
         const key = JSON.stringify(Object.entries(overrides).sort());
         return !seen.has(key) && seen.add(key);
@@ -637,9 +764,11 @@ async function syncCustomPathCopies(
       if (id === HARNESS.PI && state.piTrustRevoked) break;
       const target = (await keySyncTargets(home, fireworksKey, overrides, deepseekSync, id === HARNESS.DEEPSEEK, desktopSync)).find((candidate) => candidate.id === id);
       const label = target?.label ?? HARNESS_COMMANDS.find((entry) => entry.command === id)?.name ?? id;
+      const flags = pathOverrideFlags(overrides);
+      const baseHint = target?.hint ?? `nexus ${id} on`;
       const hint = id === HARNESS.DEEPSEEK && process.platform === "win32"
         ? "nexus deepseek on with the original --config-path and, if used, --data-dir"
-        : printable(`${target?.hint ?? `nexus ${id} on`} ${pathOverrideFlags(overrides)}`);
+        : printable(flags ? `${baseHint} ${flags}` : baseHint);
       const file = printable(Object.values(overrides)[0]);
       if (!target) {
         unconfirmed.push({ label, hint });
@@ -867,20 +996,22 @@ async function removeDroidProviderKeysEverywhere(home, harnesses, headerNames) {
  * it still holds one of `headerNames`.
  * @param {string} home
  * @param {string[]} headerNames
- * @param {{ skipRunningIdes?: boolean, vscodeRunning?: () => boolean, includeDisabled?: boolean }} [options]
- * @returns {Promise<{ updated: string[], failed: { label: string, id: string, recovery?: string }[], skipped: { label: string, id: string }[] }>}
+ * @param {{ skipRunningIdes?: boolean, vscodeRunning?: () => boolean, includeDisabled?: boolean, opencodeSavedHeaders?: Record<string, string[]> }} [options]
+ * @returns {Promise<{ updated: string[], failed: { label: string, id: string, recovery?: string, unreadableBackup?: boolean }[], skipped: { label: string, id: string }[] }>}
  */
 export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
   skipRunningIdes = false,
   vscodeRunning = isVscodeRunning,
   includeDisabled = false,
+  opencodeSavedHeaders,
 } = {}) {
-  // Explicit unset can still find verified Codex backups when the global
+  // Explicit unset can still find independently owned settings when the global
   // config is damaged. Other sync operations must surface the read error.
-  const { harnesses } = await readGlobalConfig(home).catch((error) => {
+  const config = await readGlobalConfig(home).catch((error) => {
     if (!includeDisabled) throw error;
-    return { harnesses: {} };
+    return null;
   });
+  const harnesses = config?.harnesses ?? {};
   const targets = [
     {
       id: HARNESS.CLAUDE,
@@ -895,7 +1026,24 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
     {
       id: HARNESS.OPENCODE,
       label: "OpenCode",
-      remove: () => removeOpencodeSavedProviderKeys({ configPath: opencodeConfigPath(home, ""), headerNames }),
+      remove: async () => {
+        let changed = false;
+        let failure;
+        const { files, incomplete } = await opencodeCleanupTargets(home, harnesses[HARNESS.OPENCODE]?.customPaths);
+        for (const file of files) {
+          try {
+            const configPath = await opencodeCleanupFile(file);
+            if (configPath) {
+              changed = await removeOpencodeSavedProviderKeys({ configPath, headerNames, savedHeaders: opencodeSavedHeaders }) || changed;
+            }
+          } catch (error) {
+            failure ??= error;
+          }
+        }
+        if (failure) throw failure;
+        if (incomplete) throw Object.assign(new Error("An OpenCode backup couldn't be read."), { unreadableBackup: true });
+        return changed;
+      },
     },
     {
       id: HARNESS.PI,
@@ -971,7 +1119,8 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
     // key copy in a disabled harness's file is still a live credential on
     // disk. Codex backups and DeepSeek migration can establish ownership
     // even without a global config entry.
-    const known = includeDisabled && (Object.hasOwn(harnesses, id) || id === HARNESS.CODEX || id === HARNESS.DEEPSEEK);
+    const known = includeDisabled && (Object.hasOwn(harnesses, id) || id === HARNESS.CODEX || id === HARNESS.DEEPSEEK
+      || (id === HARNESS.OPENCODE && (!config || Boolean(opencodeSavedHeaders))));
     if (!shouldSyncFireworksHarness(harnesses, id) && !known) {
       continue;
     }
@@ -987,7 +1136,12 @@ export async function removeSavedProviderKeysFromHarnesses(home, headerNames, {
       }
     } catch (error) {
       const hasRecovery = error instanceof UnverifiedDeepseekProviderKeysError || error instanceof CodexProviderCleanupError;
-      failed.push({ id, label, ...(hasRecovery ? { recovery: error.message } : {}) });
+      failed.push({
+        id,
+        label,
+        ...(hasRecovery ? { recovery: error.message } : {}),
+        ...(error?.unreadableBackup ? { unreadableBackup: true } : {}),
+      });
     }
   }
   return { updated, failed, skipped };

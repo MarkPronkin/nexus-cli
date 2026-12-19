@@ -39,11 +39,11 @@ export function autoHarnessSupported(harnessId) {
 
 /**
  * Providers `nexus auto` can scope to today, in canonical order for
- * storage, display, and the header value. Only Fireworks is supported
- * for now; extend this list when `auto` learns another provider.
+ * storage, display, and the header value.
  */
 export const AUTO_PROVIDER_IDS = Object.freeze([
   "fireworks",
+  "vertex",
 ]);
 
 /**

@@ -295,6 +295,23 @@ describe("parseCli", () => {
     }
   });
 
+  it("rejects --cooldown on claude demo and top-level demo", () => {
+    for (const argv of [
+      ["claude", "demo", "--cooldown", "30"],
+      ["claude", "demo", "--cooldown=30"],
+      ["--cooldown", "30", "claude", "demo"],
+      ["claude", "--cooldown=30", "demo"],
+      ["demo", "--cooldown", "30"],
+      ["demo", "--cooldown=30"],
+      ["claude", "demo", "clean", "--cooldown", "30"],
+    ]) {
+      assert.throws(
+        () => parseCli(argv),
+        /--cooldown applies only to `nexus feedback`\. Run: nexus feedback --help/,
+      );
+    }
+  });
+
   it("rejects retired flags and points at the current spelling", () => {
     const renamed = [
       ["--main", "--model"],
@@ -378,6 +395,35 @@ describe("parseCli", () => {
     assert.equal(parsed.kind, "global");
     assert.equal(parsed.command, "help");
     assert.equal(parsed.helpTopic, "opencode");
+  });
+
+  it("routes --help after a subcommand to the command's own help", () => {
+    for (const [argv, topic] of [
+      [["codex", "status", "--help"], "codex"],
+      [["codex", "status", "-h"], "codex"],
+      [["chatgpt", "status", "--help"], "chatgpt"],
+      [["grok", "status", "--help"], "grok"],
+      [["claude", "on", "--help"], "claude"],
+      [["claude", "usage", "--help"], "claude"],
+      [["claude-desktop", "mcp", "list", "--help"], "claude-desktop"],
+      [["auto", "status", "--help"], "auto"],
+      [["feedback", "status", "--help"], "feedback"],
+      [["codex", "--help", "status"], "codex"],
+    ]) {
+      const parsed = parseCli(argv);
+      assert.equal(parsed.command, "help", argv.join(" "));
+      assert.equal(parsed.helpTopic, topic, argv.join(" "));
+    }
+    for (const harnessId of HARNESSES) {
+      assert.equal(parseCli([harnessId, "status", "--help"]).helpTopic, harnessId);
+    }
+  });
+
+  it("keeps the topic named after help", () => {
+    assert.equal(parseCli(["--help", "status"]).helpTopic, "status");
+    assert.equal(parseCli(["help", "status", "--help"]).helpTopic, "status");
+    assert.equal(parseCli(["status", "--help"]).helpTopic, "status");
+    assert.equal(parseCli(["--help"]).helpTopic, "");
   });
 
   it("routes claude-desktop restart", () => {

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { DEFAULT_MODEL_MAP } from "../../../lib/harnesses/claude-desktop/lineup.mjs";
-import { createModelAccessRefresher, createShimServer } from "../../../lib/harnesses/claude-desktop/shim.mjs";
+import { createModelAccessRefresher, createShimServer, mapModel } from "../../../lib/harnesses/claude-desktop/shim.mjs";
 
 const PROFILE_KEY = "fw_example_profile_key_000000000";
 const POLICY_BODY = JSON.stringify({
@@ -206,33 +206,150 @@ test("a saved custom model is listed only while the catalog serves it", async ()
 });
 
 /** A shim line-up loader over temp files: catalog cache, signed catalog, saved customs. */
-async function lineupFixture() {
-  const { mkdir, writeFile } = await import("node:fs/promises");
+async function lineupFixture({
+  signed = true,
+  signedIds = ["claude-opus-4-8", "claude-sonnet-4-8", "claude-opus-4-5", "claude-sonnet-4-6"],
+  savedModelMap = {},
+} = {}) {
+  const { mkdir, utimes, writeFile } = await import("node:fs/promises");
   const { createLineupLoader } = await import("../../../lib/harnesses/claude-desktop/shim.mjs");
   const root = await mkdtemp(path.join(tmpdir(), "fc-shim-lineup-"));
   const modelsCachePath = path.join(root, "catalog-cache.json");
   const catalogDir = path.join(root, "claude-desktop", "catalog");
+  const signedCatalogPath = path.join(catalogDir, "catalog.json");
   const manualPath = path.join(root, "claude-desktop", "manual-models.json");
   await mkdir(catalogDir, { recursive: true });
-  await writeFile(path.join(catalogDir, "catalog.json"), JSON.stringify({ surfaces: { chat: { model_selector_config: [{ models: [
-    { id: "claude-opus-4-8" }, { id: "claude-sonnet-4-8" }, { id: "claude-opus-4-5" },
-  ] }] } } }));
-  const loader = createLineupLoader({ modelsCachePath, catalogDir, fallback: () => ({ modelMap: {}, models: [] }) });
+  if (signed) await writeFile(signedCatalogPath, JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: signedIds.map((id) => ({ id })) }] } },
+  }));
+  const loader = createLineupLoader({ modelsCachePath, catalogDir, fallback: () => ({ modelMap: savedModelMap, models: [] }) });
   const custom = { shortId: "example-model", name: "claude-opus-4-5", label: "Example Model", tier: "opus" };
+  let cacheMtime = Date.now();
+  let signedMtime = Date.now();
   return {
     loader,
     custom,
-    writeCache: (entries) => writeFile(modelsCachePath, JSON.stringify({ cachedAt: Date.now(), snapshot: { entries } })),
+    removeSignedCatalog: () => rm(signedCatalogPath),
+    writeSignedCatalog: async (catalog) => {
+      await writeFile(signedCatalogPath, JSON.stringify(catalog));
+      signedMtime += 1000;
+      const stamp = new Date(signedMtime);
+      await utimes(signedCatalogPath, stamp, stamp);
+    },
+    writeCache: async (entries) => {
+      await writeFile(modelsCachePath, JSON.stringify({ cachedAt: Date.now(), snapshot: { entries } }));
+      cacheMtime += 1000;
+      const stamp = new Date(cacheMtime);
+      await utimes(modelsCachePath, stamp, stamp);
+    },
     saveCustoms: async (list) => {
       await writeFile(manualPath, JSON.stringify(list));
       // A distinct mtime from the first read, as a later `on` would leave.
-      const { utimes } = await import("node:fs/promises");
       const later = new Date(Date.now() + 5000);
       await utimes(manualPath, later, later);
     },
     cleanup: () => rm(root, { recursive: true, force: true }),
   };
 }
+
+test("missing signed catalog keeps saved shim routes without rebuilding the picker", async () => {
+  const pin = { name: "claude-sonnet-4-6", shortId: "gemini-4-neon", label: "Gemini 4 Neon", tier: "sonnet" };
+  for (const [name, route] of [["claude-sonnet-4-8", "auto"], ["claude-opus-4-8", "glm-latest"]]) {
+    const savedModelMap = { models: { [name]: route, [pin.name]: pin.shortId } };
+    const f = await lineupFixture({ signed: false, savedModelMap });
+    try {
+      await f.writeCache([{ shortId: "glm-latest" }]);
+      await f.saveCustoms([pin]);
+
+      const lineup = await f.loader();
+      assert.equal(mapModel(name, lineup.modelMap), route);
+      assert.equal(mapModel(pin.name, lineup.modelMap), pin.shortId);
+      assert.deepEqual(lineup.models, []);
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test("losing the signed catalog keeps the last live shim routes instead of the older saved map", async () => {
+  const name = "claude-sonnet-4-8";
+  const f = await lineupFixture({
+    signedIds: [name, "claude-sonnet-4-6"],
+    savedModelMap: { models: { [name]: "glm-latest" } },
+  });
+  try {
+    await f.writeCache([{ shortId: "glm-latest" }]);
+    const live = await f.loader();
+    assert.equal(mapModel(name, live.modelMap), "auto");
+
+    await f.removeSignedCatalog();
+    const after = await f.loader();
+    assert.deepEqual(after.modelMap, live.modelMap);
+    assert.deepEqual(after.models, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("signed catalogs without picker rows keep saved and live shim routes", async () => {
+  const name = "claude-sonnet-4-8";
+  const catalogs = [
+    {},
+    { version: 1 },
+    { surfaces: { chat: { model_selector_config: [] } } },
+    { surfaces: { chat: { model_selector_config: [{ models: [] }, { models: [{ id: "" }] }] } } },
+    { surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-haiku-4-5" }] }] } } },
+  ];
+  const f = await lineupFixture({
+    signedIds: [name, "claude-sonnet-4-6"],
+    savedModelMap: { models: { [name]: "example-model" } },
+  });
+  try {
+    await f.writeCache([{ shortId: "glm-latest" }]);
+    const live = await f.loader();
+    assert.equal(mapModel(name, live.modelMap), "auto");
+
+    for (const catalog of catalogs) {
+      await f.writeSignedCatalog(catalog);
+      const after = await f.loader();
+      assert.deepEqual(after.modelMap, live.modelMap, JSON.stringify(catalog));
+      assert.deepEqual(after.models, []);
+    }
+  } finally {
+    await f.cleanup();
+  }
+
+  const cold = await lineupFixture({ signed: false, savedModelMap: { models: { [name]: "auto" } } });
+  try {
+    await cold.writeCache([{ shortId: "glm-latest" }]);
+    for (const catalog of catalogs) {
+      await cold.writeSignedCatalog(catalog);
+      const lineup = await cold.loader();
+      assert.equal(mapModel(name, lineup.modelMap), "auto", JSON.stringify(catalog));
+      assert.deepEqual(lineup.models, []);
+    }
+  } finally {
+    await cold.cleanup();
+  }
+});
+
+test("a signed catalog exhausted by saved pins falls back to Auto without changing their routes", async () => {
+  const f = await lineupFixture();
+  try {
+    const names = ["claude-opus-4-8", "claude-sonnet-4-8", "claude-opus-4-5", "claude-sonnet-4-6"];
+    const pins = names.map((name, i) => ({ name, shortId: `example-model-${i}`, label: `Example Model ${i}`, tier: "sonnet" }));
+    await f.writeCache(pins.map(({ shortId }) => ({ shortId })));
+    await f.saveCustoms(pins);
+
+    const lineup = await f.loader();
+    const auto = lineup.models.find((m) => m.route === "auto");
+    assert.ok(auto);
+    assert.equal(lineup.modelMap.models[auto.name], "auto");
+    for (const pin of pins) assert.equal(lineup.modelMap.models[pin.name], pin.shortId);
+  } finally {
+    await f.cleanup();
+  }
+});
 
 test("a custom model saved after the line-up was cached shows up without a catalog change", async () => {
   const f = await lineupFixture();
@@ -257,6 +374,27 @@ test("with no catalog cached, saved custom models stay listed", async () => {
     // about the saved models.
     const lineup = await f.loader();
     assert.ok(lineup.models.some((m) => m.name === f.custom.name));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a refreshed router lineup does not reuse the picker ID of a saved Neon pin", async () => {
+  const f = await lineupFixture();
+  try {
+    const custom = { ...f.custom, shortId: "gemini-4-neon", label: "Gemini 4 Neon", name: "claude-sonnet-4-8", tier: "sonnet" };
+    await f.writeCache([{ shortId: "auto" }]);
+    await f.saveCustoms([custom]);
+    assert.equal((await f.loader()).modelMap.models[custom.name], custom.shortId);
+
+    await f.writeCache([{ shortId: "auto" }, { shortId: "glm-latest", displayName: "GLM" }]);
+    const refreshed = await f.loader();
+    assert.equal(refreshed.models.find((m) => m.name === custom.name)?.labelOverride, custom.label);
+    const router = refreshed.models.find((m) => m.labelOverride === "GLM");
+    assert.ok(router);
+    assert.notEqual(router.name, custom.name);
+    assert.equal(refreshed.modelMap.models[router.name], "glm-latest");
+    assert.equal(refreshed.modelMap.models[custom.name], custom.shortId);
   } finally {
     await f.cleanup();
   }

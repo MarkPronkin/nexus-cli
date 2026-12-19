@@ -366,6 +366,25 @@ describe("fireconnect login / logout", () => {
     });
   });
 
+  it("login does not report already signed in when a recorded key is expired and verification is unreachable", async () => {
+    await withTempHome("login-expired-unreachable-", async (home) => {
+      await mkdir(path.join(home, ".nexus"), { recursive: true });
+      await seedKeychainConfig(home, VALID_KEY);
+      const past = new Date(Date.now() - 2 * 86_400_000).toISOString();
+      await writeMintedKeyState(home, {
+        keyId: "key-expired", userName: "accounts/example-account/users/dev", displayName: "nexus-test", apiKey: VALID_KEY, expiresAt: past,
+      });
+
+      const result = await runCli(["login"], {
+        home,
+        env: { NEXUS_GATEWAY_URL: "http://127.0.0.1:1" },
+      });
+      assert.notEqual(result.code, 0);
+      assert.doesNotMatch(result.stdout, /Already signed in/);
+      assert.match(result.stdout, new RegExp(`expired on ${past.slice(0, 10)}`));
+    });
+  });
+
   it("login --account is an explicit re-auth: it runs even when already signed in", async () => {
     await withTempHome("login-account-signedin-", async (home) => {
       await mkdir(path.join(home, ".nexus"), { recursive: true });
@@ -665,6 +684,24 @@ describe("fireconnect login / logout", () => {
     });
   });
 
+  for (const withFireworksKey of [false, true]) it(`logout clears saved provider keys even when OpenCode's settings can't be read (${withFireworksKey ? "with" : "without"} a stored Fireworks key)`, async () => {
+    await withTempHome("logout-provider-keys-bad-opencode-", async (home) => {
+      if (withFireworksKey) await seedKeychainConfig(home, VALID_KEY);
+      await writeGlobalConfig(home, {
+        anthropicApiKey: "sk-ant-example-logout-0000",
+        harnesses: { opencode: { enabled: true, provider: "fireworks" } },
+      });
+      const configPath = path.join(home, ".config/opencode/opencode.json");
+      await mkdir(path.dirname(configPath), { recursive: true });
+      await writeFile(configPath, "{ not json");
+
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, /Couldn't update OpenCode's settings\. Once they can be read and written, run nexus auto --unset anthropic-api-key again/);
+      assert.equal((await readGlobalConfig(home)).anthropicApiKey, "");
+    });
+  });
+
   it("configure --unset openai-api-key clears only the saved OpenAI key and leaves harness files it has no key in alone", async () => {
     await withTempHome("logout-openai-", async (home) => {
       await seedKeychainConfig(home, VALID_KEY);
@@ -698,8 +735,9 @@ describe("fireconnect login / logout", () => {
       const result = await runCli(["configure", "--unset", "openai-api-key"], { home, env: { OPENAI_API_KEY: "" } });
       assert.equal(result.code, 0, `stderr: ${result.stderr}`);
       assert.match(result.stdout, /Removed the saved OpenAI key\./);
-      assert.match(result.stdout, /Couldn't update OpenCode's settings\. Run nexus opencode off/);
+      assert.match(result.stdout, /Couldn't update OpenCode's settings\. Once they can be read and written, run nexus auto --unset openai-api-key again/);
       assert.equal(await readFile(configPath, "utf8"), "{ not json");
+      assert.equal((await readGlobalConfig(home)).openaiApiKey, "");
     });
   });
 
@@ -763,6 +801,52 @@ describe("fireconnect login / logout", () => {
     } finally {
       grpc.server.close();
     }
+  });
+
+  it("logout does not report an expired minted key as still active, in text or --json", async () => {
+    const past = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    await withTempHome("logout-expired-text-", async (home) => {
+      await seedKeychainConfig(home, VALID_KEY);
+      await writeMintedKeyState(home, {
+        keyId: "key-expired", userName: "accounts/example-account/users/dev", displayName: "nexus-cli-example", apiKey: VALID_KEY, expiresAt: past,
+      });
+      const result = await runCli(["logout"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      assert.match(result.stdout, new RegExp(`expired on ${past.slice(0, 10)}`));
+      assert.doesNotMatch(result.stdout, /Left .* active/);
+    });
+    await withTempHome("logout-expired-json-", async (home) => {
+      await seedKeychainConfig(home, VALID_KEY);
+      await writeMintedKeyState(home, {
+        keyId: "key-expired", userName: "accounts/example-account/users/dev", displayName: "nexus-cli-example", apiKey: VALID_KEY, expiresAt: past,
+      });
+      const result = await runCli(["logout", "--json"], { home });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      const line = JSON.parse(result.stdout);
+      assert.equal(line.ok, true);
+      assert.equal(line.keyDeleted, false);
+      assert.equal(line.warnings.length, 1);
+      assert.match(line.warnings[0], new RegExp(`expired on ${past.slice(0, 10)}`));
+      assert.doesNotMatch(line.warnings[0], /stays active/);
+    });
+    await withTempHome("logout-expired-revoke-fail-", async (home) => {
+      await seedKeychainConfig(home, VALID_KEY);
+      await writeGlobalConfig(home, { accountType: "nexus" });
+      await writeMintedKeyState(home, {
+        keyId: "key-expired", userName: "accounts/example-account/users/dev", displayName: "nexus-cli-example", apiKey: VALID_KEY, expiresAt: past,
+      });
+      const result = await runCli(["logout", "--revoke", "--json"], {
+        home,
+        env: { NEXUS_WEB_AUTH: "off" },
+      });
+      assert.equal(result.code, 0, `stderr: ${result.stderr}`);
+      const line = JSON.parse(result.stdout);
+      assert.equal(line.ok, true);
+      assert.equal(line.keyDeleted, false);
+      assert.match(result.stderr, /Couldn't revoke/);
+      assert.match(result.stderr, new RegExp(`expired on ${past.slice(0, 10)}`));
+      assert.doesNotMatch(result.stderr, /Left .* active/);
+    });
   });
 
   it("a Platform key's revoke uses the sign-in token at a terminal, never the key; a Nexus key's goes to the web app", async () => {

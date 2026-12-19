@@ -7,6 +7,7 @@ import {
 } from "./model-id.mjs";
 import { MISSING_FIREWORKS_API_KEY_MESSAGE } from "../keys/key-type.mjs";
 import { fetchNexusPlan, planTierLimitsCatalogToAuto } from "./account-plan.mjs";
+import { fetchBoundThirdPartyModels, isThirdPartyCatalogEntry } from "./third-party-models.mjs";
 import {
   FIREWORKS_PRICING_DOCS_URL,
   isUltrafastEntry,
@@ -866,11 +867,12 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
   const previousPlan = previous?.keyFingerprint === keyFingerprint
     ? { tier: previous.snapshot?.planTier ?? "", state: previous.snapshot?.planState ?? "" }
     : { tier: "", state: "" };
-  const [models, plan] = await Promise.all([
+  const [models, plan, boundThirdParty] = await Promise.all([
     fetchServerlessCatalogRaw(apiKey, { signal, gatewayUrl }),
     planNeeded
       ? fetchNexusPlan(apiKey, { timeoutMs: bounded ? cachedCatalogFetchTimeoutMs() : 0, gatewayUrl })
       : Promise.resolve({ catalogTier: "", tier: "", state: "", allowModelChoice: false }),
+    fetchBoundThirdPartyModels(apiKey, { timeoutMs: bounded ? cachedCatalogFetchTimeoutMs() : 0, gatewayUrl }),
   ]);
   const autoOnly = planTierLimitsCatalogToAuto(
     plan ? plan.catalogTier : null,
@@ -894,6 +896,11 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
     const excludeIds = collectActiveSnapshotIds(built, models);
     mergeMissingPricing(built, latestCached.snapshot, { excludeIds, maxAdded: MAX_RETAINED_RETIRED_PRICES });
   }
+  // A lookup that got no answer keeps the provider models this key last had,
+  // so a slow gateway never empties them out of a picker.
+  const thirdParty = boundThirdParty
+    ?? (latestMatchesKeyAndGateway ? latestCached.snapshot.entries.filter(isThirdPartyCatalogEntry) : []);
+  addThirdPartyEntries(built, thirdParty);
   if (autoOnly === null) {
     // A failed plan lookup must not cache the full catalog for a plan limited
     // to auto. Keep the cached catalog; without one, serve this fetch uncached
@@ -912,7 +919,15 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
     // rather than cache none.
     planTier: (planNeeded ? plan ?? previousPlan : previousPlan).tier,
     planState: (planNeeded ? plan ?? previousPlan : previousPlan).state,
+    limitedToAuto: Boolean(autoOnly),
   };
+  if (boundThirdParty === null && !latestMatchesKeyAndGateway && !autoOnly) {
+    // Nothing says which provider models this key has. Caching the catalog
+    // without them would refuse a valid pin until the cache expired, so the
+    // next command asks again.
+    setServerlessCatalogSnapshot(snapshot);
+    return { catalog: snapshot.entries, rawModels: pickerModels, routersUnavailable: false, updatedAt: null };
+  }
   const updatedAt = cacheServerlessCatalogSnapshot(snapshot, { apiKey, gatewayUrl: resolvedGatewayUrl });
   return {
     catalog: snapshot.entries,
@@ -920,6 +935,28 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
     routersUnavailable: false,
     updatedAt,
   };
+}
+
+/**
+ * Append the provider models the account can route to a built snapshot. A
+ * Fireworks row with the same id wins.
+ * @param {ReturnType<typeof buildServerlessCatalogSnapshot>} snapshot
+ * @param {import("./third-party-models.mjs").ThirdPartyCatalogEntry[]} thirdParty
+ */
+function addThirdPartyEntries(snapshot, thirdParty) {
+  const taken = new Set(snapshot.entries.flatMap((entry) => [entry.id, entry.shortId]));
+  for (const entry of thirdParty) {
+    if (taken.has(entry.id)) {
+      continue;
+    }
+    taken.add(entry.id);
+    snapshot.entries.push(entry);
+    if (entry.contextLength) {
+      snapshot.contextLengthById.set(entry.id, entry.contextLength);
+    }
+    snapshot.inputModalitiesById.set(entry.id, ["text", "image"]);
+    snapshot.supportsToolsById.set(entry.id, true);
+  }
 }
 
 /**
@@ -1168,7 +1205,11 @@ function newestVersionByFamily(parsed) {
  * @param {import("./models.mjs").CatalogEntry[]} catalog
  * @returns {import("./models.mjs").CatalogEntry[]}
  */
-export function preferLatestAliases(catalog) {
+export function preferLatestAliases(fullCatalog) {
+  // Provider models keep every version: each is a separate model people pin,
+  // not one family's old and new release.
+  const thirdParty = fullCatalog.filter(isThirdPartyCatalogEntry);
+  const catalog = fullCatalog.filter((entry) => !isThirdPartyCatalogEntry(entry));
   const aliasFamilies = catalogAliasFamilies(catalog);
   const parsed = parseCatalogFamilies(catalog, aliasFamilies);
   const aliasTargets = new Map();
@@ -1194,7 +1235,8 @@ export function preferLatestAliases(catalog) {
       const newest = newestByFamily.get(family);
       return !newest || compareVersions(version, newest) === 0;
     })
-    .map(({ entry }) => entry);
+    .map(({ entry }) => entry)
+    .concat(thirdParty);
 }
 
 /**

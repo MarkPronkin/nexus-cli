@@ -85,7 +85,12 @@ export async function getOAuthArgumentsForAccount(accountId, { baseUrl = GATEWAY
       `Couldn't find SSO sign-in configuration for account "${id}". Check the account ID with your admin.`,
     );
   }
-  const fields = pbDecode(result.message);
+  let fields;
+  try {
+    fields = pbDecode(result.message);
+  } catch {
+    return failedArgs("The Fireworks API returned a malformed SSO configuration response.");
+  }
   const clientId = pbStringAt(fields, 2);
   const cognitoDomain = normalizeCognitoDomain(pbStringAt(fields, 3));
   if (!clientId || !cognitoDomain) {

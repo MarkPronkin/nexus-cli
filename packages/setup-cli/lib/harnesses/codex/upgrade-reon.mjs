@@ -5,7 +5,6 @@ import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global
 import { autoProviderKeysInScope } from "../../config/auto-providers.mjs";
 import { codexModelSwitchTarget } from "../../harness/context.mjs";
 import { HARNESS } from "../../harness/id.mjs";
-import { readJsonIfExists } from "../../io/json.mjs";
 import { isRetiredModelId } from "../../fireworks/model-id.mjs";
 import {
   isLegacyCodexAutoSlug,
@@ -19,7 +18,7 @@ import {
 import {
   CODEX_DEFAULT_MODEL,
   CODEX_PROVIDER_TABLE,
-  codexActiveCatalogPath,
+  readCodexUpgradeCatalog,
   codexChatgptLoginFireworksKey,
   codexChatgptLoginTable,
   codexConfigPath,
@@ -28,7 +27,6 @@ import {
   nexusOwnsCodexFireworks,
   nexusOwnsUnparsedCodexConfig,
   readCodexTomlIfExists,
-  snapshotReferencesFireworksCatalog,
 } from "./core.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
 import { keyExportArgv } from "../../cli/path.mjs";
@@ -177,21 +175,20 @@ async function codexReonReason(home) {
   if (anthropicKey && headers["x-anthropic-api-key"] !== anthropicKey) {
     return CODEX_SAVED_ANTHROPIC_KEY_NOTE;
   }
-  if (isRetiredModelId(codexCurrentModelId(doc) ?? "")) {
+  const { managedPath, preservedRef, catalog } = await readCodexUpgradeCatalog(home, configPath, doc);
+  if (!preservedRef && isRetiredModelId(codexCurrentModelId(doc) ?? "")) {
     return CODEX_FIREROUTER_MIGRATION_NOTE;
   }
-  if (isLegacyCodexAutoSlug(doc.root.model)) {
+  if (!preservedRef && isLegacyCodexAutoSlug(doc.root.model)) {
     return CODEX_AUTO_SLUG_NOTE;
   }
   const ultrafast = await codexUltrafastReonReason(raw);
   if (ultrafast) {
     return ultrafast;
   }
-  if (!doc.root.model_catalog_json) {
+  if (!managedPath || preservedRef) {
     return "";
   }
-  const catalogPath = codexActiveCatalogPath(home, codexConfigPath(home), doc);
-  const catalog = await readJsonIfExists(catalogPath);
   const models = Array.isArray(catalog?.models) ? catalog.models : [];
   if (models.some((row) => isRetiredModelId(row?.slug ?? ""))) {
     return CODEX_FIREROUTER_MIGRATION_NOTE;
@@ -199,7 +196,7 @@ async function codexReonReason(home) {
   if (models.some((row) => isLegacyCodexAutoSlug(row?.slug))) {
     return CODEX_AUTO_SLUG_NOTE;
   }
-  if (snapshotReferencesFireworksCatalog(raw, catalogPath) && models.some(isUnverifiedCodexSignInRow)) {
+  if (models.some(isUnverifiedCodexSignInRow)) {
     return CODEX_UNVERIFIED_SIGN_IN_ROWS_NOTE;
   }
   const missing = missingCodexSignInRows(models);
@@ -212,7 +209,7 @@ async function codexReonReason(home) {
   if (models.some(isStaleCodexAutoLadder)) {
     return CODEX_AUTO_EFFORT_NOTE;
   }
-  if (snapshotReferencesFireworksCatalog(raw, catalogPath) && hasStaleCodexBundledMetadata(models)) {
+  if (hasStaleCodexBundledMetadata(models)) {
     return CODEX_BUNDLED_METADATA_NOTE;
   }
   return models.some(isStaleCodexOpenaiFallbackLadder) ? CODEX_GPT_EFFORT_NOTE : "";
@@ -337,7 +334,7 @@ export async function reapplyCodexOnUpgrade(home, { run = runHarnessCommand } = 
     const configPath = codexConfigPath(home);
     const wasKeyless = await codexConfigUsesKeyExport(configPath);
     const { route, ctx } = parseCli(["--home", home, "codex", "on", "--force"]);
-    const result = await run(route, { ...ctx, quiet: true });
+    const result = await run(route, { ...ctx, quiet: true, preserveCustomCodexCatalog: true });
     // `on` checks the export and the gateway again: report a key move only if
     // it happened, and never put the key back into config.toml silently (the
     // quiet re-on prints none of its own notes).
@@ -356,6 +353,9 @@ export async function reapplyCodexOnUpgrade(home, { run = runHarnessCommand } = 
     if (result?.unverifiedSelection) {
       notes.push("Kept your Codex model selection, but Nexus couldn't verify access. "
         + "To switch, run " + codexModelSwitchTarget(ctx, CODEX_DEFAULT_MODEL) + ".");
+    }
+    if (result?.catalogWarning) {
+      notes.push(result.catalogWarning);
     }
     return notes;
   } catch {

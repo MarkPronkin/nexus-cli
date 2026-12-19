@@ -3,16 +3,15 @@ import process from "node:process";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
 import { HARNESS } from "../../harness/id.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
-import { readJsonIfExists, writeJson } from "../../io/json.mjs";
-import { readSmallRegularTextNoFollow } from "../../ratings/hook-auth.mjs";
+import { readSmallRegularTextNoFollow } from "../../io/safe-read.mjs";
 import { readRawIfExists } from "../opencode/core.mjs";
 import { withCodexConstantFields } from "./catalog.mjs";
 import {
-  codexActiveCatalogPath,
+  readCodexUpgradeCatalog,
+  writeCodexCatalogFile,
   codexConfigPath,
   codexDataDir,
   nexusOwnsCodexFireworks,
-  snapshotReferencesFireworksCatalog,
 } from "./core.mjs";
 import {
   CODEX_CONFIG_MAX_BYTES,
@@ -49,20 +48,17 @@ export async function migrateCodexCatalogConstantsOnUpgrade(home) {
     return false;
   }
   const doc = parseToml(snapshot.raw);
-  const catalogPath = codexActiveCatalogPath(home, codexConfigPath(home), doc);
-  if (!nexusOwnsCodexFireworks(doc, { configPath: codexConfigPath(home), home })
-    || !snapshotReferencesFireworksCatalog(snapshot.raw, catalogPath)) {
-    return false;
-  }
-  const catalog = await readJsonIfExists(catalogPath);
-  if (!Array.isArray(catalog?.models)) {
+  const configPath = codexConfigPath(home);
+  if (!nexusOwnsCodexFireworks(doc, { configPath, home })) return false;
+  const { managedPath: catalogPath, catalog, snapshot: picker } = await readCodexUpgradeCatalog(home, configPath, doc);
+  if (!catalog) {
     return false;
   }
   const models = withCodexConstantFields(catalog.models);
   if (JSON.stringify(models) === JSON.stringify(catalog.models)) {
     return false;
   }
-  await writeJson(catalogPath, { ...catalog, models }, { mode: 0o600 });
+  await writeCodexCatalogFile(catalogPath, { ...catalog, models }, picker);
   return true;
 }
 

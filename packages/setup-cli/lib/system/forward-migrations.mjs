@@ -1,4 +1,5 @@
 import {
+  claudeRetryMigrationFailureNote,
   migrateClaudeBakedAnthropicKeyOnUpgrade,
   migrateClaudeExploreInheritCapOnUpgrade,
   migrateClaudeFirerouterOnUpgrade,
@@ -6,6 +7,7 @@ import {
   migrateClaudeNativeWebSearchOnUpgrade,
   migrateClaudeRetiredAutoModeServerPinOnUpgrade,
   migrateClaudeRetiredAutoUpdatePinOnUpgrade,
+  migrateClaudeRetryCommandOnUpgrade,
   migrateClaudeTelemetryOptOutsOnUpgrade,
   migrateClaudeToolSearchOnUpgrade,
 } from "../harnesses/claude/upgrade-migrations.mjs";
@@ -47,6 +49,7 @@ import {
 } from "../harnesses/vscode/upgrade-migrations.mjs";
 import { HARNESS } from "../harness/id.mjs";
 import { isMigrationSkipped } from "./migration-skip.mjs";
+import { sanitizeSingleLine } from "../ui/sanitize.mjs";
 import { ensureAutoCatalogEntry } from "../harness/auto-catalog.mjs";
 import { RETIRED_ROUTING_PREFERENCE_HEADER } from "../firerouter/core.mjs";
 import { removeSavedProviderKeysFromHarnesses } from "../keys/sync.mjs";
@@ -63,9 +66,9 @@ import {
  *
  * @type {Array<{
  *   run: (home: string) => Promise<boolean>,
- *   success: string,
+ *   success: string | ((result: any) => string),
  *   failure: string | ((error: unknown) => string),
- *   skipped?: string,
+ *   skipped?: string | ((error: unknown) => string),
  * }>}
  */
 /**
@@ -100,9 +103,10 @@ function joinLabels(labels) {
 async function migrateAutoCatalogNotes(home, autoCatalogOpts = {}) {
   const added = [];
   const notes = [];
+  const opts = { ...autoCatalogOpts, onWarning: (note) => notes.push(note) };
   for (const [harnessId, label, hint] of AUTO_CATALOG_MIGRATIONS) {
     try {
-      if (await ensureAutoCatalogEntry(harnessId, home, autoCatalogOpts)) {
+      if (await ensureAutoCatalogEntry(harnessId, home, opts)) {
         added.push(label);
       }
     } catch {
@@ -250,6 +254,11 @@ export const HARNESS_FORWARD_MIGRATIONS = [
     failure: "Couldn't move Claude Code from FireRouter to Nexus Auto. Re-run nexus claude on.",
   },
   {
+    run: migrateClaudeRetryCommandOnUpgrade,
+    success: "Added the /retry command to Claude Code. Restart Claude Code to pick it up.",
+    failure: claudeRetryMigrationFailureNote,
+  },
+  {
     run: migrateCopilotCliFirerouterOnUpgrade,
     success: "FireRouter is now Nexus Auto: moved the Copilot CLI to `auto`. Start a new copilot session to pick it up.",
     failure: "Couldn't move the Copilot CLI from FireRouter to Nexus Auto. Re-run nexus copilot-cli on.",
@@ -331,6 +340,9 @@ export const HARNESS_FORWARD_MIGRATIONS = [
   },
 ];
 
+const RETIRED_ROUTING_PREFERENCE_FAILURE_NOTE =
+  "Couldn't remove the deprecated routing preference — re-run nexus update.";
+
 /**
  * Strip the header the deprecated `--routing-preference` wrote, so an upgrade
  * stops it reaching FireRouter without waiting for the next `on`.
@@ -338,11 +350,20 @@ export const HARNESS_FORWARD_MIGRATIONS = [
  * @returns {Promise<string[]>}
  */
 export async function migrateRetiredRoutingPreferenceNotes(home, options = {}) {
-  const { updated, failed, skipped } = await removeSavedProviderKeysFromHarnesses(
-    home,
-    [RETIRED_ROUTING_PREFERENCE_HEADER],
-    { skipRunningIdes: true, ...options },
-  );
+  let result;
+  try {
+    result = await removeSavedProviderKeysFromHarnesses(
+      home,
+      [RETIRED_ROUTING_PREFERENCE_HEADER],
+      { skipRunningIdes: true, ...options },
+    );
+  } catch (error) {
+    console.warn(
+      `Warning: could not remove deprecated routing preference (${sanitizeSingleLine(error?.message || String(error))}).`,
+    );
+    return [RETIRED_ROUTING_PREFERENCE_FAILURE_NOTE];
+  }
+  const { updated, failed, skipped } = result;
   const notes = [
     ...failed.map(({ id, label }) => (
       `Couldn't remove the deprecated routing preference from ${label} — re-run nexus ${id} on.`

@@ -1,9 +1,7 @@
 /**
  * Interactive picker: Claude sessions from the last N days (with usage
- * snapshots) → choose one to live-track in the cost meter.
- *
- * Uses promptSelect (prompt-tier chrome) with METER gold/ghost on the
- * choice line so the jump into the live meter feels continuous.
+ * snapshots) → choose one to live-track in the cost meter. The choice line
+ * uses METER gold/ghost so the jump into the live meter feels continuous.
  */
 
 import { stat } from "node:fs/promises";
@@ -54,8 +52,8 @@ export function formatSessionAge(mtimeMs, now = Date.now()) {
  */
 export function formatClaudeUsageSessionChoice(entry, now = Date.now(), opts = {}) {
   const stream = opts.stream ?? process.stdout;
-  // Probe the RESOLVED stream, not `opts.stream`: an explicit `stream: null`
-  // still writes to process.stdout, so it should still get that stream's colour.
+  // Probe the resolved stream: an explicit `stream: null` still writes to
+  // process.stdout, so it gets that stream's colour.
   const useColor = opts.color === true
     || (opts.color !== false && colorsEnabled(stream));
 
@@ -110,8 +108,7 @@ export async function listRecentClaudeUsageSessions({
       nexusOnly,
     });
   } catch (error) {
-    // Finder throws when ~/.claude has no session logs at all; the picker
-    // treats that the same as an empty lookback window.
+    // Finder throws when ~/.claude has no session logs; treat as empty.
     if (error instanceof Error && /No Claude Code session logs found/.test(error.message)) {
       return [];
     }

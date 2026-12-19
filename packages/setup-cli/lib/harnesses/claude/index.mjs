@@ -23,6 +23,8 @@ import {
   providerBackupPath,
   providerStatePath,
   providerStatusFromEnv,
+  removeCustomClaudeCommands,
+  removeManagedClaudeCommands,
   stripFireconnectManagedClaudeSettings,
   isNexusApiKeyHelper,
   stripManagedApiKeyHelper,
@@ -41,10 +43,12 @@ import {
   isAnthropicModelId,
   isClaudeModelAlias,
   isClaudeNativeModel,
+  isGemini4NeonModelId,
   normalizeModelId,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import { readJsonIfExists, writeJson } from "../../io/json.mjs";
+import { readSmallRegularJsonIfExists } from "../../io/safe-read.mjs";
 import {
   isFireworksKey,
 } from "../../keys/key-type.mjs";
@@ -71,6 +75,7 @@ import {
 } from "./usage/display.mjs";
 import { runClaudeUsageLive, shouldRunClaudeUsageLive } from "./usage/live.mjs";
 import { promptClaudeUsageSession } from "./usage/session-picker.mjs";
+import { hasControlChars, sanitizeSingleLine } from "../../ui/sanitize.mjs";
 import { accent } from "../../ui/style.mjs";
 import { warn } from "../../ui/write.mjs";
 import {
@@ -162,6 +167,7 @@ import {
   installedClaudeCodeVersion,
 } from "./claude-code-version.mjs";
 import { claudeModsEnabled } from "./mods.mjs";
+import { THIRD_PARTY_PICKER_DESCRIPTION } from "./picker-labels.mjs";
 import { clearUltrafastBadge } from "./ultrafast-badge.mjs";
 import {
   CREDIT_STANDING_LOCK_TTL_MS,
@@ -238,6 +244,51 @@ function claudeCustomPathOverrides(ctx) {
   const same = path.resolve(claudePathsFor(ctx).settingsPath)
     === path.resolve(claudePathsFor(withoutPathOverrides(ctx, HARNESS.CLAUDE)).settingsPath);
   return same ? {} : overrides;
+}
+
+export function claudeRecoveryCommand(verb, overrides = {}, { platform = process.platform } = {}) {
+  if (Object.values(overrides).some(hasControlChars)) {
+    return `nexus claude ${verb}`;
+  }
+  const flags = pathOverrideFlags(overrides, { platform });
+  return flags ? `nexus claude ${verb} ${flags}` : `nexus claude ${verb}`;
+}
+
+function isPermissionCommandInstallError(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  if (code === "EACCES" || code === "EPERM" || code === "NEXUS_UNTRUSTED_PERMISSIONS") {
+    return true;
+  }
+  const message = typeof error?.message === "string" ? error.message : "";
+  return /untrusted permissions or ownership/i.test(message);
+}
+
+function formatCommandInstallCause(error) {
+  const code = typeof error?.code === "string" ? sanitizeSingleLine(error.code) : "";
+  const message = typeof error?.message === "string" ? sanitizeSingleLine(error.message) : "";
+  if (message && code && !message.includes(code)) {
+    return `${code}: ${message}`;
+  }
+  return message || code;
+}
+
+export function formatClaudeCommandInstallFailureNote(kind, onRecoveryCommand, error = null) {
+  const isPermission = !error || isPermissionCommandInstallError(error);
+  const cause = isPermission ? "" : formatCommandInstallCause(error);
+  if (kind === "rate") {
+    if (isPermission) {
+      return `Could not install /rate command autocomplete in commands/rate.md; fix its permissions and re-run \`${onRecoveryCommand}\` for interactive /rate.`;
+    }
+    return cause
+      ? `Could not install /rate command autocomplete in commands/rate.md (${cause}); re-run \`${onRecoveryCommand}\` for interactive /rate.`
+      : `Could not install /rate command autocomplete in commands/rate.md; re-run \`${onRecoveryCommand}\` for interactive /rate.`;
+  }
+  if (isPermission) {
+    return `Could not install the /retry command in commands/retry.md: fix its permissions and re-run \`${onRecoveryCommand}\`.`;
+  }
+  return cause
+    ? `Could not install the /retry command in commands/retry.md (${cause}); re-run \`${onRecoveryCommand}\`.`
+    : `Could not install the /retry command in commands/retry.md; re-run \`${onRecoveryCommand}\`.`;
 }
 
 /**
@@ -636,7 +687,15 @@ function legacyBackupIncludesPermissions(backup) {
     || (backup.topLevel?.missing ?? []).includes("permissions");
 }
 
-async function prepareClaudeV09Baseline({ settingsPath, dataDir, intent }) {
+async function prepareClaudeV09Baseline({
+  settingsPath,
+  dataDir,
+  home = "",
+  intent,
+  ignoreSharedSiblings = false,
+  removeCustomClaudeCommands: shouldRemoveCustomClaudeCommands = false,
+  recoveryCommand = "nexus claude off",
+}) {
   if (!intent?.needsUpgrade) {
     return;
   }
@@ -646,9 +705,29 @@ async function prepareClaudeV09Baseline({ settingsPath, dataDir, intent }) {
   const state = await readJsonIfExists(providerStatePath(dataDir));
   const hasLegacyBackup = backup.values !== undefined;
   if (hasLegacyBackup) {
-    await disableFireworksProvider({ settingsPath, dataDir, wasEnabled: true });
+    await disableFireworksProvider({
+      settingsPath,
+      dataDir,
+      home,
+      wasEnabled: true,
+      ignoreSharedSiblings,
+      removeCustomClaudeCommands: shouldRemoveCustomClaudeCommands,
+      recoveryCommand,
+    });
   } else {
     const settings = await readJsonIfExists(settingsPath);
+    if (shouldRemoveCustomClaudeCommands) {
+      await removeCustomClaudeCommands(home, {
+        defaultSettingsPath: settingsPath,
+        recoveryCommand,
+      });
+    }
+    await removeManagedClaudeCommands(settingsPath, settings, {
+      home,
+      state,
+      ignoreSharedSiblings,
+      recoveryCommand,
+    });
     await writeJson(
       settingsPath,
       stripFireconnectManagedClaudeSettings(settings, state),
@@ -686,7 +765,7 @@ async function claudeConfiguredModels(ctx) {
 }
 
 /**
- * The /model picker rows Nexus registered: Fireworks rows only, never Claude's own.
+ * The /model picker rows Nexus registered, never Claude's own.
  * @param {Record<string, any>} settings
  */
 function claudeRegisteredPickerModels(settings) {
@@ -698,12 +777,15 @@ function claudeRegisteredPickerModels(settings) {
     return [];
   }
   return (settings.modelPicker?.options ?? [])
-    .map((option) => option?.model)
-    .filter((id) => typeof id === "string" && id.trim())
-    .filter((id) => {
-      const normalized = shortFireworksModelRef(normalizeModelId(id));
+    .filter((option) => typeof option?.model === "string" && option.model.trim())
+    .filter((option) => {
+      if (option.description === THIRD_PARTY_PICKER_DESCRIPTION) {
+        return true;
+      }
+      const normalized = shortFireworksModelRef(normalizeModelId(option.model));
       return !isAnthropicModelId(normalized) && !isClaudeModelAlias(normalized);
-    });
+    })
+    .map((option) => option.model);
 }
 
 /**
@@ -848,7 +930,7 @@ export default defineHarnessProfile({
     const registerablePickerIds = ids
       .map((id) => shortFireworksModelRef(id))
       .filter(Boolean);
-    if (extraPickerModel) {
+    if (extraPickerModel && !isGemini4NeonModelId(extraPickerModel)) {
       const shortId = shortFireworksModelRef(extraPickerModel);
       if (shortId && !registerablePickerIds.includes(shortId)) {
         registerablePickerIds.unshift(shortId);
@@ -881,10 +963,14 @@ export default defineHarnessProfile({
       await assertBackendCanStore(backend, ctx.home);
       await persistApiKeyFromFlag(ctx.home, fireworksKey, { backend });
     }
+    const overrides = claudeCustomPathOverrides(ctx);
+    const onRecoveryCommand = claudeRecoveryCommand("on", overrides);
     await prepareClaudeV09Baseline({
       settingsPath,
       dataDir,
+      home: ctx.home,
       intent: snapshot.intent,
+      recoveryCommand: onRecoveryCommand,
     });
     // After the migration above, so a key it just stored counts as stored.
     // Opt-in: NEXUS_CLAUDE_KEY_HELPER=1 turns it on and =0 off; otherwise the
@@ -910,12 +996,18 @@ export default defineHarnessProfile({
     const claudeCodeVersion = installedClaudeCodeVersion({ home: ctx.home });
     const claudeMods = claudeModsEnabled(claudeCodeVersion);
     // Recorded before the write; see engineOn.
-    const overrides = claudeCustomPathOverrides(ctx);
     const recordedBefore = await hasHarnessCustomPath(ctx.home, HARNESS.CLAUDE, overrides);
     await recordHarnessCustomPath(ctx.home, HARNESS.CLAUDE, overrides, true);
-    const { settings: enabledSettings, rateCommandInstallFailed } = await enableFireworksProvider({
+    const {
+      settings: enabledSettings,
+      rateCommandInstallFailed,
+      rateCommandInstallError,
+      retryCommandInstallFailed,
+      retryCommandInstallError,
+    } = await enableFireworksProvider({
       settingsPath,
       dataDir,
+      home: ctx.home,
       effectiveApiKey: fireworksKey,
       baseUrl: fireworksInferenceUrl(ctx.baseUrl || FIREWORKS_BASE_URL, activeAccountResidency("claude")),
       mapping,
@@ -926,7 +1018,7 @@ export default defineHarnessProfile({
       nativeApiKeyHelper: nativeAuth.nativeApiKeyHelper,
       useApiKeySentinel: false,
       registerablePickerIds,
-      selectedPickerModel: extraPickerModel ?? "",
+      selectedPickerModel: isGemini4NeonModelId(extraPickerModel) ? ctx.main.trim() : extraPickerModel ?? "",
       firerouterHeaders: bareFirerouter,
       catalogServed,
       claudeMods,
@@ -984,7 +1076,10 @@ export default defineHarnessProfile({
       footnotes.push(() => printNote(nativeSlotHint));
     }
     if (rateCommandInstallFailed) {
-      footnotes.push(() => printNote("Could not install /rate command autocomplete in commands/rate.md; fix its permissions and re-run `nexus claude on` for interactive /rate."));
+      footnotes.push(() => printNote(formatClaudeCommandInstallFailureNote("rate", onRecoveryCommand, rateCommandInstallError)));
+    }
+    if (retryCommandInstallFailed) {
+      footnotes.push(() => printNote(formatClaudeCommandInstallFailureNote("retry", onRecoveryCommand, retryCommandInstallError)));
     }
     await reconcileServerToolDenials(settingsPath, preserveDeniedServerTools);
     await approveStrayAnthropicApiKey(ctx.home);
@@ -1012,6 +1107,12 @@ export default defineHarnessProfile({
   async off(ctx) {
     ensureHomeForHarness(ctx, HARNESS.CLAUDE);
     const { settingsPath, dataDir } = claudePathsFor(ctx);
+    const overrides = claudeCustomPathOverrides(ctx);
+    const shouldRemoveCustomCommands = Boolean(ctx.removeCustomClaudeCommands);
+    const ignoreSharedSiblings = shouldRemoveCustomCommands;
+    const recoveryCommand = shouldRemoveCustomCommands
+      ? "nexus uninstall"
+      : claudeRecoveryCommand("off", overrides);
     const [wasEnabled, settings, backup, state] = await Promise.all([
       isHarnessEnabled(ctx.home, HARNESS.CLAUDE),
       readJsonIfExists(settingsPath),
@@ -1022,16 +1123,27 @@ export default defineHarnessProfile({
     // A v0.8 install may have managed settings but no enabled flag or raw
     // snapshot. Reuse the on-migration fallback so upgrade-triggered off still
     // restores its values backup or strips only Nexus-owned settings.
-    await prepareClaudeV09Baseline({ settingsPath, dataDir, intent });
+    await prepareClaudeV09Baseline({
+      settingsPath,
+      dataDir,
+      home: ctx.home,
+      intent,
+      ignoreSharedSiblings,
+      removeCustomClaudeCommands: shouldRemoveCustomCommands,
+      recoveryCommand,
+    });
     const connected = wasEnabled || Boolean(intent);
     await disableFireworksProvider({
       settingsPath,
       dataDir,
+      home: ctx.home,
       wasEnabled: connected,
+      ignoreSharedSiblings,
+      removeCustomClaudeCommands: shouldRemoveCustomCommands && !intent?.needsUpgrade,
+      recoveryCommand,
     });
     await clearUltrafastBadge(ctx.home);
     clearCreditStandingCache(ctx.home);
-    const overrides = claudeCustomPathOverrides(ctx);
     await recordHarnessCustomPath(ctx.home, HARNESS.CLAUDE, overrides, false);
     // `off` at a custom path leaves the default settings alone; see engineOff.
     await setHarnessEnabled(ctx.home, HARNESS.CLAUDE,
@@ -1051,7 +1163,7 @@ export default defineHarnessProfile({
   async providerStatus(ctx) {
     ensureHomeForHarness(ctx, HARNESS.CLAUDE);
     const { settingsPath } = claudePathsFor(ctx);
-    const settings = await readJsonIfExists(settingsPath);
+    const settings = await readSmallRegularJsonIfExists(settingsPath, { followSymlinks: true });
     return providerStatusFromEnv(settings.env ?? {});
   },
 

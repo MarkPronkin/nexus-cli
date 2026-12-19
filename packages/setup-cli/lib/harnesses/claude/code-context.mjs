@@ -11,7 +11,7 @@ import { loadServerlessCatalog } from "../../fireworks/models.mjs";
 
 const CLAUDE_CODE_1M_CONTEXT_THRESHOLD = 1_000_000;
 
-const CLAUDE_CODE_1M_SUFFIX = "[1m]";
+export const CLAUDE_CODE_1M_SUFFIX = "[1m]";
 
 /**
  * Concrete Anthropic model ids that support Claude Code's 1M context window.

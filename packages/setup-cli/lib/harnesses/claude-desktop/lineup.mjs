@@ -8,6 +8,7 @@
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { isGemini4NeonModelId } from "../../fireworks/model-id.mjs";
 import { AUTO_MODEL_ID, canonicalAutoModelId, AUTO_INSTANT_MODEL_ID } from "../../fireworks/model-specs.mjs";
 import { autoCatalogEntryId } from "../../fireworks/models.mjs";
 
@@ -68,6 +69,14 @@ export const PICKER_MODELS = [
   { name: "claude-haiku-4-5-20251001", labelOverride: "GLM 5.3 Flash (Fireworks)", anthropicFamilyTier: "haiku", isFamilyDefault: true, route: "glm-flash-latest" },
 ];
 
+export function signedCatalogPickerRows(catalog) {
+  const configs = catalog?.surfaces?.chat?.model_selector_config;
+  if (!Array.isArray(configs)) return [];
+  return configs.flatMap((config) => Array.isArray(config?.models) ? config.models : [])
+    // Haiku offers Extended thinking, not an effort ladder for Fireworks routers.
+    .filter((model) => typeof model?.id === "string" && model.id.trim() && !/haiku/i.test(model.id));
+}
+
 /**
  * Build the full picker line-up: the auto mixes plus one entry per -latest
  * Fireworks router, each named with a UNIQUE signed-catalog id (tier-matched
@@ -85,13 +94,11 @@ export const PICKER_MODELS = [
  * catalog blurbs. Returns the model map the shim uses to route each id.
  */
 
-export function serverlessLineup(entries, catalog) {
+export function serverlessLineup(entries, catalog, reservedNames = []) {
   const routers = (entries ?? []).filter((e) => typeof e?.shortId === "string"
     && canonicalAutoModelId(e.shortId) !== AUTO_INSTANT_MODEL_ID
     && (/-latest$/.test(e.shortId) || autoCatalogEntryId(e)));
-  const rows = (catalog?.surfaces?.chat?.model_selector_config ?? [])
-    .flatMap((c) => c?.models ?? [])
-    .filter((m) => typeof m?.id === "string");
+  const rows = signedCatalogPickerRows(catalog);
   if (!routers.length || !rows.length) return null;
 
   const tierOf = (router) => {
@@ -109,11 +116,10 @@ export function serverlessLineup(entries, catalog) {
   };
   const byTier = { opus: [], sonnet: [] };
   for (const row of rows) {
-    if (/haiku/.test(row.id.toLowerCase())) continue;
     const tier = /opus|fable/.test(row.id.toLowerCase()) ? "opus" : "sonnet";
     byTier[tier].push(row);
   }
-  const usedIds = new Set();
+  const usedIds = new Set(reservedNames);
   const usedLabels = new Set();
   const models = [];
   const modelMapEntries = [];
@@ -137,6 +143,7 @@ export function serverlessLineup(entries, catalog) {
     });
     modelMapEntries.push([row.id, router.shortId]);
   }
+  if (!models.length) return null;
   return {
     models,
     modelMap: {
@@ -175,12 +182,28 @@ function servedFamilies(entries) {
  * alone, never the whole curated list.
  * @param {Array<{ shortId?: string }>} entries
  */
-export function servedStaticLineup(entries) {
+export function servedStaticLineup(entries, reservedNames = []) {
+  const reserved = new Set(reservedNames);
+  const models = PICKER_MODELS
+    .filter((m) => isServedRoute(m.route, entries) && (m.route === AUTO_MODEL_ID || !reserved.has(m.name)))
+    .map((m) => {
+      if (m.route !== AUTO_MODEL_ID || !reserved.has(m.name)) return m;
+      let name = `anthropic/${m.name}`;
+      if (reserved.has(name)) {
+        name = "claude-opus-nexus-auto";
+        for (let i = 2; reserved.has(name); i++) name = `claude-opus-nexus-auto-${i}`;
+      }
+      return { ...m, name };
+    });
   return {
-    models: PICKER_MODELS.filter((m) => isServedRoute(m.route, entries)),
+    models,
     modelMap: {
-      models: Object.fromEntries(Object.entries(DEFAULT_MODEL_MAP.models)
-        .map(([name, route]) => [name, isServedRoute(route, entries) ? route : AUTO_MODEL_ID])),
+      models: {
+        ...Object.fromEntries(Object.entries(DEFAULT_MODEL_MAP.models)
+          .filter(([name]) => !reserved.has(name))
+          .map(([name, route]) => [name, isServedRoute(route, entries) ? route : AUTO_MODEL_ID])),
+        ...Object.fromEntries(models.filter((m) => m.route === AUTO_MODEL_ID).map(({ name, route }) => [name, route])),
+      },
       families: servedFamilies(entries),
       labels: { ...DEFAULT_MODEL_MAP.labels },
     },
@@ -190,7 +213,7 @@ export function servedStaticLineup(entries) {
 
 /**
  * Whether Desktop's picker should list a model added with `on --model`: only
- * while the served catalog lists it (any catalog row with that short id).
+ * while the served catalog lists it, or it is an exact Neon pin.
  * With no catalog to go by, every saved model stays listed. A saved model
  * the catalog drops is kept on disk and listed again once the account can
  * use it; its route stays mapped so a turn already pointed at it gets the
@@ -199,6 +222,6 @@ export function servedStaticLineup(entries) {
  * @param {Array<{ shortId?: string }>} entries
  */
 export function isCustomModelOffered(custom, entries) {
-  if (!entries?.length) return true;
+  if (!entries?.length || isGemini4NeonModelId(custom?.shortId)) return true;
   return entries.some((e) => e?.shortId === custom?.shortId);
 }

@@ -3,14 +3,16 @@ import { warnInsecureUrlOverride } from "../system/url-override-warning.mjs";
 import { FIREWORKS_BASE_URL } from "../fireworks/model-id.mjs";
 import { AZURE_ON_HARNESS_SET, HARNESSES, HARNESS_ALIASES, AMBIGUOUS_COPILOT_MESSAGE, resolveHarnessAlias } from "../harness/id.mjs";
 import { readConfiguredProviderSync } from "../config/global-config.mjs";
+import { parseFeedbackCooldownMinutes } from "../ratings/feedback-mode.mjs";
 import { parseDemoArgs, findDemoInvocation } from "../demo/parse-demo-args.mjs";
 import { withSuggestion } from "../ui.mjs";
 
 const GLOBAL_COMMANDS = new Set([
-  "login", "logout", "status", "harnesses", "model", "models", "configure", "auto", "uninstall", "upgrade", "update",
+  "login", "logout", "status", "harnesses", "model", "models", "configure", "auto", "feedback", "uninstall", "upgrade", "update",
   "help", "key", "banner", "finalize-install",
 ]);
 const KEY_SUBCOMMANDS = new Set(["export"]);
+const FEEDBACK_SUBCOMMANDS = new Set(["on", "off", "status"]);
 const HARNESS_VERBS = new Set(["on", "off", "status", "usage", "live", "mcp", "restart"]);
 
 /**
@@ -59,6 +61,7 @@ const KNOWN_FLAGS = [
   "--paste-code",
   "--interactive", "--non-interactive", "--client-id", "--client-secret",
   "--experimental-rate", "--no-experimental-rate",
+  "--cooldown",
 ];
 
 function helpHint(harnessId = "") {
@@ -142,6 +145,8 @@ export function createBaseContext() {
     providers: "",
     providersFromFlag: false,
     autoReset: false,
+    cooldownMinutes: 0,
+    cooldownFromFlag: false,
   };
 }
 
@@ -298,7 +303,17 @@ export function applyGlobalFlag(ctx, arg, next) {
     case "--days": ctx.days = requireDays(arg, next); return true;
     case "--last-n": ctx.lastN = requireValue(arg, next); return true;
     case "--nexus-only": ctx.nexusOnly = true; return false;
-    default: return null;
+    case "--cooldown":
+      ctx.cooldownMinutes = parseFeedbackCooldownMinutes(requireValue(arg, next));
+      ctx.cooldownFromFlag = true;
+      return true;
+    default:
+      if (arg.startsWith("--cooldown=")) {
+        ctx.cooldownMinutes = parseFeedbackCooldownMinutes(arg.slice("--cooldown=".length));
+        ctx.cooldownFromFlag = true;
+        return false;
+      }
+      return null;
   }
 }
 
@@ -317,11 +332,12 @@ function parseFlagsAndPositionals(argv) {
 
     if (arg === "--help" || arg === "-h") {
       const explicitTopic = next && !next.startsWith("--") ? next : "";
+      const commandTopic = (positional[0] === "help" ? positional[1] : positional[0]) || "";
       return {
         ctx,
         positional,
         help: true,
-        helpTopic: explicitTopic || positional[positional.length - 1] || "",
+        helpTopic: commandTopic || explicitTopic,
         version: false,
       };
     }
@@ -478,6 +494,10 @@ export function parseCli(argv) {
     throw new Error(`${flag} applies only to \`nexus auto\`. Run: nexus auto --help`);
   }
 
+  if (ctx.cooldownFromFlag && positional[0] !== "feedback") {
+    throw new Error("--cooldown applies only to `nexus feedback`. Run: nexus feedback --help");
+  }
+
   if (ctx.nexusOnly && !(positional[0] === "claude" && positional[1] === "usage")) {
     throw new Error("--nexus-only applies only to `nexus claude usage`.");
   }
@@ -574,6 +594,23 @@ export function parseCli(argv) {
         );
       }
       return { kind: "global", command: "key", keySubcommand: subcommand, ctx };
+    }
+    if (first === "feedback") {
+      if (rest[0] === "help" && rest.length === 1) {
+        return { kind: "global", command: "help", ctx, helpTopic: "feedback" };
+      }
+      const subcommand = rest[0] ?? "";
+      if (subcommand && !FEEDBACK_SUBCOMMANDS.has(subcommand)) {
+        throw new Error(
+          `${withSuggestion(`Unknown feedback command: ${subcommand}.`, subcommand, FEEDBACK_SUBCOMMANDS)} Run: nexus feedback --help`,
+        );
+      }
+      if (rest.length > 1) {
+        throw new Error(
+          `nexus feedback ${subcommand} does not accept positional arguments. Run: nexus feedback --help`,
+        );
+      }
+      return { kind: "global", command: "feedback", feedbackSubcommand: subcommand, ctx };
     }
     if (rest.length > 0) {
       throw new Error(`${first} does not accept positional arguments. ${helpHint()}`);

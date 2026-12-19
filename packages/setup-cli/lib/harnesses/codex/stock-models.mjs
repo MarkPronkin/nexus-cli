@@ -31,6 +31,21 @@ const MACOS_ADMIN_GID = 80;
 /** @type {CodexCatalogRow[] | null | undefined} undefined until first read */
 let snapshot;
 
+let skippedUntrusted = 0;
+let readRows = false;
+
+/** How many installed Codex binaries the last probe in this process skipped as untrusted. */
+export function codexProbeSkippedUntrusted() {
+  return skippedUntrusted;
+}
+
+export function codexProbeReadRows() {
+  return readRows;
+}
+
+export const CODEX_PROBE_SKIPPED_NOTE = "Nexus found a Codex install it couldn't verify (file ownership, permissions, or an incomplete install) and "
+  + "didn't read its model list, so the GPT models shown may be out of date.";
+
 function cachePath() {
   return scopedCacheFilePath("codex-stock-models.json");
 }
@@ -69,14 +84,29 @@ function installationHome() {
   }
 }
 
-function trustedWritePermissions(info, platform) {
+function trustedWritePermissions(info, platform, userAdminDir = false) {
   if (!(info.mode & 0o022)) return true;
+  if (platform !== "darwin" || !info.isDirectory() || info.gid !== MACOS_ADMIN_GID || info.mode & 0o002) return false;
   // macOS admins already have privileged control of root-owned app directories.
-  return platform === "darwin" && info.isDirectory() && info.uid === 0 && info.gid === MACOS_ADMIN_GID
-    && !(info.mode & 0o002);
+  // Homebrew creates its prefix directories owned by the installing user and writable by admin.
+  return info.uid === 0 || (userAdminDir && info.uid === process.getuid?.());
 }
 
-function trustedAncestry(anchor, platform) {
+function isWithin(parent, file) {
+  if (!parent) return false;
+  const relative = path.relative(parent, file);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+function canonicalOrEmpty(dir) {
+  try {
+    return dir ? realpathSync(dir) : "";
+  } catch {
+    return "";
+  }
+}
+
+function trustedAncestry(anchor, platform, adminPrefix = "") {
   const root = path.parse(anchor).root;
   let dir = root;
   for (const part of ["", ...path.relative(root, anchor).split(path.sep).filter(Boolean)]) {
@@ -84,7 +114,7 @@ function trustedAncestry(anchor, platform) {
     const info = lstatSync(dir);
     if (!info.isDirectory() || !trustedOwner(info.uid)) return false;
     // A sticky directory still protects the next component if it has a trusted owner.
-    if (!(info.mode & 0o1000) && !trustedWritePermissions(info, platform)) return false;
+    if (!(info.mode & 0o1000) && !trustedWritePermissions(info, platform, isWithin(adminPrefix, dir))) return false;
   }
   return true;
 }
@@ -124,20 +154,21 @@ function trustedMacosAcls(file) {
   return listed === paths.length && !needsEntry;
 }
 
-function trustedFile(file, anchor, platform, executable = true) {
+function trustedFile(file, anchor, platform, executable = true, homebrewPrefix = "") {
   if (!path.isAbsolute(anchor) || !path.isAbsolute(file)) return "";
   try {
+    const adminPrefix = canonicalOrEmpty(homebrewPrefix);
     const relative = path.relative(anchor, file);
     if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return "";
     let expected = realpathSync(anchor);
-    if (platform !== "win32" && !trustedAncestry(expected, platform)) return "";
+    if (platform !== "win32" && !trustedAncestry(expected, platform, adminPrefix)) return "";
     for (const part of relative.split(path.sep)) {
       expected = path.join(expected, part);
       const actual = realpathSync(expected);
       if (path.relative(expected, actual)) return "";
       if (platform !== "win32") {
         const info = statSync(actual);
-        if (!trustedOwner(info.uid) || !trustedWritePermissions(info, platform)) return "";
+        if (!trustedOwner(info.uid) || !trustedWritePermissions(info, platform, isWithin(adminPrefix, actual))) return "";
       }
     }
     if (!statSync(expected).isFile()) return "";
@@ -153,7 +184,7 @@ function homebrewCodex(file, prefix, root) {
   try {
     const target = realpathSync(file);
     const cask = path.join(realpathSync(root), path.relative(root, prefix), "Caskroom", "codex");
-    return trustedFile(target, cask, "darwin");
+    return trustedFile(target, cask, "darwin", true, prefix);
   } catch {
     return "";
   }
@@ -176,13 +207,13 @@ function standaloneCodex(file, home, platform) {
   }
 }
 
-function npmCodexAtPrefix(prefix, platform, anchor = prefix) {
+function npmCodexAtPrefix(prefix, platform, anchor = prefix, homebrewPrefix = "") {
   const cpu = { x64: "x86_64", arm64: "aarch64" }[process.arch];
   const targetOs = { linux: "unknown-linux-musl", darwin: "apple-darwin", win32: "pc-windows-msvc" }[platform];
   if (!cpu || !targetOs) return null;
   const modules = path.join(prefix, platform === "win32" ? "" : "lib", "node_modules");
   const pkg = path.join(modules, "@openai", "codex");
-  const launcher = trustedFile(path.join(pkg, "bin", "codex.js"), anchor, platform, false);
+  const launcher = trustedFile(path.join(pkg, "bin", "codex.js"), anchor, platform, false, homebrewPrefix);
   if (!launcher) return null;
   const canonicalPkg = path.dirname(path.dirname(launcher));
   const platformPackage = `codex-${platform}-${process.arch}`;
@@ -192,13 +223,17 @@ function npmCodexAtPrefix(prefix, platform, anchor = prefix) {
     .map((dir) => path.join(dir, "@openai", platformPackage, "package.json"))
     .find(existsSync);
   if (metadata) {
-    if (!trustedFile(metadata, canonicalAnchor, platform, false)) return null;
+    if (!trustedFile(metadata, canonicalAnchor, platform, false, homebrewPrefix)) return null;
     vendor = path.join(path.dirname(metadata), "vendor");
   }
   const exe = platform === "win32" ? "codex.exe" : "codex";
   const candidates = ["bin", "codex"].map((dir) => path.join(vendor, `${cpu}-${targetOs}`, dir, exe)).filter(existsSync);
-  const bin = candidates.length === 1 && trustedFile(candidates[0], canonicalAnchor, platform);
+  const bin = candidates.length === 1 && trustedFile(candidates[0], canonicalAnchor, platform, true, homebrewPrefix);
   return bin ? { bin, launcher } : null;
+}
+
+function npmCodexLauncher(prefix, platform) {
+  return path.join(prefix, platform === "win32" ? "" : "lib", "node_modules", "@openai", "codex", "bin", "codex.js");
 }
 
 export function installedNpmCodexCommand(installPrefix, platform = process.platform) {
@@ -206,28 +241,35 @@ export function installedNpmCodexCommand(installPrefix, platform = process.platf
   return npmCodexAtPrefix(installPrefix, platform);
 }
 
-function installedCodexCommands(home, { platform = process.platform, root = path.parse(home).root, installPrefix } = {}) {
+function installedCodexCommands(home, { platform = process.platform, root = path.parse(home).root, installPrefix } = {}, skipped = []) {
   // Node's POSIX mode and ownership checks cannot establish trust in a Windows ACL.
   if (process.platform === "win32") return [];
   const bins = [];
   const brewDirs = new Set([path.join(root, "opt", "homebrew", "bin"), path.join(root, "usr", "local", "bin")]);
   const nodePrefix = path.dirname(path.dirname(process.execPath));
   const nvmRoot = path.join(home, ".nvm", "versions", "node");
-  if (installPrefix !== undefined) return [installedNpmCodexCommand(installPrefix, platform)].filter(Boolean);
+  if (installPrefix !== undefined) {
+    const npm = installedNpmCodexCommand(installPrefix, platform);
+    if (!npm && path.isAbsolute(installPrefix) && existsSync(npmCodexLauncher(installPrefix, platform))) skipped.push(installPrefix);
+    return [npm].filter(Boolean);
+  }
   if (platform !== "win32" && path.dirname(nodePrefix) === nvmRoot) {
     const npm = npmCodexAtPrefix(nodePrefix, platform, home);
     if (npm) bins.push(npm);
+    else if (existsSync(npmCodexLauncher(nodePrefix, platform))) skipped.push(nodePrefix);
   }
   for (const dir of commandFallbackDirs(home, { platform, root, env: {} })) {
     const relative = path.relative(home, dir);
     const anchor = !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`) ? home : root;
     const file = path.join(dir, platform === "win32" ? "codex.exe" : "codex");
-    const native = trustedFile(file, anchor, platform)
-      || (platform === "darwin" && brewDirs.has(dir) ? homebrewCodex(file, path.dirname(dir), root) : "")
+    const brewPrefix = platform === "darwin" && brewDirs.has(dir) ? path.dirname(dir) : "";
+    const native = trustedFile(file, anchor, platform, true, brewPrefix)
+      || (brewPrefix ? homebrewCodex(file, brewPrefix, root) : "")
       || (anchor === home ? standaloneCodex(file, home, platform) : "");
     if (native) bins.push({ bin: native });
-    const npm = npmCodexAtPrefix(platform === "win32" ? dir : path.dirname(dir), platform, anchor);
+    const npm = npmCodexAtPrefix(platform === "win32" ? dir : path.dirname(dir), platform, anchor, brewPrefix);
     if (npm) bins.push(npm);
+    if (!native && !npm && existsSync(file)) skipped.push(file);
   }
   return bins;
 }
@@ -249,12 +291,13 @@ export function chatgptAppCodexCommand(home, options = {}) {
  * @param {{ platform?: string, root?: string }} [options]
  * @returns {string[]}
  */
-export function chatgptAppCodexCommands(home, { platform = process.platform, root = "/" } = {}) {
+export function chatgptAppCodexCommands(home, { platform = process.platform, root = "/" } = {}, skipped = []) {
   if (process.platform === "win32") return [];
   if (platform === "win32") return windowsAppCodexCommands(home);
   if (platform !== "darwin") return [];
   const candidate = path.join(root, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin", "codex");
   const bin = trustedFile(candidate, root, platform);
+  if (!bin && existsSync(candidate)) skipped.push(candidate);
   return bin ? [bin] : [];
 }
 
@@ -562,12 +605,23 @@ export async function readStockCatalogResult({
 } = {}) {
   if (process.env.NEXUS_CODEX_MODEL_PROBE === "0") return null;
   let probeHome;
+  skippedUntrusted = 0;
+  readRows = false;
   try {
-    const commands = installedCodexCommands(home, resolverOptions).map(({ bin }) => bin);
+    const skipped = [];
+    const commands = installedCodexCommands(home, resolverOptions, skipped).map(({ bin }) => bin);
     const apps = resolverOptions?.installPrefix !== undefined
       ? []
-      : chatgptAppCodexCommands(home, resolverOptions).slice(0, APP_COPIES_TRIED);
-    if (!commands.length && !apps.length) return null;
+      : chatgptAppCodexCommands(home, resolverOptions, skipped).slice(0, APP_COPIES_TRIED);
+    skippedUntrusted = skipped.length;
+    if (skippedUntrusted) {
+      debug(`codex model probe: skipped ${skippedUntrusted} installed codex (failed ownership or permission checks, or incomplete)`);
+    }
+    if (!commands.length && !apps.length) {
+      // Windows installs are never probed, so absence is not established there.
+      if (!skippedUntrusted && process.platform !== "win32") debug("codex model probe: no codex found");
+      return null;
+    }
     probeHome = makeProbeHome();
     const versions = new Map();
     const versionOnce = (bin) => {
@@ -593,7 +647,10 @@ export async function readStockCatalogResult({
       if (left <= 0) break;
       const rows = await run(["--bundled"], probeHome, bin, stockCommand, Math.min(RUN_TIMEOUT_MS, left));
       if (!rows) continue;
-      if (rows.length) return { rows, executable: bin };
+      if (rows.length) {
+        readRows = true;
+        return { rows, executable: bin };
+      }
       empty ??= { rows, executable: bin };
     }
     return empty;

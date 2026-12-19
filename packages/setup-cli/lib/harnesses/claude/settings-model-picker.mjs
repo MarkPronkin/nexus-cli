@@ -1,14 +1,18 @@
-import { claudeCodeModelId } from "./code-context.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { CLAUDE_CODE_1M_SUFFIX, claudeCodeModelId, stripClaudeCodeContextSuffix } from "./code-context.mjs";
 import {
+  GEMINI_4_NEON_MODEL_ID,
   isAnthropicModelId,
   isAutoModelId,
   isClaudeModelAlias,
   isClaudeNativeModel,
   isFirerouterModel,
+  isGemini4NeonModelId,
   normalizeModelId,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
 import {
+  THIRD_PARTY_PICKER_DESCRIPTION,
   fireworksModelPickerDescription,
   fireworksModelPickerName,
 } from "./picker-labels.mjs";
@@ -103,6 +107,64 @@ function isClaudePickerRow(id) {
   return Boolean(id) && (isAnthropicModelId(id) || isClaudeModelAlias(id));
 }
 
+export function isClaudeNeonPickerModel(model) {
+  return isGemini4NeonModelId(stripClaudeCodeContextSuffix(model));
+}
+
+function reconcileNeonPickerModel(settings, next, registerableIds, selectedPickerModel, refresh) {
+  const saved = settings.modelPicker?.options?.filter((row) => isClaudeNeonPickerModel(row.model)) ?? [];
+  const savedDefault = isClaudeNeonPickerModel(settings.model) ? settings.model : "";
+  const explicit = isClaudeNeonPickerModel(selectedPickerModel);
+  const catalogModel = registerableIds.some(isClaudeNeonPickerModel);
+  if (!explicit && !catalogModel && !saved.length && !savedDefault) return next;
+
+  const tagged = (id) => stripClaudeCodeContextSuffix(id) !== id;
+  const bare = (id) => tagged(id) ? `${GEMINI_4_NEON_MODEL_ID}${CLAUDE_CODE_1M_SUFFIX}` : GEMINI_4_NEON_MODEL_ID;
+  const savedRows = [];
+  for (const row of saved) {
+    const normalized = row.model === bare(row.model) ? row : { ...row, model: bare(row.model) };
+    if (!savedRows.some((prior) => isDeepStrictEqual(prior, normalized))) savedRows.push(normalized);
+  }
+  const preserveRows = savedRows.length > 0 && (explicit
+    ? !isFireconnectModelPicker(settings.modelPicker)
+    : !refresh || savedRows.length > 1);
+  const model = catalogModel
+    ? claudeCodeModelId(GEMINI_4_NEON_MODEL_ID)
+    : (explicit ? tagged(selectedPickerModel) : tagged(savedDefault) || savedRows.some((row) => tagged(row.model)))
+      ? `${GEMINI_4_NEON_MODEL_ID}${CLAUDE_CODE_1M_SUFFIX}`
+      : GEMINI_4_NEON_MODEL_ID;
+  const options = next.modelPicker?.options ?? [];
+  const first = options.findIndex((row) => isClaudeNeonPickerModel(row.model));
+  const row = (catalogModel ? undefined : savedRows.find((row) => row.model === model) ?? savedRows[0] ?? options[first])
+    ?? fireconnectModelPickerOption(GEMINI_4_NEON_MODEL_ID);
+  const modelRow = row.model === model ? row : { ...row, model };
+  const replacements = preserveRows
+    ? savedRows : [modelRow];
+  let rows;
+  if (preserveRows) {
+    const remaining = [...replacements];
+    rows = options.flatMap((row) => {
+      if (!isClaudeNeonPickerModel(row.model)) return [row];
+      const index = remaining.findIndex((candidate) => isDeepStrictEqual(candidate, { ...row, model: bare(row.model) }));
+      return index < 0 ? [] : remaining.splice(index, 1);
+    });
+    if (explicit && !rows.some((row) => row.model === model)) rows.push(modelRow);
+  } else {
+    rows = options.filter((row) => !isClaudeNeonPickerModel(row.model));
+    rows.splice(first < 0 ? rows.length : first, 0, ...replacements);
+  }
+  const defaultModel = savedDefault && preserveRows && !explicit
+    ? (savedRows.find((row) => row.model === bare(savedDefault)) ?? savedRows[0]).model
+    : model;
+  if (rows.length === options.length && rows.every((row, index) => row === options[index])
+    && (!(savedDefault || explicit) || next.model === defaultModel)) return next;
+  return {
+    ...next,
+    ...(savedDefault || explicit ? { model: defaultModel } : {}),
+    modelPicker: { ...next.modelPicker, options: rows },
+  };
+}
+
 /**
  * Merge Nexus rows into the picker. Model ids are canonicalized first, so
  * full, short, bare, and `[1m]` forms dedupe.
@@ -126,10 +188,15 @@ function isClaudePickerRow(id) {
  *
  * @param {Record<string, unknown>} settings
  * @param {string[]} registerableIds
- * @param {{ refresh?: boolean, protectedIds?: string[], catalogServed?: boolean }} [opts]
+ * @param {{ refresh?: boolean, protectedIds?: string[], catalogServed?: boolean, selectedPickerModel?: string }} [opts]
  * @returns {Record<string, unknown>}
  */
-export function withFireconnectModelPicker(settings, registerableIds, {
+export function withFireconnectModelPicker(settings, registerableIds, { selectedPickerModel = "", ...opts } = {}) {
+  const next = mergeFireconnectModelPicker(settings, registerableIds, opts);
+  return reconcileNeonPickerModel(settings, next, registerableIds, selectedPickerModel, opts.refresh);
+}
+
+function mergeFireconnectModelPicker(settings, registerableIds, {
   refresh = false,
   protectedIds = [],
   catalogServed = false,
@@ -207,12 +274,15 @@ export function withFireconnectModelPicker(settings, registerableIds, {
     if (!id || keptIds.has(id)) {
       continue;
     }
-    if (isClaudePickerRow(id)) {
+    // A provider row Nexus wrote is rebuilt from the catalog like any managed
+    // row, so it leaves once the account can no longer route it.
+    if (isClaudePickerRow(id) && row?.description !== THIRD_PARTY_PICKER_DESCRIPTION) {
       keptIds.add(id);
       keptClaudeRows.push(row);
     }
   }
-  const extraIds = [...protectedIds]
+  const savedNeonRows = existingOptions.filter((row) => isClaudeNeonPickerModel(row.model));
+  const extraIds = protectedIds
     .map((id) => (typeof id === "string"
       ? shortFireworksModelRef(normalizeModelId(id))
       : ""))
@@ -223,15 +293,15 @@ export function withFireconnectModelPicker(settings, registerableIds, {
   const refreshed = buildFireconnectModelPickerOptions([
     ...registerableIds,
     ...extraIds,
-  ]).filter((row) => !keptIds.has(pickerRowId(row)));
-  if (!refreshed.length && !keptClaudeRows.length) {
+  ]).filter((row) => !keptIds.has(pickerRowId(row)) && !(savedNeonRows.length && isClaudeNeonPickerModel(row.model)));
+  if (!refreshed.length && !keptClaudeRows.length && !savedNeonRows.length) {
     return settings;
   }
   // Claude rows lead the picker, including a protected claude-* row rendered
   // for the first time — otherwise it would jump segments on the next refresh.
   const refreshedClaudeRows = refreshed.filter((row) => isClaudePickerRow(pickerRowId(row)));
   const refreshedFireworksRows = refreshed.filter((row) => !isClaudePickerRow(pickerRowId(row)));
-  const options = [...keptClaudeRows, ...refreshedClaudeRows, ...refreshedFireworksRows];
+  const options = [...keptClaudeRows, ...refreshedClaudeRows, ...refreshedFireworksRows, ...savedNeonRows];
   if (JSON.stringify(options) === JSON.stringify(existingOptions)) {
     return settings;
   }

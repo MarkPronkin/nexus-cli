@@ -1,16 +1,12 @@
 /**
  * Colour codes and text measurement for the live cost meter.
  *
- * The SGR values are module-level `let`s rather than constants because whether
- * the meter has colour at all is decided per run — `runUsageMeter` inspects the
- * stream's TTY-ness, `--plain`, and NO_COLOR, then calls `applyMeterStyle` once.
- * Importers see the updated values through ES module live bindings, so a
- * renderer can interpolate `GOLD` directly without threading a style object
- * through every function.
- *
- * That does mean the values are meaningless until `applyMeterStyle` runs. It is
- * called at the top of `runUsageMeter`, and tests that render a Dashboard
- * directly call it themselves.
+ * The SGR values are module-level `let`s because colour is decided per run:
+ * `runUsageMeter` checks the stream's TTY-ness, `--plain`, and NO_COLOR, then
+ * calls `applyMeterStyle` once. Importers see the result through ES module
+ * live bindings, so renderers interpolate `GOLD` directly. The values are
+ * empty until `applyMeterStyle` runs; tests that render a Dashboard directly
+ * call it themselves.
  */
 
 import { METER } from "../../../ui/palette.mjs";
@@ -31,11 +27,7 @@ export let RED = "";
 /** Per-model colour cycle, indexed by first-seen order. */
 export const PALETTE = METER.modelPalette;
 
-/**
- * Enable or disable every colour this module hands out.
- *
- * @param {boolean} enabled
- */
+/** @param {boolean} enabled */
 export function applyMeterStyle(enabled) {
   COLOR = enabled;
   sgr = (c) => (COLOR ? `\x1b[${c}m` : "");
@@ -49,10 +41,9 @@ export function applyMeterStyle(enabled) {
   RED = COLOR ? METER.red : "";
 }
 
-/** Braille spinner frames, indexed by poll tick. */
+/** Spinner frames, indexed by poll tick. */
 export const SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
-/** Box-drawing pieces: horizontal, vertical, and the four corners. */
 export const [H, V, TL, TR, BL, BR] = ["─", "│", "╭", "╮", "╰", "╯"];
 
 /** Printable width, ignoring SGR escapes. */
@@ -74,12 +65,11 @@ export function vislen(s) {
 export const clip = (t, w) => (t.length <= w ? t : `${t.slice(0, Math.max(0, w - 1))}…`);
 
 /**
- * Trim a line that CONTAINS colour escapes to `w` printable columns.
+ * Trim a line that contains colour escapes to `w` printable columns.
  *
- * `clip` counts escape bytes as visible characters, so using it on a coloured
- * line cuts far too early and can slice an escape in half, leaking a partial
- * sequence into the terminal. Copies escapes through without spending width,
- * then resets so the colour can't bleed into the next line.
+ * `clip` counts escape bytes as visible, so on a coloured line it cuts too
+ * early and can slice an escape in half. This copies escapes through without
+ * spending width, then resets so the colour can't bleed into the next line.
  */
 export function clipAnsi(s, w) {
   let out = "";

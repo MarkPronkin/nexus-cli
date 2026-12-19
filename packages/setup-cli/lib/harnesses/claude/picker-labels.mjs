@@ -12,7 +12,14 @@ import {
 import { autoDisplayName, firerouterDisplayName, prettyModelName } from "../../fireworks/models.mjs";
 import { stripViaFireworksSuffix } from "../../fireworks/label-suffix.mjs";
 import { isAutoModelId, isFirerouterModelPattern } from "../../fireworks/model-id.mjs";
+import { lookupCatalogEntryById } from "../../fireworks/serverless-catalog-cache.mjs";
+import { isThirdPartyCatalogEntry } from "../../fireworks/third-party-models.mjs";
 import { autoTagline, firerouterTagline } from "../../firerouter/core.mjs";
+
+function thirdPartyEntry(modelId) {
+  const entry = lookupCatalogEntryById(String(modelId ?? ""));
+  return isThirdPartyCatalogEntry(entry) ? entry : null;
+}
 
 /**
  * Human-readable label for Fireworks models in Claude Code's subscription picker.
@@ -31,6 +38,10 @@ export function fireworksModelPickerName(modelId) {
   if (isFirerouterModelPattern(modelId)) {
     return firerouterDisplayName(modelId);
   }
+  const thirdParty = thirdPartyEntry(modelId);
+  if (thirdParty) {
+    return thirdParty.displayName;
+  }
   const liveLabel = resolveFireworksModelLabel(modelId);
   if (liveLabel) {
     return stripViaFireworksSuffix(liveLabel);
@@ -44,6 +55,8 @@ export function fireworksModelPickerName(modelId) {
   return stripViaFireworksSuffix(appendLatestRouterSuffix(modelId, label));
 }
 
+export const THIRD_PARTY_PICKER_DESCRIPTION = "Provider model connected to your Fireworks account.";
+
 /**
  * Claude /model subtitle: short blurb + Anthropic-style "$in/$out per Mtok" when known.
  * The row `label` carries the model name (like built-in Opus/Sonnet rows).
@@ -54,6 +67,9 @@ export function fireworksModelPickerDescription(modelId) {
   }
   if (isFirerouterModelPattern(modelId)) {
     return firerouterTagline(modelId);
+  }
+  if (thirdPartyEntry(modelId)) {
+    return THIRD_PARTY_PICKER_DESCRIPTION;
   }
   const pricing = lookupFireworksPricing(modelId);
   const perMtok = formatAnthropicStylePerMtok(pricing);

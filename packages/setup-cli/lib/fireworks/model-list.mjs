@@ -12,6 +12,7 @@ import {
 } from "./models.mjs";
 import { stripViaFireworksSuffix } from "./label-suffix.mjs";
 import { isUltrafastEntry } from "./model-specs.mjs";
+import { isThirdPartyCatalogEntry } from "./third-party-models.mjs";
 import { refreshListPriceCache } from "../pricing/list-price-cache.mjs";
 import { KNOWN_AUTO_MODEL_IDS, isRetiredModelId } from "./model-id.mjs";
 import { autoTagline, firerouterTagline } from "../firerouter/core.mjs";
@@ -82,6 +83,7 @@ export function organizeCatalogForDisplay(catalog) {
   const nonSmart = catalog.filter((entry) => (
     entry.shortId !== "firerouter"
     && !isAutoCatalogEntry(entry)
+    && !isThirdPartyCatalogEntry(entry)
   ));
   const preferred = preferLatestAliases(nonSmart);
   const routers = preferred.filter((entry) => entry.id.includes("/routers/"));
@@ -122,6 +124,11 @@ export function organizeCatalogForDisplay(catalog) {
       title: "INDIVIDUAL MODELS",
       description: "all versions, newest first",
       entries: models,
+    },
+    {
+      title: "PROVIDER MODELS",
+      description: "from other providers your account is connected to",
+      entries: sortEntries(catalog.filter(isThirdPartyCatalogEntry)),
     },
   ].filter((section) => section.entries.length > 0);
 }

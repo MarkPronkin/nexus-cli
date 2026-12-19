@@ -147,6 +147,8 @@ describe("key sync with a harness connected at a custom config path", () => {
       assert.match(config, new RegExp(NEW_KEY));
       assert.doesNotMatch(config, new RegExp(OLD_KEY));
       await assert.rejects(readFile(opencodeConfigPath(home)), { code: "ENOENT" });
+      assert.deepEqual(await syncBakedKeys(home, NEW_KEY), { notes: [], unconfirmed: [] });
+      assert.equal(await readFile(customPath, "utf8"), config);
     });
   });
 
@@ -231,6 +233,20 @@ describe("key sync with a harness connected at a custom config path", () => {
     });
   });
 
+  it("rejects an OpenCode custom path swapped to a named pipe before confirmation", { skip: process.platform === "win32" }, async () => {
+    await withTempHome("sync-opencode-confirm-fifo-", async (home) => {
+      const customPath = path.join(home, "opencode.json");
+      assert.equal(spawnSync("mkfifo", [customPath]).status, 0);
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+        import { opencodeHoldsKey } from ${JSON.stringify(new URL("../../lib/harnesses/opencode/core.mjs", import.meta.url).href)};
+        const confirmed = await opencodeHoldsKey(process.argv[1], process.argv[2]).catch(() => false);
+        console.log(confirmed);
+      `, customPath, NEW_KEY], { encoding: "utf8", timeout: 3000 });
+      assert.equal(result.status, 0, result.stderr || result.error?.message);
+      assert.equal(result.stdout.trim(), "false");
+    });
+  });
+
   it("reports a named pipe at a recorded path instead of blocking on it", { skip: process.platform === "win32" }, async () => {
     await withTempHome("sync-custom-fifo", async (home) => {
       const customPath = path.join(home, "work", "codex", "config.toml");
@@ -252,9 +268,54 @@ describe("key sync with a harness connected at a custom config path", () => {
   });
 
   it("quotes a path in a re-run hint so nothing in it expands", () => {
-    assert.equal(pathOverrideFlags({ configPath: "/work/config.toml" }), "--config-path /work/config.toml");
-    assert.equal(pathOverrideFlags({ configPath: "/x/$(touch pwn)/c.toml" }), "--config-path '/x/$(touch pwn)/c.toml'");
-    assert.equal(pathOverrideFlags({ configPath: "/it's/c" }), "--config-path '/it'\\''s/c'");
+    assert.equal(pathOverrideFlags({ configPath: "/work/config.toml" }, { platform: "linux" }), "--config-path /work/config.toml");
+    assert.equal(pathOverrideFlags({ configPath: "/x/$(touch pwn)/c.toml" }, { platform: "linux" }), "--config-path '/x/$(touch pwn)/c.toml'");
+    assert.equal(pathOverrideFlags({ configPath: "/it's/c" }, { platform: "linux" }), "--config-path '/it'\\''s/c'");
+  });
+
+  it("uses Windows double-quoting for metacharacter-free paths and omits flags when cmd.exe metacharacters are present", () => {
+    assert.equal(
+      pathOverrideFlags({ configPath: "C:\\work\\config.toml" }, { platform: "win32" }),
+      "--config-path C:\\work\\config.toml",
+    );
+    assert.equal(
+      pathOverrideFlags({ configPath: "C:\\Users\\Alice Smith\\config.toml" }, { platform: "win32" }),
+      '--config-path "C:\\Users\\Alice Smith\\config.toml"',
+    );
+    assert.equal(
+      pathOverrideFlags(
+        { settingsPath: "C:\\Users\\Alice Smith\\.claude\\settings.json", dataDir: "C:\\Users\\Alice Smith\\data" },
+        { platform: "win32" },
+      ),
+      '--settings-path "C:\\Users\\Alice Smith\\.claude\\settings.json" --data-dir "C:\\Users\\Alice Smith\\data"',
+    );
+    for (const bad of [
+      "C:\\work\\a&calc\\settings.json",
+      "C:\\work\\a|calc\\settings.json",
+      "C:\\work\\a<in\\settings.json",
+      "C:\\work\\a>out\\settings.json",
+      "C:\\work\\a^b\\settings.json",
+      "C:\\work\\%TEMP%\\settings.json",
+      'C:\\work\\a"b\\settings.json',
+      "C:\\work\\!PATH!\\settings.json",
+      "C:\\work\\a\rb\\settings.json",
+      "C:\\work\\a\nb\\settings.json",
+      "C:\\work\\$env\\settings.json",
+      "C:\\work\\`id`\\settings.json",
+      "C:\\work\\trailing\\",
+    ]) {
+      assert.equal(shellQuote(bad, { platform: "win32" }), null, `expected null for ${JSON.stringify(bad)}`);
+      assert.equal(
+        pathOverrideFlags({ settingsPath: bad, dataDir: "C:\\safe\\data" }, { platform: "win32" }),
+        "",
+        `expected empty flags for ${JSON.stringify(bad)}`,
+      );
+      assert.equal(
+        pathOverrideFlags({ settingsPath: "C:\\safe\\settings.json", dataDir: bad }, { platform: "win32" }),
+        "",
+        `expected empty flags when dataDir is ${JSON.stringify(bad)}`,
+      );
+    }
   });
   it("re-points a disabled harness's custom copy that shares the default file (Pi's auth.json)", async () => {
     await withTempHome("sync-custom-pi-shared", async (home) => {

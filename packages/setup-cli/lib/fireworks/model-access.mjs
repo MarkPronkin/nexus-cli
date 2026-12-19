@@ -21,6 +21,7 @@ import {
   isAnthropicModelId,
   isAutoModelId,
   isFirerouterRouteRef,
+  isGemini4NeonModelId,
   normalizeModelId,
   shortFireworksModelRef,
 } from "./model-id.mjs";
@@ -33,7 +34,7 @@ const CUSTOM_DEPLOYMENT_REF_RE = /^accounts\/[^/]+\/deployments\/[^/]+(\[1m\])?$
 /**
  * Whether a model id must resolve in the serverless catalog.
  * Gateway ids that are never catalog rows skip the check: rooted
- * `firerouter` routes, `auto` / `auto-*`, concrete Anthropic ids, and
+ * `firerouter` routes, `auto` / `auto-*`, concrete Anthropic ids, Gemini 4 Neon, and
  * private `accounts/…/deployments/…`. The Claude `claude-default` sentinel
  * is not one of those — only Claude Code understands it. Empty means the
  * harness default.
@@ -48,6 +49,7 @@ export function isModelIdValidationApplicable(modelId) {
   const servedOutsideCatalog = isFirerouterRouteRef(ref)
     || isAutoModelId(ref)
     || isAnthropicModelId(ref)
+    || isGemini4NeonModelId(ref)
     || CUSTOM_DEPLOYMENT_REF_RE.test(ref);
   return !servedOutsideCatalog;
 }

@@ -1,5 +1,6 @@
 import path from "node:path";
-import { isWindowsUncPath } from "../harnesses/codex/rate-hook.mjs";
+import process from "node:process";
+import { isWindowsUncPath } from "../io/safe-read.mjs";
 import {
   resolveDataDir,
   userSettingsPath,
@@ -416,20 +417,54 @@ export function withoutPathOverrides(ctx, harnessId) {
   return { ...ctx, ...Object.fromEntries(fields.map((field) => [field, ""])) };
 }
 
-/** Shell-quote a path for a copy-paste hint: single quotes, so nothing in it expands. */
-export function shellQuote(value) {
+const WINDOWS_UNSAFE_SHELL_CHARS = /[\u0000-\u001f\u007f-\u009f&|<>^%"!`$]/;
+const WINDOWS_UNQUOTED_SAFE = /^[A-Za-z0-9_.:/\\-]+$/;
+
+export function isSafeWindowsShellArg(value) {
+  return typeof value === "string"
+    && value.length > 0
+    && !WINDOWS_UNSAFE_SHELL_CHARS.test(value)
+    && !value.endsWith("\\");
+}
+
+/**
+ * Shell-quote a path for a copy-paste hint: single quotes on POSIX, double
+ * quotes on Windows (or `null` when a Windows value contains shell
+ * metacharacters that cannot be safely quoted for cmd.exe/PowerShell).
+ * @param {string} value
+ * @param {{ platform?: NodeJS.Platform }} [options]
+ */
+export function shellQuote(value, { platform = process.platform } = {}) {
+  if (platform === "win32") {
+    if (!isSafeWindowsShellArg(value)) {
+      return null;
+    }
+    return WINDOWS_UNQUOTED_SAFE.test(value) ? value : `"${value}"`;
+  }
   return /^[\w@%+=:,./~-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 /**
  * The flags that reproduce `overrides`, e.g. `--config-path /work/config.toml`.
+ * On Windows, returns `""` when any override value contains shell
+ * metacharacters so callers fall back to bare recovery commands.
  * @param {Record<string, string>} overrides
+ * @param {{ platform?: NodeJS.Platform }} [options]
  */
-export function pathOverrideFlags(overrides) {
-  return Object.entries(overrides)
-    .filter(([field]) => PATH_OVERRIDE_FLAGS[field])
-    .map(([field, value]) => `${PATH_OVERRIDE_FLAGS[field]} ${shellQuote(value)}`)
-    .join(" ");
+export function pathOverrideFlags(overrides, { platform = process.platform } = {}) {
+  const entries = Object.entries(overrides).filter(([field]) => PATH_OVERRIDE_FLAGS[field]);
+  const parts = [];
+  for (const [field, value] of entries) {
+    if (typeof value !== "string" || !value) {
+      continue;
+    }
+    const quoted = shellQuote(value, { platform });
+    if (quoted === null) {
+      return "";
+    }
+    parts.push(`${PATH_OVERRIDE_FLAGS[field]} ${quoted}`);
+  }
+  return parts.join(" ");
 }
 
 export function codexModelSwitchTarget(ctx, model) {

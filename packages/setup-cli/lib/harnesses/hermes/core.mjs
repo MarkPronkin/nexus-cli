@@ -8,6 +8,7 @@ import { isMap, isScalar, parseDocument } from "yaml";
 import {
   AUTO_MODEL_ID,
   dropRetiredModelId,
+  isGemini4NeonModelId,
   normalizeModelId,
   shortFireworksModelRef,
   defaultMainModel,
@@ -399,7 +400,7 @@ function hermesModelList({ currentIds, catalogModelIds, catalogAvailable, select
     catalogAvailable,
     freshInstall: currentIds.length === 0,
     selectedId,
-    keepUnserved: (id) => id === HERMES_NEXUS_AUTO_MODEL_ID,
+    keepUnserved: (id) => id === HERMES_NEXUS_AUTO_MODEL_ID || isGemini4NeonModelId(id),
   });
   return ids.includes(HERMES_NEXUS_AUTO_MODEL_ID) ? ids : [HERMES_NEXUS_AUTO_MODEL_ID, ...ids];
 }

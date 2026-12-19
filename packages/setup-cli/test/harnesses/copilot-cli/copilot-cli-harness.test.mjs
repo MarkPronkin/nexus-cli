@@ -19,10 +19,12 @@ import {
 import { describeCopilotModels } from "../../../lib/harnesses/copilot-shared.mjs";
 import { MODEL_REASONING } from "../../../lib/fireworks/reasoning.mjs";
 import {
+  mockServerlessModel,
   runCli,
   runCliJson,
   runFireconnect,
   seedKeychainConfig,
+  seedServerlessCatalogCache,
   withTempHome,
   FW_OPENCODE_KEY,
 } from "../../helpers.mjs";
@@ -255,6 +257,24 @@ describe("copilot-cli CLI", () => {
       assert.equal(off.code, 0, off.stderr);
       const { json: after } = await runCliJson(["copilot-cli", "status", "--json"], { home });
       assert.equal(after.provider, "none");
+    });
+  });
+
+  it("keeps a registered Neon pin in the picker after switching to Auto", async () => {
+    await withTempHome("copilot-cli-retain-neon-", async (home) => {
+      const neon = "gemini-4-neon";
+      await seedKeychainConfig(home, FW_OPENCODE_KEY);
+      seedServerlessCatalogCache(home, [mockServerlessModel({ id: "accounts/fireworks/models/deepseek-v4-flash" })]);
+      const copilotHome = path.join(home, ".copilot");
+      const providersPath = path.join(copilotHome, "providers.json");
+      const env = { HOME: home, FIREWORKS_API_KEY: "", COPILOT_HOME: copilotHome, COPILOT_PROVIDERS_CONFIG: providersPath };
+      for (const model of [neon, "auto"]) {
+        const on = await runFireconnect(["copilot-cli", "on", "--model", model], env);
+        assert.equal(on.code, 0, on.stderr);
+        const state = await readCopilotCliState(providersPath, path.join(copilotHome, "settings.json"));
+        assert.equal(state.selectedModel, copilotCliSelectionId(model));
+        assert.ok(state.models.includes(neon), `Neon missing with ${model} selected`);
+      }
     });
   });
 

@@ -81,6 +81,33 @@ function reasoningCompatibility(interleaved) {
   return undefined;
 }
 
+export function opencodeV1RoutedModelMetadata(model) {
+  const { input, output, tools, reasoning } = model.capabilities ?? {};
+  const cost = (entry) => withoutUndefined({
+    input: entry.input,
+    output: entry.output,
+    cache_read: entry.cache?.read,
+    cache_write: entry.cache?.write,
+  });
+  const tiers = Array.isArray(model.cost) ? model.cost : [];
+  const baseCost = tiers.find((entry) => isPlainObject(entry) && !entry.tier);
+  const over200k = tiers.find((entry) => entry?.tier?.type === "context" && entry.tier.size === 200_000);
+  return withoutUndefined({
+    name: model.name,
+    status: typeof model.disabled === "boolean" ? (model.disabled ? "deprecated" : "active") : undefined,
+    cost: baseCost ? { ...cost(baseCost), ...(over200k ? { context_over_200k: cost(over200k) } : {}) } : undefined,
+    modalities: input || output ? withoutUndefined({ input, output }) : undefined,
+    tool_call: tools,
+    reasoning: reasoning?.supported,
+    reasoning_options: reasoning?.supported ? [
+      ...(Array.isArray(reasoning.effort) ? [{ type: "effort", values: reasoning.effort }] : []),
+      ...(reasoning.toggle ? [{ type: "toggle" }] : []),
+      ...(isPlainObject(reasoning.budget) ? [{ ...reasoning.budget, type: "budget_tokens" }] : []),
+    ] : undefined,
+    limit: model.limit,
+  });
+}
+
 /** Strip v1 `blockBinding: false` opt-outs from model options; reports whether any was set. */
 function extractBlockBindingOptOut(options) {
   if (!isPlainObject(options)) return { options, optOut: false };
@@ -189,8 +216,8 @@ export function mirrorOpencodeV2Providers(config, ownedIds) {
 
 /**
  * Whether `providers[id]` is still the mirror Nexus wrote for `provider[id]`:
- * absent, or structurally equal to the entry `mirrorOpencodeV2Providers`
- * would rebuild from the v1 entry right now. A `providers[id]` that differs
+ * absent, or structurally equal to a v2 conversion of the v1 entry.
+ * A `providers[id]` that differs
  * is the entry OpenCode v2 actually uses, and the user authored it.
  * @param {Record<string, any>} config
  * @param {string} id

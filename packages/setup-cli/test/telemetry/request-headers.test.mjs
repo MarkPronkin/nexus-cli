@@ -4,6 +4,7 @@ import { describe, it } from "node:test";
 import {
   buildFireconnectTelemetryHeaders,
   hasFireconnectAttributionHeader,
+  hasFireconnectAttributionHeaderLine,
   mergeFireconnectTelemetryHeaderLines,
   retargetLegacyReferer,
   telemetryReferer,
@@ -123,5 +124,14 @@ describe("FireConnect request telemetry", () => {
     assert.equal(hasFireconnectAttributionHeader({ "User-Agent": "custom-client/1.0" }), false);
     assert.equal(hasFireconnectAttributionHeader(undefined), false);
     assert.equal(hasFireconnectAttributionHeader(["HTTP-Referer", "nexus/v1.0.0"]), false);
+
+    assert.equal(hasFireconnectAttributionHeaderLine("X-Title: Claude Code\nHTTP-Referer: nexus/v0.12.0"), true);
+    assert.equal(hasFireconnectAttributionHeaderLine("HTTP-Referer: fireconnect/v0.8.0\nX-Fireworks-Api-Key: fw_123"), true);
+    assert.equal(hasFireconnectAttributionHeaderLine("User-Agent: fireconnect/0.8.0"), true);
+    assert.equal(hasFireconnectAttributionHeaderLine("X-Title: Claude Code"), false);
+    assert.equal(hasFireconnectAttributionHeaderLine("X-Title: Claude Code\nX-Fireworks-Api-Key: fw_123"), false);
+    assert.equal(hasFireconnectAttributionHeaderLine("HTTP-Referer: https://app.example.com"), false);
+    assert.equal(hasFireconnectAttributionHeaderLine(""), false);
+    assert.equal(hasFireconnectAttributionHeaderLine(undefined), false);
   });
 });
