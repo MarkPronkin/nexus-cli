@@ -4,12 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { runUsageMeter } from "../../../../lib/harnesses/claude/usage/meter.mjs";
+import { Dashboard, ModelIndex, runUsageMeter } from "../../../../lib/harnesses/claude/usage/meter.mjs";
+import { getServerlessCatalogSnapshot, setServerlessCatalogSnapshot } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
   createCodexMeterTranslator,
   listRecentCodexUsageSessions,
   runCodexUsageLive,
 } from "../../../../lib/harnesses/codex/usage/live.mjs";
+
+setServerlessCatalogSnapshot(null);
 
 const ROOT = "d4000000-0000-7000-8000-00000000d004";
 const CHILD = "e5000000-0000-7000-8000-00000000e005";
@@ -72,6 +75,41 @@ async function writeRollout(dir, threadId, entries) {
 }
 
 describe("codex live usage meter", () => {
+  it("prices an Auto Ultra-fast drop at standard rates on Pro", () => {
+    const previous = getServerlessCatalogSnapshot();
+    const prevUltrafastFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    setServerlessCatalogSnapshot({
+      planTier: "PRO", planState: "ACTIVE", pricingById: new Map(), routerBaseModelById: new Map(),
+    });
+    try {
+      const served = new Map([["resp_a", { model: "deepseek-v4p1-flash-1017-ultrafast" }]]);
+      const meter = new Dashboard("/example.jsonl", new ModelIndex());
+      const records = rollout("t1", "Review this code", [["resp_a", 1_000_000, 0, 1_000_000]]);
+      for (const record of records.flatMap(createCodexMeterTranslator(served))) meter.feed(record);
+      assert.equal(meter.cur.tally.cost, 1.50);
+
+      const missing = records.filter((record) => record.type !== "turn_context");
+      const translated = missing.flatMap(createCodexMeterTranslator(served));
+      assert.equal(translated.find((record) => record.message.usage).requestedModel, undefined);
+      const withoutRequest = new Dashboard("/example.jsonl", new ModelIndex());
+      for (const record of translated) withoutRequest.feed(record);
+      assert.equal(withoutRequest.cur.tally.cost, 6);
+    } finally {
+      setServerlessCatalogSnapshot(previous);
+      if (prevUltrafastFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevUltrafastFlag;
+    }
+  });
+  it("prices the resolved backend when the requested router has no rate", () => {
+    const served = new Map([["resp_a", { model: "glm-5p2" }]]);
+    const meter = new Dashboard("/example.jsonl", new ModelIndex());
+    const records = rollout("t1", "Review this code", [["resp_a", 1_000_000, 0, 0]], {
+      model: "accounts/example-account/routers/glm-5p2-ultrafast",
+    });
+    for (const record of records.flatMap(createCodexMeterTranslator(served))) meter.feed(record);
+    assert.equal(meter.cur.tally.cost, 1.40);
+  });
   it("translates rollout lines into the turns and calls the meter tallies", () => {
     const served = new Map([["resp_b", { model: SERVED, billedBy: "fireworks" }]]);
     const translate = createCodexMeterTranslator(served);

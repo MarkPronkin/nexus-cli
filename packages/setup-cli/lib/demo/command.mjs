@@ -565,6 +565,7 @@ function rateShape(rates, providerLabel) {
     source: rates.source,
     label: rates.label ?? providerLabel,
     estimated: rates.estimated ?? false,
+    listEstimate: rates.listEstimate === true,
   };
 }
 

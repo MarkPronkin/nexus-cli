@@ -1,4 +1,5 @@
 import { boostsModel } from "./frames.mjs";
+import { isMissingApiCallError } from "./session.mjs";
 
 export const DEFAULT_FEEDBACK_COOLDOWN_MINUTES = 60;
 export const MIN_FEEDBACK_COOLDOWN_MINUTES = 1;
@@ -668,8 +669,19 @@ async function safeStat(fs, filePath) {
   try {
     return { supported: true, info: (await fs.stat(filePath)) ?? null, error: null };
   } catch (error) {
+    if (isMissingApiCallError(error, "stat")) return { supported: false, info: null, error: null };
     if (isModFsNotFoundError(error)) return { supported: true, info: null, error: null };
     return { supported: true, info: null, error };
+  }
+}
+
+async function safeExists(fs, filePath) {
+  if (typeof fs?.exists !== "function") return { supported: false, exists: false, error: null };
+  try {
+    return { supported: true, exists: Boolean(await fs.exists(filePath)), error: null };
+  } catch (error) {
+    if (isMissingApiCallError(error, "exists")) return { supported: false, exists: false, error: null };
+    return { supported: true, exists: false, error };
   }
 }
 
@@ -711,25 +723,25 @@ export async function hasCustomRateCommandFile(fs, rateCommandPath, { allowManag
     if (st.info.isLink || st.info.kind !== "file" || st.info.size > RATE_COMMAND_MAX_BYTES) {
       return true;
     }
-  } else if (typeof fs.exists === "function") {
-    try {
-      if (!(await fs.exists(rateCommandPath))) return false;
-    } catch {
-      return true;
-    }
-    if (!allowManagedMarker) return true;
   } else {
-    if (!allowManagedMarker) {
-      try {
-        const content = await fs.read(rateCommandPath);
-        return typeof content === "string";
-      } catch (error) {
-        return !isModFsNotFoundError(error);
+    const ex = await safeExists(fs, rateCommandPath);
+    if (ex.error) return true;
+    if (ex.supported) {
+      if (!ex.exists) return false;
+      if (!allowManagedMarker) return true;
+    } else {
+      if (!allowManagedMarker) {
+        try {
+          const content = await fs.read(rateCommandPath);
+          return typeof content === "string";
+        } catch (error) {
+          return !isModFsNotFoundError(error);
+        }
       }
+      const content = await safeRead(fs, rateCommandPath);
+      if (content === null) return false;
+      return !content.includes(RATE_COMMAND_MARKER);
     }
-    const content = await safeRead(fs, rateCommandPath);
-    if (content === null) return false;
-    return !content.includes(RATE_COMMAND_MARKER);
   }
   const content = await safeRead(fs, rateCommandPath);
   return content === null || !content.includes(RATE_COMMAND_MARKER);
@@ -1050,6 +1062,14 @@ export async function readModFeedbackState(fs, statePath) {
   return normalizeFeedbackState(raw);
 }
 
+const fsRenameSupport = new WeakMap();
+
+export function markFsRenameSupported(fs, supported) {
+  if (fs && typeof fs === "object") {
+    fsRenameSupport.set(fs, Boolean(supported));
+  }
+}
+
 export async function writeModFeedbackStateAtomic(fs, statePath, nextState, token = makeLockToken()) {
   if (!fs || !statePath || typeof fs.write !== "function") return false;
   const st = await safeStat(fs, statePath);
@@ -1058,15 +1078,32 @@ export async function writeModFeedbackStateAtomic(fs, statePath, nextState, toke
     return false;
   }
   const payload = `${JSON.stringify(normalizeFeedbackState(nextState), null, 2)}\n`;
-  if (typeof fs.rename === "function") {
+  if (typeof fs.rename === "function" && fsRenameSupport.get(fs) !== false) {
     const tmpPath = `${statePath}.${token}.tmp`;
-    try {
-      await fs.write(tmpPath, payload);
-      await fs.rename(tmpPath, statePath);
-      return true;
-    } catch {
-      await safeRemove(fs, tmpPath);
-      return false;
+    if (fsRenameSupport.get(fs) === undefined) {
+      const probePath = `${statePath}.probe.${makeLockToken()}.tmp`;
+      try {
+        await fs.rename(probePath, probePath);
+        fsRenameSupport.set(fs, true);
+      } catch (error) {
+        fsRenameSupport.set(fs, !isMissingApiCallError(error, "rename"));
+      }
+    }
+    if (fsRenameSupport.get(fs) !== false) {
+      let wroteTmp = false;
+      try {
+        await fs.write(tmpPath, payload);
+        wroteTmp = true;
+        await fs.rename(tmpPath, statePath);
+        return true;
+      } catch (error) {
+        await safeRemove(fs, tmpPath);
+        if (wroteTmp && isMissingApiCallError(error, "rename")) {
+          fsRenameSupport.set(fs, false);
+        } else {
+          return false;
+        }
+      }
     }
   }
   try {

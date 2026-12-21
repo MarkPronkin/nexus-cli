@@ -63,10 +63,18 @@ function readBoundedStdin() {
   });
 }
 
-function writeJsonAndExit(obj) {
+function writeBlockAndExit(reason) {
+  const output = {
+    decision: "block",
+    reason,
+    hookSpecificOutput: {
+      hookEventName: "UserPromptSubmit",
+      suppressOriginalPrompt: true,
+    },
+  };
   return new Promise((resolve) => {
     try {
-      process.stdout.write(`${JSON.stringify(obj)}\n`, () => {
+      process.stdout.write(`${JSON.stringify(output)}\n`, () => {
         resolve();
         process.exit(0);
       });
@@ -83,7 +91,7 @@ async function main() {
   if (!raw.trim()) return;
   if (truncated) {
     if (RATE_PREFIX_RE.test(raw)) {
-      await writeJsonAndExit({ decision: "block", reason: "Rating prompt is too large." });
+      await writeBlockAndExit("Rating prompt is too large.");
     }
     return;
   }
@@ -104,13 +112,10 @@ async function main() {
     const settingsPath = settingsPathFromArgv(process.argv.slice(2));
     const result = await executeClaudeRateHook(payload, { home, settingsPath, env: process.env });
     if (result) {
-      await writeJsonAndExit(result);
+      await writeBlockAndExit(result.reason);
     }
   } catch {
-    await writeJsonAndExit({
-      decision: "block",
-      reason: "Could not send rating right now — please try /rate again.",
-    });
+    await writeBlockAndExit("Could not send rating right now — please try /rate again.");
   }
 }
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -100,6 +100,14 @@ function parsePathEntries(env, platform) {
   return { pathKey, delimiter, entries, explicitEmptyPosixPath };
 }
 
+function hasPosixParentComponent(file, platform) {
+  return platform !== "win32" && file.split("/").includes("..");
+}
+
+function realPiPath(file, platform) {
+  return hasPosixParentComponent(file, platform) ? realpathSync.native(file) : realpathSync(file);
+}
+
 function resolvePiExecutable({ env, platform, root, home, cwd }) {
   const { delimiter, entries, explicitEmptyPosixPath } = parsePathEntries(env, platform);
   // On Windows, cmd.exe searches the current directory before PATH, so a
@@ -107,31 +115,43 @@ function resolvePiExecutable({ env, platform, root, home, cwd }) {
   if (platform === "win32" && cwd) {
     const localCandidate = findCommand("pi", { env: { ...env, PATH: cwd }, platform });
     if (localCandidate) {
-      return "";
+      return { bin: "", rejectedLocation: "the current directory" };
     }
   }
   for (const entry of entries) {
     const isAbsolute = isAbsoluteEntry(entry, platform);
+    if (hasPosixParentComponent(entry, platform)) {
+      // Let the filesystem resolve parent components; lexical normalization can change the PATH winner.
+      const candidate = `${!isAbsolute && cwd ? `${cwd}/` : ""}${entry}/pi`;
+      try {
+        if (!statSync(candidate).isFile()) continue;
+        accessSync(candidate, constants.X_OK);
+      } catch {
+        continue;
+      }
+      return isAbsolute ? { bin: candidate } : { bin: "", rejectedLocation: "a relative PATH entry" };
+    }
     const searchEntry = !isAbsolute && cwd ? path.resolve(cwd, entry) : entry;
     const candidate = findCommand("pi", { env: { ...env, PATH: searchEntry }, platform });
     if (!candidate) continue;
     // Never skip a relative PATH winner to approve a later absolute Pi.
     if (!isAbsolute) {
-      return "";
+      return { bin: "", rejectedLocation: "a relative PATH entry" };
     }
-    return candidate;
+    return { bin: candidate };
   }
   // On POSIX, an explicitly empty PATH (`PATH=""`) searches only the current
   // directory and must never fall back to global install directories.
   if (explicitEmptyPosixPath) {
-    return "";
+    return { bin: "" };
   }
   const fallback = commandFallbackDirs(home, { env, platform, root })
     .filter((entry) => isAbsoluteEntry(entry, platform))
     .join(delimiter);
-  return fallback
+  const bin = fallback
     ? findCommand("pi", { env: { ...env, PATH: fallback }, platform })
     : "";
+  return { bin };
 }
 
 function isInsidePathCaseInsensitive(candidatePath, parentDir) {
@@ -521,7 +541,7 @@ function managedPiPackageDir(bin, realBin, { platform, cwd, env, home, onManaged
     const readMetadata = (file, limit) => realpathSync(file) === file && trusted(file)
       ? readSmallRegularFile(file, limit)?.toString("utf8")
       : undefined;
-    const binDir = realpathSync(path.dirname(bin));
+    const binDir = realPiPath(path.dirname(bin), platform);
     const relBinDir = path.relative(effectiveHome, path.dirname(bin));
     const install = path.join(agent, "install");
     if (path.resolve(realHome, relBinDir) !== binDir || !isInsideDirectory(binDir, realHome)) return null;
@@ -592,25 +612,88 @@ function managedPiPackageDir(bin, realBin, { platform, cwd, env, home, onManaged
   }
 }
 
+const DISTRO_PI_LAUNCHER = '#!/bin/sh\nexport PI_SKIP_VERSION_CHECK=1\nexec /usr/lib/pi-coding-agent/pi "$@"\n';
+const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+
+export function acceptsDistroPiMetadata({ protectedPaths, launcher, nativeTarget, packageName }) {
+  return protectedPaths === true && launcher === DISTRO_PI_LAUNCHER && nativeTarget === true
+    && packageName === "@earendil-works/pi-coding-agent";
+}
+
+function isProtectedSystemEntry(file, kind, executable = false) {
+  const info = lstatSync(file);
+  return info.uid === 0 && (info.mode & 0o022) === 0
+    && (kind === "directory" ? info.isDirectory() : info.isFile())
+    && (!executable || (info.mode & 0o111) === 0o111);
+}
+
+function isElfExecutable(file) {
+  const header = Buffer.alloc(ELF_MAGIC.length);
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    return readSync(fd, header, 0, header.length, 0) === header.length && header.equals(ELF_MAGIC);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function distroPiPackageDir(bin, root) {
+  const usr = path.join(root, "usr");
+  const binDir = path.join(usr, "bin");
+  const lib = path.join(usr, "lib");
+  const pkgDir = path.join(lib, "pi-coding-agent");
+  const pkgPath = path.join(pkgDir, "package.json");
+  const target = path.join(pkgDir, "pi");
+  const launcherPath = path.join(binDir, "pi");
+  const alias = path.join(root, "bin");
+  if (bin !== launcherPath && bin !== path.join(alias, "pi")) return null;
+  try {
+    const protectedPaths = realpathSync(root) === root
+      && [root, usr, binDir, lib, pkgDir].every((dir) => isProtectedSystemEntry(dir, "directory"))
+      && isProtectedSystemEntry(launcherPath, "file", true)
+      && isProtectedSystemEntry(target, "file", true)
+      && isProtectedSystemEntry(pkgPath, "file");
+    if (!protectedPaths) return null;
+    if (bin !== launcherPath) {
+      const link = lstatSync(alias);
+      if (!link.isSymbolicLink() || link.uid !== 0) return null;
+      const destination = readlinkSync(alias);
+      if (destination !== "usr/bin" && destination !== binDir) return null;
+    }
+    const launcher = readSmallRegularFile(launcherPath, DISTRO_PI_LAUNCHER.length)?.toString("utf8");
+    const pkg = JSON.parse(readSmallRegularFile(pkgPath, MAX_PACKAGE_JSON_BYTES)?.toString("utf8") ?? "null");
+    return acceptsDistroPiMetadata({ protectedPaths, launcher, nativeTarget: isElfExecutable(target), packageName: pkg?.name })
+      ? pkgDir : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Locate the `@earendil-works/pi-coding-agent` or `@mariozechner/pi-coding-agent`
  * package directory that owns `bin` (via symlink resolution or Windows npm shim layout).
  * When `verifyEntrypoint` is true, requires a standard `node_modules/<scope>/pi-coding-agent`
  * install outside `cwd` (and its enclosing git workspace) whose declared `bin.pi`
  * entrypoint matches `bin` and whose metadata path is trusted on the host OS.
+ * The recognized root-owned Linux distro launcher instead uses its fixed system
+ * layout to verify the native entrypoint and package metadata.
  * @param {string} bin
  * @param {string} [platform]
- * @param {{ verifyEntrypoint?: boolean, cwd?: string, env?: NodeJS.ProcessEnv, home?: string, onManagedWorkspace?: (root: string) => void }} [options]
+ * @param {{ verifyEntrypoint?: boolean, cwd?: string, env?: NodeJS.ProcessEnv, home?: string, root?: string, onManagedWorkspace?: (root: string) => void }} [options]
  */
 export function piPackageDirForBinary(
   bin,
   platform = process.platform,
-  { verifyEntrypoint = false, cwd = "", env = process.env, home = "", onManagedWorkspace } = {},
+  { verifyEntrypoint = false, cwd = "", env = process.env, home = "", root = "/", onManagedWorkspace } = {},
 ) {
+  if (platform === "linux") {
+    const distroPackage = distroPiPackageDir(bin, root);
+    if (distroPackage) return distroPackage;
+  }
   let realBin = "";
   let current = "";
   try {
-    realBin = realpathSync(bin);
+    realBin = realPiPath(bin, platform);
     current = path.dirname(realBin);
   } catch {
     current = "";
@@ -690,6 +773,7 @@ export function currentDirOrNull() {
 /**
  * The `pi` that would run: the PATH winner (or a standard fallback dir when
  * PATH has none), or "" when the winner is relative or PATH is explicitly empty.
+ * Absolute POSIX entries containing `..` keep their spelling for filesystem lookup.
  * @param {{ env?: NodeJS.ProcessEnv, platform?: string, root?: string, home?: string, cwd?: string }} [options]
  */
 export function resolvedPiBinary({
@@ -701,7 +785,7 @@ export function resolvedPiBinary({
 } = {}) {
   // Without a working directory the project-local checks can't run: no Pi.
   if (cwd === null) return "";
-  return resolvePiExecutable({ env, platform, root, home, cwd });
+  return resolvePiExecutable({ env, platform, root, home, cwd }).bin;
 }
 
 export function installedPiPackageDir({
@@ -713,8 +797,8 @@ export function installedPiPackageDir({
   onManagedWorkspace,
 } = {}) {
   if (cwd === null) return null;
-  const bin = resolvePiExecutable({ env, platform, root, home, cwd });
-  return bin ? piPackageDirForBinary(bin, platform, { verifyEntrypoint: true, cwd, env, home, onManagedWorkspace }) : null;
+  const { bin } = resolvePiExecutable({ env, platform, root, home, cwd });
+  return bin ? piPackageDirForBinary(bin, platform, { verifyEntrypoint: true, cwd, env, home, root, onManagedWorkspace }) : null;
 }
 
 /**
@@ -722,6 +806,8 @@ export function installedPiPackageDir({
  * fallback dirs when `PATH` has no `pi`), or "" when it cannot be read, when
  * the winning `PATH` entry is relative, or when the package lives inside `cwd`
  * or its enclosing git workspace.
+ * Absolute POSIX entries containing `..` are resolved by the filesystem before
+ * checking package metadata; the Linux distro resolver still requires a system path.
  * Pure filesystem metadata lookup: reads the resolved binary's owning
  * `package.json` and never executes `pi` (failing closed when package metadata
  * is unavailable).
@@ -760,8 +846,8 @@ function managedPiLauncherIsShadowed({ env, platform, root, home, cwd }) {
     const launcher = path.join(home, ".pi", "agent", "bin", "pi");
     if (!statSync(launcher).isFile()) return false;
     accessSync(launcher, constants.X_OK);
-    const found = resolvePiExecutable({ env, platform, root, home, cwd });
-    return !found || realpathSync(found) !== realpathSync(launcher);
+    const { bin: found } = resolvePiExecutable({ env, platform, root, home, cwd });
+    return !found || realPiPath(found, platform) !== realpathSync(launcher);
   } catch {
     return false;
   }
@@ -814,6 +900,17 @@ export function piProjectTrustIssue({
       + `Run \`${retryCommand}\` from a terminal where \`pi\` works.`;
   }
   if (!installed) {
+    const lookup = version === undefined && cwd !== null ? resolvePiExecutable({ env, platform, root, home, cwd }) : null;
+    if (lookup?.rejectedLocation) {
+      return `Could not determine the installed Pi version. Nexus found \`pi\` through ${lookup.rejectedLocation} but cannot trust it. `
+        + `Run \`${retryCommand}\` where a verified global Pi is found first on an absolute PATH entry.`;
+    }
+    if (lookup?.bin) {
+      return "Could not determine the installed Pi version. Nexus found `pi` but could not verify its installation. "
+        + `Nexus requires a verifiable Pi ${PI_PROJECT_TRUST_MIN_VERSION} or newer before storing a credential in Pi. `
+        + `Make sure a verified Pi comes first on PATH. Install or upgrade Pi globally (\`${PI_UPGRADE_COMMAND}\`) if needed, `
+        + `then run \`${retryCommand}\` again.`;
+    }
     return "Could not determine the installed Pi version. Nexus requires Pi "
       + `${PI_PROJECT_TRUST_MIN_VERSION} or newer (with per-project trust gating) before storing `
       + `a credential in Pi. Install or upgrade Pi (\`${PI_UPGRADE_COMMAND}\`) so \`pi\` is on `

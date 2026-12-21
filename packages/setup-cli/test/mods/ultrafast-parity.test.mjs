@@ -6,12 +6,14 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import process from "node:process";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { FIREWORKS_GATEWAY_URL as CLI_GATEWAY_URL } from "../../lib/fireworks/models.mjs";
 import { isAutoModelId } from "../../lib/fireworks/model-id.mjs";
 import { AUTO_INSTANT_MODEL_ID, AUTO_MODEL_ID, KNOWN_AUTO_MODEL_IDS, NEXUS_AUTO_MODEL_ID, NON_GATEWAY_AUTO_IDS } from "../../lib/fireworks/model-specs.mjs";
+import { harnessCommandEnv, resolveHarnessCommand } from "../../lib/harness/detect.mjs";
 import { claudeFireworksKeyFrom, isNexusApiKeyHelper } from "../../lib/harnesses/claude/core.mjs";
 import {
   ULTRAFAST_BOOST_FILE,
@@ -29,10 +31,17 @@ import { GLOBAL_CONFIG_MAX_BYTES } from "../../lib/config/global-config.mjs";
 import * as cliFeedback from "../../lib/ratings/feedback-mode.mjs";
 import { feedbackStateLockPath, feedbackStatePath } from "../../lib/ratings/feedback-store.mjs";
 import { RATE_COMMAND_MARKER as CLI_RATE_COMMAND_MARKER, hasNexusRateHook as cliHasNexusRateHook, withClaudeRateHook } from "../../lib/harnesses/claude/rate-hook.mjs";
+import { CLAUDE_CODE_MODS_MIN_VERSION } from "../../lib/harnesses/claude/mods.mjs";
+import { compareVersions } from "../../lib/system/release-notes.mjs";
 import { normalizeSignalsGatewayUrl } from "../../lib/ratings/rate-core.mjs";
 import * as modFeedback from "../../mods/ultrafast-fireworks/hooks/feedback.mjs";
+import { isolatedProfileEnv, withTempHome } from "../helpers.mjs";
+import { MAX_MOD_VALIDATE_REPORT_BYTES, checkModValidateReport, runBoundedCommand } from "./validate-report.mjs";
 
-const REGISTER = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../mods/ultrafast-fireworks/hooks/register.tsx");
+const MOD_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../mods/ultrafast-fireworks");
+const REGISTER = path.join(MOD_DIR, "hooks/register.tsx");
+const FEEDBACK_HOOKS = path.join(MOD_DIR, "hooks/feedback-hooks.mjs");
+const FEEDBACK = path.join(MOD_DIR, "hooks/feedback.mjs");
 
 describe("the banner mod's copies of CLI rules", () => {
   it("treats a boost record as stale at the same age as the status line", () => {
@@ -864,5 +873,267 @@ describe("the banner mod's copies of CLI rules", () => {
       assert.deepEqual(modRes, cliRes, `tip: ${label}`);
       assert.equal(cliRes.reason, expectedReason, `tip reason: ${label}`);
     }
+  });
+});
+
+function stripJsComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:\\])\/\/[^\n]*/g, "$1");
+}
+
+function findStaticScannerViolations(source) {
+  const code = stripJsComments(source);
+  const violations = [];
+
+  if (/\$\?\.|\$\[|\$\.[A-Za-z_]\w*\?\.|\(\s*\$\.[A-Za-z_]\w*[^)]*\)\?\./.test(code)) {
+    violations.push("optional chaining or computed access on $ or $.noun");
+  }
+  if (/\btypeof\s+\(*\$(?:\b|\.)/.test(code)) {
+    violations.push("typeof probe on $ or $.noun");
+  }
+
+  const localHelpers = new Set(["read", "update"]);
+  for (const match of code.matchAll(/(?:^|\n)\s*(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(\s*\$(?:\s*[:,)])/g)) {
+    localHelpers.add(match[1]);
+  }
+  for (const match of code.matchAll(/([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\(/g)) {
+    const callee = match[1];
+    const matchStart = match.index ?? 0;
+    const openIdx = matchStart + match[0].length - 1;
+    if (callee === "async") continue;
+    if (/\bfunction\s+$/.test(code.slice(Math.max(0, matchStart - 16), matchStart))) continue;
+    let depth = 0;
+    let closeIdx = -1;
+    const topArgs = [];
+    let argStart = openIdx + 1;
+    for (let i = openIdx + 1; i < code.length; i += 1) {
+      const ch = code[i];
+      if (ch === "(" || ch === "{" || ch === "[") depth += 1;
+      else if (ch === ")" || ch === "}" || ch === "]") {
+        if (depth === 0 && ch === ")") {
+          topArgs.push(code.slice(argStart, i).trim());
+          closeIdx = i;
+          break;
+        }
+        depth -= 1;
+      } else if (ch === "," && depth === 0) {
+        topArgs.push(code.slice(argStart, i).trim());
+        argStart = i + 1;
+      }
+    }
+    if (closeIdx < 0 || /^\s*=>/.test(code.slice(closeIdx + 1))) continue;
+    if (topArgs.some((part) => part === "$" || part === "...$") && !localHelpers.has(callee)) {
+      violations.push(`passes $ to non-local callee ${callee}(...)`);
+    }
+  }
+
+  for (const match of code.matchAll(/\$\.env\.get\s*\(([^)]*)\)/g)) {
+    const arg = match[1].trim();
+    if (!/^(['"])[A-Z0-9_]+\1$/.test(arg)) {
+      violations.push(`non-literal $.env.get(${arg})`);
+    }
+  }
+  for (const match of code.matchAll(/\$\.settings\.read\s*\(([^)]*)\)/g)) {
+    const arg = match[1].trim();
+    if (!/^\{\s*source:\s*(['"])(user|project|local)\1\s*\}$/.test(arg)) {
+      violations.push(`non-literal $.settings.read(${arg})`);
+    }
+  }
+
+  return violations;
+}
+
+function extractBracedBlock(source, openBraceIdx) {
+  let depth = 0;
+  for (let i = openBraceIdx; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(openBraceIdx + 1, i);
+    }
+  }
+  return "";
+}
+
+function extractTopLevelKeys(objectBody) {
+  const keys = new Map();
+  let depth = 0;
+  let i = 0;
+  while (i < objectBody.length) {
+    const ch = objectBody[i];
+    if (ch === "{" || ch === "(" || ch === "[") {
+      depth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}" || ch === ")" || ch === "]") {
+      depth -= 1;
+      i += 1;
+      continue;
+    }
+    if (depth === 0) {
+      const rest = objectBody.slice(i);
+      const keyMatch = /^([A-Za-z_]\w*)\s*:/.exec(rest);
+      if (keyMatch && (i === 0 || /[\s,{]/.test(objectBody[i - 1]))) {
+        const key = keyMatch[1];
+        let valStart = i + keyMatch[0].length;
+        while (valStart < objectBody.length && /\s/.test(objectBody[valStart])) valStart += 1;
+        if (objectBody[valStart] === "{") {
+          const nested = extractBracedBlock(objectBody, valStart);
+          keys.set(key, extractTopLevelKeys(nested));
+          i = valStart + nested.length + 2;
+          continue;
+        }
+        keys.set(key, null);
+        i = valStart;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return keys;
+}
+
+function findMissingFeedbackHostCapabilities(registerSource, feedbackHooksSource, feedbackSource) {
+  const regCode = stripJsComments(registerSource);
+  const hooksCode = stripJsComments(feedbackHooksSource);
+  const feedbackCode = stripJsComments(feedbackSource);
+  const fnMatch = /\bfunction\s+feedbackHost\s*\([^)]*\)[^{]*\{/.exec(regCode);
+  if (!fnMatch) return ["feedbackHost function not found in register.tsx"];
+  const fnBody = extractBracedBlock(regCode, fnMatch.index + fnMatch[0].length - 1);
+  const returnIdx = fnBody.indexOf("return");
+  const openBrace = returnIdx >= 0 ? fnBody.indexOf("{", returnIdx) : -1;
+  if (openBrace < 0) return ["feedbackHost does not return an object literal"];
+  const provided = extractTopLevelKeys(extractBracedBlock(fnBody, openBrace));
+
+  const required = new Set();
+  for (const match of hooksCode.matchAll(/\bhost\.([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?/g)) {
+    const [, first, second] = match;
+    if (second) required.add(`${first}.${second}`);
+    else required.add(first);
+  }
+  for (const match of feedbackCode.matchAll(/\bfs\??\.([A-Za-z_]\w*)\b/g)) {
+    required.add(`fs.${match[1]}`);
+  }
+
+  const missing = [];
+  for (const cap of [...required].sort()) {
+    const [top, nested] = cap.split(".");
+    if (!provided.has(top)) {
+      missing.push(cap);
+    } else if (nested) {
+      const group = provided.get(top);
+      if (!(group instanceof Map) || !group.has(nested)) {
+        missing.push(cap);
+      }
+    }
+  }
+  return missing;
+}
+
+const VALIDATE_PASSTHROUGH_ENV = [
+  "PATH",
+  "Path",
+  "PATHEXT",
+  "SystemRoot",
+  "ComSpec",
+  "WINDIR",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "TERM",
+  "LANG",
+  "LC_ALL",
+];
+
+function cleanValidateEnv(home) {
+  const base = {};
+  for (const key of VALIDATE_PASSTHROUGH_ENV) {
+    if (process.env[key] !== undefined) base[key] = process.env[key];
+  }
+  return { ...base, ...isolatedProfileEnv(home) };
+}
+
+describe("the banner mod's Claude Code static-scanner contract", () => {
+  it("obeys Claude Code's $ capability scanner rules in register.tsx", () => {
+    const source = readFileSync(REGISTER, "utf8");
+    assert.deepEqual(findStaticScannerViolations(source), []);
+
+    assert.ok(findStaticScannerViolations("await feedback.onSessionStart($)").length > 0);
+    assert.ok(findStaticScannerViolations("feedback.onAbovePromptRender($, { bannerShowing: Boolean(frame) })").length > 0);
+    assert.ok(findStaticScannerViolations("typeof ($.session as { model?: unknown })?.model === 'function'").length > 0);
+    assert.ok(findStaticScannerViolations("const x = await $.env.get(name)").length > 0);
+    assert.ok(findStaticScannerViolations("const s = await $.settings.read(query)").length > 0);
+  });
+
+  it("pins every host capability used by feedback-hooks.mjs and feedback.mjs to register.tsx's feedbackHost", () => {
+    const registerSource = readFileSync(REGISTER, "utf8");
+    const hooksSource = readFileSync(FEEDBACK_HOOKS, "utf8");
+    const feedbackSource = readFileSync(FEEDBACK, "utf8");
+    assert.deepEqual(findMissingFeedbackHostCapabilities(registerSource, hooksSource, feedbackSource), []);
+    assert.match(registerSource, /on\(\s*['"]ui\.render['"]\s*,\s*\{\s*component:\s*['"]AbovePrompt['"]\s*\}/);
+    assert.match(registerSource, /onAbovePromptRender\(\s*feedbackHost\(\$\)/);
+    assert.match(registerSource, /handleAction\(\s*feedbackHost\(\$\)/);
+    assert.match(registerSource, /on\(\s*['"]ui\.render['"]\s*,\s*\{\s*component:\s*['"]PromptHint['"]\s*\}/);
+    assert.match(registerSource, /onPromptHintRender\(\s*\{\s*readHint:\s*\(\)\s*=>\s*read\(\$,\s*feedbackHint\)\s*\}/);
+
+    assert.ok(
+      findMissingFeedbackHostCapabilities(
+        registerSource.replace(/readSessionModel:[^\n]+\n/, ""),
+        hooksSource,
+        feedbackSource,
+      ).includes("readSessionModel"),
+    );
+    assert.ok(
+      findMissingFeedbackHostCapabilities(
+        registerSource.replace(/readHint:[^\n]+\n/, ""),
+        hooksSource,
+        feedbackSource,
+      ).includes("readHint"),
+    );
+    assert.ok(
+      findMissingFeedbackHostCapabilities(
+        registerSource,
+        hooksSource,
+        `${feedbackSource}\nawait fs.list(dir);\n`,
+      ).includes("fs.list"),
+    );
+  });
+
+  it("passes `claude plugin validate` with zero errors or register.tsx TS warnings", async (t) => {
+    await withTempHome("mod-claude-validate", async (home) => {
+      const profileEnv = cleanValidateEnv(home);
+      const bin = resolveHarnessCommand("claude", home, { env: profileEnv });
+      if (!bin) {
+        t.skip("claude CLI not available on PATH");
+        return;
+      }
+      const env = harnessCommandEnv(bin, profileEnv);
+      const runOpts = {
+        env,
+        timeoutMs: 18_000,
+        killAfterMs: 2_000,
+        maxBytes: MAX_MOD_VALIDATE_REPORT_BYTES,
+      };
+      const ver = await runBoundedCommand(bin, ["--version"], runOpts);
+      if (ver.error || ver.timedOut || ver.status !== 0) {
+        t.skip("claude CLI not executable");
+        return;
+      }
+      const version = /(\d+\.\d+\.\d+)/.exec(`${ver.stdout.toString("utf8")}\n${ver.stderr}`)?.[1] ?? "";
+      if (!version || compareVersions(version, CLAUDE_CODE_MODS_MIN_VERSION) < 0) {
+        t.skip(`claude ${version || "unknown"} is older than ${CLAUDE_CODE_MODS_MIN_VERSION}`);
+        return;
+      }
+      const res = await runBoundedCommand(bin, ["plugin", "validate", "--json", MOD_DIR], runOpts);
+      assert.equal(res.error, undefined);
+      assert.equal(res.timedOut, false, "claude plugin validate timed out");
+      assert.equal(res.stdoutOverflow, false, "claude plugin validate exceeded report byte limit");
+      assert.equal(res.status, 0, `claude plugin validate failed:\n${res.stdout.toString("utf8")}\n${res.stderr}`);
+      const report = JSON.parse(res.stdout.toString("utf8"));
+      assert.deepEqual(checkModValidateReport(report), []);
+    });
   });
 });

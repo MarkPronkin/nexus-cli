@@ -28,6 +28,10 @@ import {
   MODEL_COL,
   money,
 } from "../../../../lib/harnesses/claude/usage/meter-layout.mjs";
+import {
+  getServerlessCatalogSnapshot,
+  setServerlessCatalogSnapshot,
+} from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
 
 /** Render `entries` (raw JSONL records) through the meter and return the frame. */
 async function render(entries, { columns = 130, readPeers, agentLabel = "Main" } = {}) {
@@ -613,6 +617,110 @@ describe("live meter billing accuracy", () => {
       assert.doesNotMatch(text, /OLD SESSION/, "old turns must not linger");
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("unpriced calls of a priced model", () => {
+  it("shows n/a and lists the model when a later call of a priced model has no rate", async () => {
+    // The long tier has no readable rate: short calls price, long ones don't.
+    setListPriceCacheRates({
+      google: {
+        "example-google-model": {
+          label: "Example Google Model",
+          input: 3,
+          output: 15,
+          cacheRead: 0.15,
+          cacheWrite5m: 3,
+          cacheWrite1h: 3,
+          source: "https://models.dev",
+          long: { unpriced: true, threshold: 200_000 },
+        },
+      },
+    });
+    try {
+      const frame = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 1_000, output_tokens: 100 }, "example-google-model"),
+        assistant("msg_2", { input_tokens: 300_000, output_tokens: 100 }, "example-google-model"),
+      ]);
+      assert.match(frame, /TOTAL COST\s+n\/a/);
+      assert.match(frame, /unpriced \(excluded\):[^\n]*example-google-model/);
+      assert.equal(frame.match(/^\s*●\s+Example Google Model\b/gm)?.length, 1);
+      assert.doesNotMatch(frame, /^\s*●\s+example-google-model\b/m);
+      assert.doesNotMatch(frame, /Examp\+examp/i);
+      // An unpriced record that a richer, priced record of the same call
+      // replaces leaves nothing unpriced behind.
+      const healed = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 250_000 }, "example-google-model"),
+        assistant("msg_1", { input_tokens: 150_000, output_tokens: 200_000 }, "example-google-model"),
+      ]);
+      assert.doesNotMatch(healed, /TOTAL COST\s+n\/a/);
+      assert.doesNotMatch(healed, /unpriced \(excluded\)/);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("caps pending request metadata per turn", () => {
+    const prev = getServerlessCatalogSnapshot();
+    const prevFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    setServerlessCatalogSnapshot({
+      planTier: "PRO", planState: "ACTIVE", pricingById: new Map(), routerBaseModelById: new Map(),
+    });
+    try {
+      const base = "deepseek-v4p1-flash-1017";
+      const pin = `accounts/fireworks/routers/${base}-ultrafast`;
+      const meter = new Dashboard("/example.jsonl", new ModelIndex());
+      meter.feed({ type: "user", message: { content: "go" } });
+      for (let i = 0; i < 1500; i += 1) {
+        meter.feed({ type: "assistant", requestedModel: pin, message: { id: `m${i}`, model: base } });
+      }
+      assert.equal(meter.cur.pendingRequests.size, 1024);
+      meter.feed({ type: "assistant", message: { id: "m0", model: base, usage: { input_tokens: 1_000_000 } } });
+      assert.equal(meter.cur.tally.cost, 0.30);
+      meter.feed({ type: "assistant", message: { id: "m1499", model: base, usage: { input_tokens: 1_000_000 } } });
+      assert.equal(meter.cur.tally.cost, 1.50);
+    } finally {
+      setServerlessCatalogSnapshot(prev);
+      if (prevFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevFlag;
+    }
+  });
+
+  it("keeps model badge and footer row order when revising a call in place", () => {
+    const prev = getServerlessCatalogSnapshot();
+    setServerlessCatalogSnapshot(null);
+    try {
+      const meter = new Dashboard("/example.jsonl", new ModelIndex());
+      meter.feed({ type: "user", message: { content: "go" } });
+      meter.feed({ type: "assistant", message: { id: "first", model: "glm-5p2", usage: { input_tokens: 10, output_tokens: 5 } } });
+      meter.feed({ type: "assistant", message: { id: "second", model: "deepseek-v4p1-flash-1017", usage: { input_tokens: 10, output_tokens: 5 } } });
+      const beforeModels = [...meter.cur.models];
+      const beforeTotals = [...meter.totals.keys()];
+      meter.feed({ type: "assistant", message: { id: "first", model: "glm-5p2", usage: { input_tokens: 100, output_tokens: 50 } } });
+      assert.deepEqual(meter.cur.models, beforeModels);
+      assert.deepEqual([...meter.totals.keys()], beforeTotals);
+    } finally {
+      setServerlessCatalogSnapshot(prev);
+    }
+  });
+
+  it("matches turn and footer costs when revising a call at a rounding boundary", () => {
+    const prev = getServerlessCatalogSnapshot();
+    setServerlessCatalogSnapshot(null);
+    try {
+      const meter = new Dashboard("/example.jsonl", new ModelIndex());
+      meter.feed({ type: "user", message: { content: "go" } });
+      meter.feed({ type: "assistant", message: { id: "c1", model: "deepseek-v4p1-flash-1017", usage: { input_tokens: 1000, output_tokens: 1 } } });
+      meter.feed({ type: "assistant", message: { id: "c1", model: "deepseek-v4p1-flash-1017", usage: { input_tokens: 1000, output_tokens: 125 } } });
+      const footerCost = [...meter.totals.values()][0].cost;
+      assert.equal(footerCost, meter.cur.tally.cost);
+      assert.equal(money(footerCost), money(meter.cur.tally.cost));
+    } finally {
+      setServerlessCatalogSnapshot(prev);
     }
   });
 });

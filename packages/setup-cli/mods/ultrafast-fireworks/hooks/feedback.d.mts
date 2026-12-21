@@ -227,6 +227,7 @@ export function withModFeedbackStateLock<T>(
   },
   fn: () => Promise<T>,
 ): Promise<{ ok: boolean; acquired: boolean; value?: T }>;
+export function markFsRenameSupported(fs: ModFs | null | undefined, supported: boolean): void;
 export function persistModFeedbackRated(input?: {
   fs?: ModFs;
   home?: string;

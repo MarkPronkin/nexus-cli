@@ -14,8 +14,8 @@ import {
   isCountableFeedbackTurn,
   isFeedbackBannerSuppressed,
   isFeedbackSilencedByEnv,
-  isModFsNotFoundError,
   isNexusRateCommandActive,
+  markFsRenameSupported,
   newFeedbackLifecycle,
   newFeedbackSession,
   persistModFeedbackRated,
@@ -28,63 +28,38 @@ import {
   submitFeedbackRating,
 } from './feedback.mjs'
 import { FIREWORKS_GATEWAY_URL, MOCK_API_KEY, mockOrigin } from './rewards.mjs'
+import { isMissingApiCallError } from './session.mjs'
 
-function modFs($) {
-  const fs = {
-    read: path => $.fs.read(path),
-    write: (path, data, options) => (
-      options?.ifVersion !== undefined
-        ? $.fs.write(path, data, { ifVersion: options.ifVersion })
-        : $.fs.write(path, data)
-    ),
+function safeAsync(fn, fallback) {
+  try {
+    return Promise.resolve(fn()).catch(() => fallback)
+  } catch {
+    return Promise.resolve(fallback)
   }
-  if (typeof $.fs?.stat === 'function') {
-    fs.stat = path => $.fs.stat(path).catch(error => (isModFsNotFoundError(error) ? null : Promise.reject(error)))
-  }
-  if (typeof $.fs?.rename === 'function') {
-    fs.rename = (from, to) => $.fs.rename(from, to)
-  }
-  if (typeof $.fs?.remove === 'function') {
-    fs.remove = (path, options) => (
-      options?.ifVersion !== undefined
-        ? $.fs.remove(path, { ifVersion: options.ifVersion })
-        : $.fs.remove(path)
-    )
-  }
-  if (typeof $.fs?.exists === 'function') {
-    fs.exists = path => $.fs.exists(path)
-  }
-  return fs
 }
 
-function sleepWithClock($, ms) {
+function sleepWithClock(host, ms) {
   return new Promise(resolve => {
     try {
-      $.clock.after(ms, resolve)
+      host.clock.after(ms, resolve)
     } catch {
       resolve()
     }
   })
 }
 
-async function readSessionId($) {
+async function readSessionId(host) {
   try {
-    return String((await $.session.id()) ?? '').trim()
+    return String((await host.session.id()) ?? '').trim()
   } catch {
     return ''
   }
 }
 
 export function createFeedbackHooks({
-  read,
-  update,
-  feedbackHint,
-  feedbackPrompt,
-  readSessionModel,
-  userKey,
   isBannerTimerActive = () => false,
   random = Math.random,
-}) {
+} = {}) {
   const state = {
     feedback: newFeedbackSession(random),
     lifecycle: newFeedbackLifecycle(),
@@ -97,6 +72,33 @@ export function createFeedbackHooks({
     pendingCommit: null,
     watchStartedAt: 0,
   }
+  let fsRenameSupport = null
+
+  function feedbackFs(host) {
+    const fs = host.fs
+    if (!fs || typeof fs !== 'object') return fs
+    if (fsRenameSupport === false) {
+      return { ...fs, rename: undefined }
+    }
+    if (fsRenameSupport === true) {
+      markFsRenameSupported(fs, true)
+      return fs
+    }
+    if (typeof fs.rename !== 'function') return fs
+    return {
+      ...fs,
+      async rename(from, to) {
+        try {
+          const result = await fs.rename(from, to)
+          fsRenameSupport = true
+          return result
+        } catch (error) {
+          fsRenameSupport = !isMissingApiCallError(error, 'rename')
+          throw error
+        }
+      },
+    }
+  }
 
   function stopTimers() {
     state.watch?.cancel()
@@ -108,48 +110,47 @@ export function createFeedbackHooks({
     state.watchStartedAt = 0
   }
 
-  async function clearBanner($) {
+  async function clearBanner(host) {
     stopTimers()
     state.lifecycle.activePromptId = 0
     state.lifecycle.renderedPromptId = 0
     try {
-      if (await read($, feedbackPrompt)) {
-        await update($, feedbackPrompt, () => null)
+      if (await host.readPrompt()) {
+        await host.writePrompt(null)
       }
     } catch {}
   }
 
-  async function setHint($, nextHint) {
+  async function setHint(host, nextHint) {
     try {
-      if ((await read($, feedbackHint)) !== nextHint) {
-        await update($, feedbackHint, () => nextHint)
+      if ((await host.readHint()) !== nextHint) {
+        await host.writeHint(nextHint)
       }
     } catch {}
   }
 
-  async function resolveEligibility($) {
-    if ((await $.env.get('NEXUS_TEST')) === '1') return null
-    const entrypoint = await $.env.get('CLAUDE_CODE_ENTRYPOINT')
+  async function resolveEligibility(host) {
+    if ((await host.env.nexusTest()) === '1') return null
+    const entrypoint = await host.env.entrypoint()
     if (!showsFeedbackPrompt(entrypoint)) return null
     const env = {
-      NEXUS_RATINGS: await $.env.get('NEXUS_RATINGS'),
-      NEXUS_RATE_REMINDER: await $.env.get('NEXUS_RATE_REMINDER'),
-      NEXUS_FEEDBACK_COOLDOWN_MIN: await $.env.get('NEXUS_FEEDBACK_COOLDOWN_MIN'),
-      ANTHROPIC_MODEL: await $.env.get('ANTHROPIC_MODEL'),
+      NEXUS_RATINGS: await host.env.ratings(),
+      NEXUS_RATE_REMINDER: await host.env.rateReminder(),
+      NEXUS_FEEDBACK_COOLDOWN_MIN: await host.env.cooldownMin(),
+      ANTHROPIC_MODEL: await host.env.anthropicModel(),
     }
     if (isFeedbackSilencedByEnv(env)) return null
-    const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
+    const home = (await host.env.home()) || (await host.env.userProfile())
     if (!home) return null
-    const fs = modFs($)
-    const settings = await readModFeedbackSettings(fs, `${home}/${FEEDBACK_CONFIG_FILE}`)
-    const { model, why } = await readSessionModel($)
+    const settings = await readModFeedbackSettings(host.fs, `${home}/${FEEDBACK_CONFIG_FILE}`)
+    const { model, why } = await host.readSessionModel()
     const [user, project, localSettings, claudeConfigDir, cwd, root] = await Promise.all([
-      $.settings.read({ source: 'user' }).catch(() => null),
-      $.settings.read({ source: 'project' }).catch(() => null),
-      $.settings.read({ source: 'local' }).catch(() => null),
-      $.env.get('CLAUDE_CONFIG_DIR').catch(() => ''),
-      $.session.cwd().catch(() => ''),
-      $.session.root().catch(() => ''),
+      safeAsync(() => host.settings.readUser(), null),
+      safeAsync(() => host.settings.readProject(), null),
+      safeAsync(() => host.settings.readLocal(), null),
+      safeAsync(() => host.env.claudeConfigDir(), ''),
+      safeAsync(() => host.session.cwd(), ''),
+      safeAsync(() => host.session.root(), ''),
     ])
     const userSettingsModel = typeof user?.model === 'string' ? user.model : ''
     const userEnv = user?.env
@@ -161,7 +162,7 @@ export function createFeedbackHooks({
       envModel: env.ANTHROPIC_MODEL || userEnvModel,
     })
     const allowRateCommand = await isNexusRateCommandActive({
-      fs,
+      fs: host.fs,
       userSettings: user,
       projectSettings: project,
       localSettings,
@@ -173,46 +174,45 @@ export function createFeedbackHooks({
     return { home, env, settings, isAuto, allowRateCommand }
   }
 
-  async function refreshHint($) {
+  async function refreshHint(host) {
     const generation = state.lifecycle.generation
     try {
-      const eligible = await resolveEligibility($)
+      const eligible = await resolveEligibility(host)
       if (state.lifecycle.generation !== generation) return
       state.lifecycle.customRateOverride = eligible ? !eligible.allowRateCommand : false
       await setHint(
-        $,
+        host,
         eligible?.isAuto && eligible.settings.enabled && eligible.allowRateCommand ? FEEDBACK_PROMPT_HINT : '',
       )
     } catch {}
   }
 
-  function watchRated($, home, sessionId, startedAt, generation) {
+  function watchRated(host, home, sessionId, startedAt, generation) {
     stopTimers()
     state.watchStartedAt = startedAt
-    state.watch = $.clock.every(FEEDBACK_WATCH_INTERVAL_MS, () => {
+    state.watch = host.clock.every(FEEDBACK_WATCH_INTERVAL_MS, () => {
       void (async () => {
         try {
           if (state.lifecycle.generation !== generation) {
             stopTimers()
             return
           }
-          const now = await $.clock.now()
+          const now = await host.clock.now()
           if (now - state.watchStartedAt >= FEEDBACK_WATCH_MAX_MS) {
             stopTimers()
             return
           }
-          const fs = modFs($)
-          const cfg = await readModFeedbackSettings(fs, `${home}/${FEEDBACK_CONFIG_FILE}`)
+          const cfg = await readModFeedbackSettings(host.fs, `${home}/${FEEDBACK_CONFIG_FILE}`)
           if (state.lifecycle.generation !== generation) {
             stopTimers()
             return
           }
           if (!cfg.enabled) {
-            await clearBanner($)
-            await setHint($, '')
+            await clearBanner(host)
+            await setHint(host, '')
             return
           }
-          const feedbackState = await readModFeedbackState(fs, `${home}/${FEEDBACK_STATE_FILE}`)
+          const feedbackState = await readModFeedbackState(host.fs, `${home}/${FEEDBACK_STATE_FILE}`)
           if (state.lifecycle.generation !== generation) {
             stopTimers()
             return
@@ -220,12 +220,12 @@ export function createFeedbackHooks({
           const entry = feedbackState.sessions[sessionId]
           if (entry && entry.ratedAt >= state.watchStartedAt) {
             stopTimers()
-            const active = await read($, feedbackPrompt)
+            const active = await host.readPrompt()
             if (active?.sessionId !== sessionId || state.lifecycle.generation !== generation) return
             const rated = { sessionId, status: 'rated', grade: entry.grade }
-            await update($, feedbackPrompt, () => rated)
-            state.clear = $.clock.after(FEEDBACK_RATED_FLASH_MS, () => {
-              void clearBanner($)
+            await host.writePrompt(rated)
+            state.clear = host.clock.after(FEEDBACK_RATED_FLASH_MS, () => {
+              void clearBanner(host)
             })
           }
         } catch {}
@@ -233,9 +233,9 @@ export function createFeedbackHooks({
     })
   }
 
-  async function handleAction($, sessionId, action) {
+  async function handleAction(host, sessionId, action) {
     if (action === 'dismiss') {
-      await clearBanner($)
+      await clearBanner(host)
       return
     }
     if (state.submitting) return
@@ -244,10 +244,10 @@ export function createFeedbackHooks({
     stopTimers()
     try {
       const submitting = { sessionId, status: 'submitting', grade: action }
-      await update($, feedbackPrompt, () => submitting)
-      const now = await $.clock.now()
-      const home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE'))
-      const mock = mockOrigin(await $.env.get('NEXUS_ULTRAFAST_MOCK_URL'))
+      await host.writePrompt(submitting)
+      const now = await host.clock.now()
+      const home = (await host.env.home()) || (await host.env.userProfile())
+      const mock = mockOrigin(await host.env.mockUrl())
       let key = ''
       let gatewayUrl = FIREWORKS_GATEWAY_URL
       if (mock) {
@@ -257,48 +257,48 @@ export function createFeedbackHooks({
         // Resolve rating keys strictly from user settings / Nexus's apiKeyHelper
         // and pin submissions to api.fireworks.ai, never reading keys or gateway
         // URLs from $.env (which can include repository-controlled project settings).
-        const user = await $.settings.read({ source: 'user' }).catch(() => null)
-        const resolved = await userKey($, user, now)
+        const user = await safeAsync(() => host.settings.readUser(), null)
+        const resolved = await host.userKey(user, now)
         key = typeof resolved === 'string' ? resolved.trim() : String(resolved?.key ?? '').trim()
       }
       const result = await submitFeedbackRating({
-        fetch: (url, init) => $.http.fetch(url, init),
+        fetch: (url, init) => host.http.fetch(url, init),
         key,
         sessionId,
         grade: action,
         gatewayUrl,
         allowLoopback: Boolean(mock),
         now,
-        clock: () => $.clock.now(),
+        clock: () => host.clock.now(),
         cache: state.account,
-        after: (ms, fn) => $.clock.after(ms, fn),
+        after: (ms, fn) => host.clock.after(ms, fn),
       })
       if (result.ok) {
         if (home) {
           try {
             await persistModFeedbackRated({
-              fs: modFs($),
+              fs: feedbackFs(host),
               home,
               sessionId,
               grade: action,
               now,
-              clock: () => $.clock.now(),
-              sleep: ms => sleepWithClock($, ms),
+              clock: () => host.clock.now(),
+              sleep: ms => sleepWithClock(host, ms),
             })
           } catch {}
         }
         if (state.lifecycle.generation !== generation) return
-        const active = await read($, feedbackPrompt)
+        const active = await host.readPrompt()
         if (active?.sessionId !== sessionId) return
         const rated = { sessionId, status: 'rated', grade: action }
-        await update($, feedbackPrompt, () => rated)
-        state.clear = $.clock.after(FEEDBACK_RATED_FLASH_MS, () => {
-          void clearBanner($)
+        await host.writePrompt(rated)
+        state.clear = host.clock.after(FEEDBACK_RATED_FLASH_MS, () => {
+          void clearBanner(host)
         })
         return
       }
       if (state.lifecycle.generation !== generation) return
-      const active = await read($, feedbackPrompt)
+      const active = await host.readPrompt()
       if (active?.sessionId !== sessionId) return
       const failed = {
         sessionId,
@@ -307,14 +307,14 @@ export function createFeedbackHooks({
           allowRateCommand: !state.lifecycle.customRateOverride,
         }),
       }
-      await update($, feedbackPrompt, () => failed)
-      state.clear = $.clock.after(FEEDBACK_ERROR_FLASH_MS, () => {
-        void clearBanner($)
+      await host.writePrompt(failed)
+      state.clear = host.clock.after(FEEDBACK_ERROR_FLASH_MS, () => {
+        void clearBanner(host)
       })
     } catch {
       try {
         if (state.lifecycle.generation !== generation) return
-        const active = await read($, feedbackPrompt)
+        const active = await host.readPrompt()
         if (active?.sessionId !== sessionId) return
         const failed = {
           sessionId,
@@ -323,9 +323,9 @@ export function createFeedbackHooks({
             allowRateCommand: !state.lifecycle.customRateOverride,
           }),
         }
-        await update($, feedbackPrompt, () => failed)
-        state.clear = $.clock.after(FEEDBACK_ERROR_FLASH_MS, () => {
-          void clearBanner($)
+        await host.writePrompt(failed)
+        state.clear = host.clock.after(FEEDBACK_ERROR_FLASH_MS, () => {
+          void clearBanner(host)
         })
       } catch {}
     } finally {
@@ -333,15 +333,15 @@ export function createFeedbackHooks({
     }
   }
 
-  async function publishClaimed($, pending) {
+  async function publishClaimed(host, pending) {
     if (state.lifecycle.generation !== pending.generation) return
     try {
-      const currentStatus = (await read($, feedbackPrompt))?.status
+      const currentStatus = (await host.readPrompt())?.status
       if (currentStatus === 'remind' || currentStatus === 'tip') return
     } catch {}
 
     const outcome = await claimAndPersistFeedbackPrompt({
-      fs: modFs($),
+      fs: feedbackFs(host),
       home: pending.home,
       env: pending.env,
       conversation: pending.conversation,
@@ -351,43 +351,43 @@ export function createFeedbackHooks({
       checkStartedAt: pending.checkStartedAt,
       settingsEnabledAtStart: pending.settingsEnabledAtStart,
       allowRateCommand: pending.allowRateCommand,
-      readSessionId: () => readSessionId($),
-      now: () => $.clock.now(),
-      clock: () => $.clock.now(),
-      sleep: ms => sleepWithClock($, ms),
+      readSessionId: () => readSessionId(host),
+      now: () => host.clock.now(),
+      clock: () => host.clock.now(),
+      sleep: ms => sleepWithClock(host, ms),
       random,
     })
     if (state.lifecycle.generation !== pending.generation) return
     if (!outcome.settingsEnabled && pending.settingsEnabledAtStart) {
-      await setHint($, '')
+      await setHint(host, '')
     }
     if (!outcome.persisted || outcome.kind === 'none') return
 
-    const liveSessionId = await readSessionId($)
+    const liveSessionId = await readSessionId(host)
     if (!liveSessionId || liveSessionId !== pending.conversation) return
     if (state.lifecycle.generation !== pending.generation) return
 
     state.lifecycle.activePromptId += 1
     state.lifecycle.renderedPromptId = 0
     const prompt = { sessionId: pending.conversation, status: outcome.kind }
-    await update($, feedbackPrompt, () => prompt)
+    await host.writePrompt(prompt)
     if (outcome.kind === 'remind' && state.lifecycle.generation === pending.generation) {
-      watchRated($, pending.home, pending.conversation, outcome.now, pending.generation)
+      watchRated(host, pending.home, pending.conversation, outcome.now, pending.generation)
     }
   }
 
-  function schedulePendingCommit($) {
+  function schedulePendingCommit(host) {
     if (state.pendingTimer || !state.lifecycle.pendingNudge) return
-    state.pendingTimer = $.clock.after(0, () => {
+    state.pendingTimer = host.clock.after(0, () => {
       state.pendingTimer = null
-      const commit = flushPending($).finally(() => {
+      const commit = flushPending(host).finally(() => {
         if (state.pendingCommit === commit) state.pendingCommit = null
       })
       state.pendingCommit = commit
     })
   }
 
-  async function flushPending($) {
+  async function flushPending(host) {
     if (state.checking) return
     const pending = state.lifecycle.pendingNudge
     if (!pending) return
@@ -395,7 +395,7 @@ export function createFeedbackHooks({
     state.lifecycle.pendingNudge = null
     state.checking = true
     try {
-      await publishClaimed($, pending)
+      await publishClaimed(host, pending)
     } catch {
       // Keep UI responsive if deferred feedback commit fails.
     } finally {
@@ -403,38 +403,38 @@ export function createFeedbackHooks({
     }
   }
 
-  async function maybeNudge($, event) {
+  async function maybeNudge(host, event) {
     if (state.checking) return
     if (!isCountableFeedbackTurn(event)) return
     let generation = state.lifecycle.generation
     state.checking = true
     try {
-      const checkStartedAt = await $.clock.now()
-      const eligible = await resolveEligibility($)
+      const checkStartedAt = await host.clock.now()
+      const eligible = await resolveEligibility(host)
       if (state.lifecycle.generation !== generation) return
       if (!eligible || !eligible.isAuto) {
         state.lifecycle.pendingNudge = null
         state.lifecycle.customRateOverride = eligible ? !eligible.allowRateCommand : false
-        await clearBanner($)
-        await setHint($, '')
+        await clearBanner(host)
+        await setHint(host, '')
         return
       }
       const { home, env, settings, allowRateCommand } = eligible
       state.lifecycle.customRateOverride = !allowRateCommand
-      await setHint($, settings.enabled && allowRateCommand ? FEEDBACK_PROMPT_HINT : '')
+      await setHint(host, settings.enabled && allowRateCommand ? FEEDBACK_PROMPT_HINT : '')
 
-      const conversation = await readSessionId($)
+      const conversation = await readSessionId(host)
       if (state.lifecycle.generation !== generation || !conversation) return
       if (feedbackConversationSeen(state.feedback, conversation, random)) {
         generation = bumpFeedbackGeneration(state.lifecycle)
-        await clearBanner($)
+        await clearBanner(host)
       }
 
       state.feedback.autoTurns += 1
       state.feedback.turnsSinceSurvey += 1
 
       try {
-        const currentStatus = (await read($, feedbackPrompt))?.status
+        const currentStatus = (await host.readPrompt())?.status
         if (currentStatus === 'remind' || currentStatus === 'tip') return
       } catch {}
 
@@ -452,7 +452,7 @@ export function createFeedbackHooks({
         return
       }
       state.lifecycle.pendingNudge = null
-      await publishClaimed($, pending)
+      await publishClaimed(host, pending)
     } catch {
       // Keep turns uninterrupted if feedback state is unreadable or unwritable.
     } finally {
@@ -460,47 +460,47 @@ export function createFeedbackHooks({
     }
   }
 
-  async function onSessionStart($, { waitForHint = false } = {}) {
+  async function onSessionStart(host, { waitForHint = false } = {}) {
     state.feedback = newFeedbackSession(random)
     bumpFeedbackGeneration(state.lifecycle)
-    await clearBanner($)
-    const hint = refreshHint($).catch(() => {})
+    await clearBanner(host)
+    const hint = refreshHint(host).catch(() => {})
     if (waitForHint) await hint
   }
 
-  function onSessionEnd($, e) {
+  function onSessionEnd(host, e) {
     if (!feedbackSessionEnded(state.feedback, e?.reason, random)) {
       return Promise.resolve()
     }
     bumpFeedbackGeneration(state.lifecycle)
     return Promise.all([
-      clearBanner($).catch(() => {}),
-      refreshHint($).catch(() => {}),
+      clearBanner(host).catch(() => {}),
+      refreshHint(host).catch(() => {}),
     ]).then(() => undefined)
   }
 
-  function onPromptSubmit($, e) {
+  function onPromptSubmit(host, e) {
     state.lifecycle.pendingNudge = null
     state.pendingTimer?.cancel()
     state.pendingTimer = null
     if (state.submitting) {
       return Promise.resolve()
     }
-    return read($, feedbackPrompt)
+    return safeAsync(() => host.readPrompt(), null)
       .then(current => {
         if (shouldClearBannerOnPromptSubmit(state.lifecycle, {
           text: e?.text,
           promptStatus: current?.status ?? null,
           allowRateCommand: !state.lifecycle.customRateOverride,
         })) {
-          return clearBanner($)
+          return clearBanner(host)
         }
         return undefined
       })
       .catch(() => {})
   }
 
-  function onAbovePromptRender($, { hasSurvey, isWorking, bannerShowing, promptStatus }) {
+  function onAbovePromptRender(host, { hasSurvey, isWorking, bannerShowing, promptStatus }) {
     const result = recordAbovePromptRender(state.lifecycle, {
       hasSurvey,
       isWorking,
@@ -508,7 +508,7 @@ export function createFeedbackHooks({
       promptStatus,
     })
     if (result.shouldCommitPending) {
-      schedulePendingCommit($)
+      schedulePendingCommit(host)
     }
     return {
       ...result,
@@ -516,9 +516,9 @@ export function createFeedbackHooks({
     }
   }
 
-  async function onPromptHintRender($, e, next) {
+  async function onPromptHintRender(host, e, next) {
     try {
-      const hint = await read($, feedbackHint)
+      const hint = await host.readHint()
       if (!hint || !e?.props || e.props.isWorking || e.props.isDraft) return next(e)
       const existing = e.props.tail
       if (existing != null && typeof existing !== 'string') return next(e)

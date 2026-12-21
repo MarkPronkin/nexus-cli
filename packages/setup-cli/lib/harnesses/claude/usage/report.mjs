@@ -1,7 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { sanitize } from "../../../ui/sanitize.mjs";
-import { FIREWORKS_PRICING_DOCS_URL } from "../../../fireworks/pricing.mjs";
+import { FIREWORKS_PRICING_DOCS_URL, hasProUltrafastPricing, lookupFireworksPricing } from "../../../fireworks/pricing.mjs";
 import { formatCreditStandingUsageLines } from "../../../fireworks/credit-standing.mjs";
 import {
   BILLING_LABELS,
@@ -13,15 +13,14 @@ import {
   emptyBillingTotals,
   sumUsage,
 } from "./cost.mjs";
-import { computeClaudeUsageCost, numberValue } from "./pricing.mjs";
+import { computeClaudeUsageCost, numberValue, transcriptRequestedModel } from "./pricing.mjs";
 import {
   SESSION_ID_RE,
   filterNexusSessions,
   hasNexusSessionRecord,
   recordedNexusSessionIds,
 } from "../session-records.mjs";
-import { isModeRouterOf } from "../../../fireworks/model-specs.mjs";
-import { stripClaudeCodeContextSuffix } from "../code-context.mjs";
+import { canonicalSpecShortId, foldModelVersion, isModeRouterOf } from "../../../fireworks/model-specs.mjs";
 import { usageCostDigits } from "./format.mjs";
 import {
   formatCostEstimateNote,
@@ -347,7 +346,7 @@ export function isSyntheticModel(model) {
  * record that actually carried the write tokens. Mirrors how
  * `computeClaudeUsageCost` reads the same two shapes.
  */
-function usageWeight(usage = {}) {
+export function usageWeight(usage = {}) {
   const cacheCreation = usage.cache_creation && typeof usage.cache_creation === "object"
     ? usage.cache_creation
     : null;
@@ -361,6 +360,10 @@ function usageWeight(usage = {}) {
     + numberValue(usage.output_tokens);
 }
 
+export function transcriptServedModel(entry, message) {
+  return [message.model, entry.model].find((model) => typeof model === "string" && model) || "?";
+}
+
 /**
  * The model a call is labeled and priced as. Streams name the base model even
  * through a Fast or Ultra-fast router (`kimi-fast-latest` streams back
@@ -371,11 +374,22 @@ function usageWeight(usage = {}) {
  * @param {object} message its `message` object
  * @returns {string}
  */
-function attributedModel(entry, message) {
-  const served = message.model || entry.model || "?";
-  const requested = stripClaudeCodeContextSuffix(String(entry.requestedModel ?? "").trim());
+export function attributedModel(entry, message) {
+  const served = transcriptServedModel(entry, message);
+  const requested = transcriptRequestedModel(entry.requestedModel);
   return requested && !isSyntheticModel(served) && isModeRouterOf(requested, served) ? requested : served;
 }
+
+export function proUltrafastPinModel(served, requested) {
+  if (!requested || !hasProUltrafastPricing()) return served;
+  if (lookupFireworksPricing(requested)?.tier === "ultrafast" && isModeRouterOf(requested, served)) return requested;
+  const slugStart = requested.lastIndexOf("/") + 1;
+  const canonical = requested.slice(0, slugStart) + foldModelVersion(requested.slice(slugStart));
+  return lookupFireworksPricing(canonical)?.tier === "ultrafast"
+    && isModeRouterOf(canonical, foldModelVersion(canonicalSpecShortId(served))) ? canonical : served;
+}
+
+export { transcriptRequestedModel };
 
 const META_USER_TAG_RE =
   /^<(?:local-command-caveat|command-name|local-command-stdout|command-message|command-args|system-reminder)>/;
@@ -387,7 +401,7 @@ export function parseClaudeUsageLog(text) {
   // calls at zero. Billing is per API call, so keep one row per id in
   // first-seen order (`slotOf` points an id at the slot it owns) and let the
   // richest usage win.
-  /** @type {{ model: string, usage: object, weight: number, turn: number, firstAt: number | null, lastAt: number | null, firstStreamMs: number | null }[]} */
+  /** @type {{ model: string, served: string, requestedModel: string | undefined, usage: object, weight: number, turn: number, firstAt: number | null, lastAt: number | null, firstStreamMs: number | null }[]} */
   const calls = [];
   /** @type {Map<string, number>} */
   const slotOf = new Map();
@@ -425,6 +439,8 @@ export function parseClaudeUsageLog(text) {
     }
     const message = entry.message && typeof entry.message === "object" ? entry.message : {};
     const model = attributedModel(entry, message);
+    const served = transcriptServedModel(entry, message);
+    const requestedModel = transcriptRequestedModel(entry.requestedModel);
     // `<synthetic>` marks a turn that never reached the API (interrupt, local
     // command) and always carries an all-zero payload — not a billable call.
     if (isSyntheticModel(model)) {
@@ -444,13 +460,13 @@ export function parseClaudeUsageLog(text) {
     const key = message.id || entry.requestId || entry.uuid || "";
     if (!key) {
       // No identity to dedupe on — count it as its own call.
-      calls.push({ model, usage, weight, turn, firstAt: at, lastAt: at, firstStreamMs });
+      calls.push({ model, served, requestedModel, usage, weight, turn, firstAt: at, lastAt: at, firstStreamMs });
       continue;
     }
     const slot = slotOf.get(key);
     if (slot === undefined) {
       slotOf.set(key, calls.length);
-      calls.push({ model, usage, weight, turn, firstAt: at, lastAt: at, firstStreamMs });
+      calls.push({ model, served, requestedModel, usage, weight, turn, firstAt: at, lastAt: at, firstStreamMs });
       continue;
     }
     const prev = calls[slot];
@@ -462,6 +478,8 @@ export function parseClaudeUsageLog(text) {
     const next = {
       ...prev,
       model: weight > prev.weight && model ? model : prev.model,
+      served: weight > prev.weight ? served : prev.served,
+      requestedModel: requestedModel || prev.requestedModel,
       lastAt: at,
     };
     if (weight > prev.weight) {
@@ -471,10 +489,10 @@ export function parseClaudeUsageLog(text) {
     calls[slot] = next;
   }
 
-  const rows = calls.map(({ model, usage, turn: rowTurn }) => ({
-    ...computeClaudeUsageCost(model, usage),
-    turn: rowTurn,
-  }));
+  const rows = calls.map(({ model, served, requestedModel, usage, turn: rowTurn }) => {
+    const pin = proUltrafastPinModel(served, requestedModel);
+    return { ...computeClaudeUsageCost(pin === served ? model : pin, usage, requestedModel), turn: rowTurn };
+  });
   rows.currentTurn = turn;
   rows.lastCallDecodeTps = lastCallDecodeTokensPerSecond(calls);
   return rows;

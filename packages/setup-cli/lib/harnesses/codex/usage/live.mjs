@@ -11,6 +11,7 @@
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { runClaudeUsageLive } from "../../claude/usage/live.mjs";
+import { PRICE_SERVED_MODEL } from "../../claude/usage/meter-hooks.mjs";
 import { CLAUDE_USAGE_PICKER_DAYS, promptClaudeUsageSession } from "../../claude/usage/session-picker.mjs";
 import {
   codexServedLookup,
@@ -78,11 +79,14 @@ export function createCodexMeterTranslator(served = new Map(), { scope = "", isI
         turnPending = false;
         open.calls += 1;
         const { call } = event;
+        const servedModel = served.get(call.key)?.model;
         out.push({
           type: "assistant",
+          requestedModel: call.model === "?" ? undefined : call.model,
+          [PRICE_SERVED_MODEL]: Boolean(servedModel),
           message: {
             id: call.key,
-            model: served.get(call.key)?.model || call.model,
+            model: servedModel || call.model,
             usage: codexUsageToClaudeUsage(call.usage),
           },
         });

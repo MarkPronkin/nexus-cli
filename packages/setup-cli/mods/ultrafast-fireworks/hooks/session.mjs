@@ -55,16 +55,30 @@ export function afterBoostCheck(session, { status, entrypoint, model, now, fetch
 /** How long reading the session's model may take before the check goes on without it. */
 export const MODEL_READ_TIMEOUT_MS = 2_000;
 
+export function isMissingApiCallError(error, methodName = "") {
+  if (!(error instanceof TypeError)) return false;
+  const message = typeof error.message === "string" ? error.message : "";
+  if (!methodName) {
+    return /\bis not a function\b|\bis not an object\b|Cannot read propert/i.test(message);
+  }
+  const escaped = methodName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const missingMethod = new RegExp(`(?:\\.|\\[['"]|^)${escaped}(?:['"]\\])?\\s+is not a function\\b`, "i");
+  const missingReceiverV8 = new RegExp(`Cannot read propert(?:y|ies)[^\\n]*['"]${escaped}['"]`, "i");
+  const missingReceiverJsc = new RegExp(`\\bis not an object\\b[^\\n]*\\.${escaped}\\b`, "i");
+  return missingMethod.test(message) || missingReceiverV8.test(message) || missingReceiverJsc.test(message);
+}
+
 /**
  * The session's main loop model from `read` (the hooks pass
  * `() => $.session.model()`), or "" when it can't say. `outcome.why` says
- * which: "ok", "unavailable" (`read` isn't a function, e.g. older builds
- * without `$.session.model`), "timeout" (no answer within `timeoutMs`, timed
- * with `after`, the hooks' `$.clock.after`; the late answer is ignored),
- * "no-clock" (the deadline couldn't be set, so the read isn't waited on at
- * all), "error" (the call threw or rejected) or "not-string". Every path
- * settles within the deadline or at once, so a stalled read never holds up
- * later checks. Never throws; "" means no banner ({@link boostsModel}).
+ * which: "ok", "unavailable" (`read` isn't a function, or calling it threw a
+ * missing-method TypeError on older builds without `$.session.model`),
+ * "timeout" (no answer within `timeoutMs`, timed with `after`, the hooks'
+ * `$.clock.after`; the late answer is ignored), "no-clock" (the deadline
+ * couldn't be set, so the read isn't waited on at all), "error" (the call
+ * threw or rejected) or "not-string". Every path settles within the deadline
+ * or at once, so a stalled read never holds up later checks. Never throws; ""
+ * means no banner ({@link boostsModel}).
  * @param {(() => unknown) | undefined} read
  * @param {{ timeoutMs?: number, after?: (ms: number, fn: () => void) => { cancel?(): void } | undefined, outcome?: { why?: string } }} [options]
  * @returns {Promise<string>}
@@ -98,8 +112,14 @@ export function sessionModel(read, { timeoutMs = MODEL_READ_TIMEOUT_MS, after, o
       finish(undefined, "no-clock");
       return;
     }
-    Promise.resolve()
-      .then(read)
+    let pending;
+    try {
+      pending = read();
+    } catch (error) {
+      finish(undefined, isMissingApiCallError(error, "model") ? "unavailable" : "error");
+      return;
+    }
+    Promise.resolve(pending)
       .then((value) => finish(value), () => finish(undefined, "error"));
   });
 }

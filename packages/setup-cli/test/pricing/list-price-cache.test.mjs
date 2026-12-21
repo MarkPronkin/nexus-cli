@@ -1,8 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { LABEL_MAX } from "../../lib/ui/sanitize.mjs";
 import {
   cachedListRateTable,
   clearListPriceCache,
@@ -16,6 +17,7 @@ import {
   setListPriceCacheRates,
 } from "../../lib/pricing/list-price-cache.mjs";
 import {
+  canonicalGoogleModelId,
   canonicalOpenAiModelId,
   dropTrailingQualifier,
   isOpenAiPricedModelId,
@@ -102,6 +104,35 @@ function fixtureDoc() {
         },
       },
     },
+    google: {
+      models: {
+        "example-google-model": {
+          id: "example-google-model",
+          name: "Example Google Model",
+          cost: { input: 3, output: 15, cache_read: 0.15, input_audio: 3 },
+        },
+        "example-google-tiered": {
+          id: "example-google-tiered",
+          name: "Example Google Tiered",
+          cost: {
+            input: 2,
+            output: 12,
+            cache_read: 0.2,
+            tiers: [{ input: 4, output: 18, cache_read: 0.4, tier: { type: "context", size: 200000 } }],
+          },
+        },
+        "example-google-legacy-tier": {
+          id: "example-google-legacy-tier",
+          name: "Example Google Legacy Tier",
+          cost: { input: 1, output: 5, context_over_200k: { input: 2, output: 7.5 } },
+        },
+        "example-google-free": {
+          id: "example-google-free",
+          name: "Example Google Free",
+          cost: { input: 0, output: 0 },
+        },
+      },
+    },
   };
 }
 
@@ -134,6 +165,129 @@ describe("parseModelsDevListPrices", () => {
       cacheWrite1h: 12.5,
       threshold: 272000,
     });
+  });
+
+  it("derives Google rows with no cache-write premium and a 200K long tier", () => {
+    const rates = parseModelsDevListPrices(JSON.stringify(fixtureDoc()));
+    assert.deepEqual(rates.google["example-google-model"], {
+      label: "Example Google Model",
+      input: 3,
+      output: 15,
+      cacheRead: 0.15,
+      cacheWrite5m: 3,
+      cacheWrite1h: 3,
+      source: "https://models.dev",
+    });
+    assert.deepEqual(rates.google["example-google-tiered"].long, {
+      input: 4,
+      output: 18,
+      cacheRead: 0.4,
+      cacheWrite5m: 4,
+      cacheWrite1h: 4,
+      threshold: 200000,
+    });
+    // The legacy flat field carries no size: Google's default is 200K, not OpenAI's 272K.
+    assert.equal(rates.google["example-google-legacy-tier"].long.threshold, 200000);
+    assert.equal(rates.google["example-google-free"], undefined);
+  });
+
+  it("strips control sequences from labels and drops only a malformed row", () => {
+    const doc = fixtureDoc();
+    doc.google.models["example-google-model"].name = "Example\u001b]8;;https://example.com\u0007 Model\u0007";
+    // A price object that cannot convert to a number makes Number() throw.
+    doc.google.models["example-google-broken"] = {
+      id: "example-google-broken",
+      cost: { input: { valueOf: 1, toString: 1 }, output: 1 },
+    };
+    doc.google.models["example-google-tiered"].name = "Example\nGoogle\r\n  Tiered";
+    doc.google.models["example-google-legacy-tier"].name = "x".repeat(500);
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    assert.equal(rates.google["example-google-model"].label, "Example Model");
+    // One row cell: newlines fold to spaces, and a runaway name is capped.
+    assert.equal(rates.google["example-google-tiered"].label, "Example Google Tiered");
+    assert.equal(rates.google["example-google-legacy-tier"].label.length, LABEL_MAX);
+    assert.equal(rates.google["example-google-broken"], undefined);
+    assert.equal(rates.google["example-google-tiered"].input, 2);
+    assert.equal(rates.anthropic["claude-opus-5-5"].input, 4);
+  });
+
+  it("cleans the models.dev key when it is the only label left", () => {
+    const doc = fixtureDoc();
+    doc.google.models["example-google-\u001b]8;;https://example.com\u0007keyed"] = {
+      name: null,
+      id: { not: "a string" },
+      cost: { input: 3, output: 15 },
+    };
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    const [row] = Object.entries(rates.google).filter(([key]) => key.endsWith("keyed")).map(([, value]) => value);
+    assert.equal(row.label, "example-google-keyed");
+  });
+
+  it("drops a row whose rate is present but not a usable number", () => {
+    const doc = fixtureDoc();
+    doc.google.models["example-google-nan"] = { id: "example-google-nan", cost: { input: "n/a", output: 15 } };
+    doc.google.models["example-google-negative"] = { id: "example-google-negative", cost: { input: 3, output: -15 } };
+    doc.google.models["example-google-bad-cache"] = { id: "example-google-bad-cache", cost: { input: 3, output: 15, cache_read: -1 } };
+    doc.google.models["example-google-string"] = { id: "example-google-string", cost: { input: "3", output: "15" } };
+    doc.google.models["example-google-blank"] = { id: "example-google-blank", cost: { input: " ", output: 15 } };
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    // Neither free input tokens nor spend that subtracts.
+    assert.equal(rates.google["example-google-nan"], undefined);
+    assert.equal(rates.google["example-google-negative"], undefined);
+    assert.equal(rates.google["example-google-bad-cache"], undefined);
+    assert.equal(rates.google["example-google-blank"], undefined);
+    // A numeric string is still a rate.
+    assert.equal(rates.google["example-google-string"].output, 15);
+  });
+
+  it("keeps standard rates but leaves long prompts unpriced when a long tier is unreadable", () => {
+    const doc = fixtureDoc();
+    doc.google.models["example-google-tiered"].cost.tiers[0].output = "n/a";
+    // Input but no output: the tier would otherwise bill long output at 0.
+    delete doc.google.models["example-google-legacy-tier"].cost.context_over_200k.output;
+    // An empty tier is no tier at all.
+    doc.google.models["example-google-model"].cost.context_over_200k = {};
+    doc.openai.models["gpt-9-future"].cost.context_over_200k = { input: -1, output: 50 };
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    assert.deepEqual(rates.google["example-google-tiered"].long, { unpriced: true, threshold: 200000 });
+    assert.deepEqual(rates.google["example-google-legacy-tier"].long, { unpriced: true, threshold: 200000 });
+    assert.equal(rates.google["example-google-model"].long, undefined);
+    assert.deepEqual(rates.openai["gpt-9-future"].long, { unpriced: true, threshold: 272000 });
+
+    setListPriceCacheRates(rates);
+    try {
+      const at = (provider, modelId, inputTokens) => providerListPricing({ provider, modelId, inputTokens });
+      assert.equal(at("google", "example-google-tiered", 100_000).inputPerMillion, 2);
+      assert.equal(at("google", "example-google-tiered", 300_000).estimated, true);
+      assert.equal(at("openai", "gpt-9-future", 100_000).inputPerMillion, 7);
+      assert.equal(at("openai", "gpt-9-future", 300_000).estimated, true);
+      // A verified bundled tier still wins over an unreadable cached one.
+      setListPriceCacheRates({ openai: { "gpt-5.5": { ...rates.openai["gpt-5.5"], long: { unpriced: true, threshold: 272000 } } } });
+      assert.equal(at("openai", "gpt-5.5", 300_000).inputPerMillion, 10);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("bills Google cache writes at the input rate even when a write rate is listed", () => {
+    const doc = fixtureDoc();
+    doc.google.models["example-google-model"].cost.cache_write = 6;
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    assert.equal(rates.google["example-google-model"].cacheWrite5m, 3);
+    assert.equal(rates.google["example-google-model"].cacheWrite1h, 3);
+  });
+
+  it("never lets a non-string label from a hand-edited cache reach the renderer", () => {
+    setListPriceCacheRates({
+      google: { "example-google-model": { label: { toString: 1, valueOf: 1 }, input: 3, output: 15, source: "https://models.dev" } },
+    });
+    try {
+      const rate = providerListPricing({ provider: "google", modelId: "example-google-model" });
+      assert.equal(rate.label, "");
+      assert.equal(rate.inputPerMillion, 3);
+    } finally {
+      clearListPriceCache();
+    }
   });
 
   it("skips unusable rows and rejects malformed bodies", () => {
@@ -169,6 +323,7 @@ describe("list-price disk cache", () => {
       writeFileSync(
         path.join(home, ".nexus", "list-price-cache.json"),
         JSON.stringify({ cachedAt: 0, rates: { anthropic: {} } }),
+        { mode: 0o600 },
       );
       assert.equal(isListPriceCacheFresh(), false);
       deletePersistedListPriceCache();
@@ -182,7 +337,7 @@ describe("list-price disk cache", () => {
       assert.deepEqual(getListPriceRates(), { anthropic: {} });
       const raw = JSON.parse(readFileSync(file, "utf8"));
       raw.rates.openai = { "gpt-9-future": { label: "GPT-9 Future", input: 7 } };
-      writeFileSync(file, JSON.stringify(raw));
+      writeFileSync(file, JSON.stringify(raw), { mode: 0o600 });
       assert.equal(getListPriceRates().openai, undefined, "memory is stale until reloaded");
       assert.equal(reloadListPriceRates().openai["gpt-9-future"].input, 7);
       rmSync(file, { force: true });
@@ -199,6 +354,266 @@ describe("list-price disk cache", () => {
       try {
         assert.equal(await refreshListPriceCache(), true);
       } finally {
+        clearListPriceCache();
+      }
+    });
+  });
+});
+
+describe("models.dev row guards", () => {
+  it("drops a row that omits its input or output rate instead of pricing it at 0", () => {
+    const doc = { google: { models: {
+      "example-no-output": { id: "example-no-output", cost: { input: 3 } },
+      "example-no-input": { id: "example-no-input", cost: { output: 15 } },
+      "example-whole": { id: "example-whole", cost: { input: 3, output: 15 } },
+    } } };
+    const rates = parseModelsDevListPrices(JSON.stringify(doc));
+    assert.deepEqual(Object.keys(rates.google), ["example-whole"]);
+  });
+
+  it("caps rows per provider, skips overlong keys and cleans the family", () => {
+    const models = {};
+    for (let i = 0; i < 1500; i++) {
+      models[`example-model-${i}`] = { id: `example-model-${i}`, cost: { input: 1, output: 2 } };
+    }
+    models["example-model-0"].family = "fam\u001b[31mily\n";
+    const rates = parseModelsDevListPrices(JSON.stringify({ google: { models } }));
+    assert.equal(Object.keys(rates.google).length, 1000);
+    assert.equal(rates.google["example-model-0"].family, "family");
+    const long = { ["x".repeat(129)]: { cost: { input: 1, output: 2 } }, ["y".repeat(128)]: { cost: { input: 1, output: 2 } } };
+    assert.deepEqual(Object.keys(parseModelsDevListPrices(JSON.stringify({ google: { models: long } })).google), ["y".repeat(128)]);
+  });
+
+  it("takes long-tier rates from the legacy field when the context row names only the size", () => {
+    const doc = { google: { models: { "example-split-tier": { cost: {
+      input: 1, output: 5,
+      tiers: [{ tier: { type: "context", size: 128000 } }],
+      context_over_200k: { input: 2, output: 7.5 },
+    } } } } };
+    const long = parseModelsDevListPrices(JSON.stringify(doc)).google["example-split-tier"].long;
+    assert.equal(long.threshold, 128000);
+    assert.equal(long.input, 2);
+    assert.equal(long.output, 7.5);
+  });
+
+  it("reads a FIFO or oversized file at the cache path as no cache, without blocking", { skip: process.platform === "win32" }, async () => {
+    const { execFileSync } = await import("node:child_process");
+    await withTempHome((home) => {
+      setListPriceCacheRates({ google: { "example-google-model": { input: 1, output: 2 } } }, { persist: true });
+      const file = path.join(home, ".nexus", "list-price-cache.json");
+      assert.ok(readListPriceCache());
+      rmSync(file, { force: true });
+      execFileSync("mkfifo", [file]);
+      // In a child with a deadline: a blocking read would hang this process
+      // instead of failing, so the child is killed and the test fails.
+      const lib = new URL("../../lib/pricing/list-price-cache.mjs", import.meta.url).href;
+      const env = { ...process.env, HOME: home };
+      delete env.NEXUS_CACHE_DIR;
+      const out = execFileSync(process.execPath, [
+        "--input-type=module",
+        "-e",
+        `const m = await import(${JSON.stringify(lib)}); process.stdout.write(JSON.stringify(m.readListPriceCache()));`,
+      ], { env, timeout: 10_000, encoding: "utf8" });
+      assert.equal(out, "null");
+      rmSync(file, { force: true });
+      writeFileSync(file, " ".repeat(4 * 1024 * 1024 + 1), { mode: 0o600 });
+      assert.equal(readListPriceCache(), null);
+      clearListPriceCache();
+    });
+  });
+
+  it("ignores a cache file that is a symlink or that others can write", { skip: process.platform === "win32" }, () => {
+    withTempHome((home) => {
+      setListPriceCacheRates(parseModelsDevListPrices(JSON.stringify(fixtureDoc())), { persist: true });
+      const file = path.join(home, ".nexus", "list-price-cache.json");
+      assert.ok(readListPriceCache());
+      chmodSync(file, 0o666);
+      assert.equal(readListPriceCache(), null);
+      chmodSync(file, 0o600);
+      const target = path.join(home, "elsewhere.json");
+      renameSync(file, target);
+      symlinkSync(target, file);
+      assert.equal(readListPriceCache(), null);
+      clearListPriceCache();
+    });
+  });
+
+  it("starts a new retry window once a fresh partial cache has expired", async () => {
+    const { clearModelsDevApiForTests } = await import("../../lib/pricing/models-dev.mjs");
+    const realFetch = globalThis.fetch;
+    const prevTest = process.env.NEXUS_TEST;
+    await withTempHome(async (home) => {
+      clearListPriceCache();
+      const file = path.join(home, ".nexus", "list-price-cache.json");
+      mkdirSync(path.dirname(file), { recursive: true });
+      // A partial cache saved fresh one window ago, now long expired.
+      writeFileSync(file, JSON.stringify({ cachedAt: 1, partial: true, rates: parseModelsDevListPrices(JSON.stringify(fixtureDoc())) }), { mode: 0o600 });
+      globalThis.fetch = async () => new Response(JSON.stringify({ google: fixtureDoc().google }), { status: 200 });
+      process.env.NEXUS_TEST = "0";
+      clearModelsDevApiForTests();
+      try {
+        assert.equal(await refreshListPriceCache(), true);
+        // Still partial: saved stale so the next refresh retries in this window too.
+        assert.equal(readListPriceCache().cachedAt, 0);
+        assert.equal(isListPriceCacheFresh(), false);
+      } finally {
+        globalThis.fetch = realFetch;
+        process.env.NEXUS_TEST = prevTest;
+        clearModelsDevApiForTests();
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("never replaces a usable cache with one the reader would refuse", () => {
+    withTempHome((home) => {
+      setListPriceCacheRates(parseModelsDevListPrices(JSON.stringify(fixtureDoc())), { persist: true });
+      const file = path.join(home, ".nexus", "list-price-cache.json");
+      const before = readFileSync(file, "utf8");
+      const huge = { google: { "example-huge": { label: "x".repeat(5 * 1024 * 1024), input: 1, output: 2 } } };
+      setListPriceCacheRates(huge, { persist: true });
+      assert.equal(readFileSync(file, "utf8"), before);
+      clearListPriceCache();
+    });
+  });
+
+  it("retries the same download in-process when its cache write failed", async () => {
+    const { clearModelsDevApiForTests } = await import("../../lib/pricing/models-dev.mjs");
+    const realFetch = globalThis.fetch;
+    const prevTest = process.env.NEXUS_TEST;
+    await withTempHome(async (home) => {
+      clearListPriceCache();
+      // A file where the cache directory should be makes the write fail.
+      const dir = path.join(home, ".nexus");
+      writeFileSync(dir, "not a directory");
+      globalThis.fetch = async () => new Response(JSON.stringify(fixtureDoc()), { status: 200 });
+      process.env.NEXUS_TEST = "0";
+      clearModelsDevApiForTests();
+      try {
+        assert.equal(await refreshListPriceCache({ force: true }), true);
+        assert.equal(readListPriceCache(), null);
+        rmSync(dir, { force: true });
+        assert.equal(await refreshListPriceCache({ force: true }), true);
+        assert.equal(readListPriceCache().rates.google["example-google-model"].input, 3);
+      } finally {
+        globalThis.fetch = realFetch;
+        process.env.NEXUS_TEST = prevTest;
+        clearModelsDevApiForTests();
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("keeps the standard rates when a tier size cannot be read as a number", () => {
+    const doc = { google: { models: { "example-odd-size": { cost: {
+      input: 1, output: 5,
+      tiers: [{ input: 2, output: 7.5, tier: { type: "context", size: { toString: 1 } } }],
+    } } } } };
+    const row = parseModelsDevListPrices(JSON.stringify(doc))?.google?.["example-odd-size"];
+    assert.equal(row?.input, 1);
+    assert.equal(row?.long?.threshold, 200000);
+  });
+
+  it("counts a provider missing from both the body and the cache as partial", async () => {
+    const { clearModelsDevApiForTests } = await import("../../lib/pricing/models-dev.mjs");
+    const realFetch = globalThis.fetch;
+    const prevTest = process.env.NEXUS_TEST;
+    await withTempHome(async () => {
+      clearListPriceCache();
+      const noGoogle = { anthropic: fixtureDoc().anthropic, openai: fixtureDoc().openai };
+      globalThis.fetch = async () => new Response(JSON.stringify(noGoogle), { status: 200 });
+      process.env.NEXUS_TEST = "0";
+      clearModelsDevApiForTests();
+      try {
+        assert.equal(await refreshListPriceCache({ force: true }), true);
+        assert.equal(isListPriceCacheFresh(), false);
+        assert.equal(readListPriceCache().partial, true);
+      } finally {
+        globalThis.fetch = realFetch;
+        process.env.NEXUS_TEST = prevTest;
+        clearModelsDevApiForTests();
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("leaves long prompts unpriced when a sized context tier has no rates anywhere", () => {
+    const doc = { google: { models: {
+      "example-bare-tier": { cost: { input: 1, output: 5, tiers: [{ tier: { type: "context", size: 128000 } }] } },
+      "example-empty-tier": { cost: { input: 1, output: 5, tiers: [{ tier: { type: "context" } }] } },
+    } } };
+    const rates = parseModelsDevListPrices(JSON.stringify(doc)).google;
+    assert.deepEqual(rates["example-bare-tier"].long, { unpriced: true, threshold: 128000 });
+    // No size and no rates says nothing about a long tier.
+    assert.equal(rates["example-empty-tier"].long, undefined);
+  });
+
+  it("a partial refresh keeps the newest table another process wrote", async () => {
+    const { clearModelsDevApiForTests } = await import("../../lib/pricing/models-dev.mjs");
+    const realFetch = globalThis.fetch;
+    const prevTest = process.env.NEXUS_TEST;
+    await withTempHome(async (home) => {
+      setListPriceCacheRates(parseModelsDevListPrices(JSON.stringify(fixtureDoc())));
+      const newer = parseModelsDevListPrices(JSON.stringify(fixtureDoc()));
+      newer.google["example-google-model"].input = 9;
+      const file = path.join(home, ".nexus", "list-price-cache.json");
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ cachedAt: 1, rates: newer }), { mode: 0o600 });
+      globalThis.fetch = async () => new Response(JSON.stringify({ openai: fixtureDoc().openai }), { status: 200 });
+      process.env.NEXUS_TEST = "0";
+      clearModelsDevApiForTests();
+      try {
+        assert.equal(await refreshListPriceCache({ force: true }), true);
+        assert.equal(readListPriceCache().rates.google["example-google-model"].input, 9);
+      } finally {
+        globalThis.fetch = realFetch;
+        process.env.NEXUS_TEST = prevTest;
+        clearModelsDevApiForTests();
+        clearListPriceCache();
+      }
+    });
+  });
+
+  it("a refresh missing a provider keeps that provider's cached table", async () => {
+    const { clearModelsDevApiForTests } = await import("../../lib/pricing/models-dev.mjs");
+    const realFetch = globalThis.fetch;
+    const prevTest = process.env.NEXUS_TEST;
+    await withTempHome(async () => {
+      // A fresh, persisted prior cache: the partial refresh must still mark it stale.
+      setListPriceCacheRates(parseModelsDevListPrices(JSON.stringify(fixtureDoc())), { persist: true });
+      assert.equal(isListPriceCacheFresh(), true);
+      const googleOnly = { google: fixtureDoc().google };
+      globalThis.fetch = async () => new Response(JSON.stringify(googleOnly), { status: 200 });
+      process.env.NEXUS_TEST = "0";
+      clearModelsDevApiForTests();
+      try {
+        assert.equal(await refreshListPriceCache({ force: true }), true);
+        assert.equal(getListPriceRates().anthropic["claude-opus-5-5"].input, 4);
+        assert.equal(getListPriceRates().openai["gpt-9-future"].input, 7);
+        assert.equal(readListPriceCache().rates.anthropic["claude-opus-5-5"].input, 4);
+        // Retained tables are not fresh: the next ordinary refresh retries.
+        assert.equal(isListPriceCacheFresh(), false);
+        // The same process re-applying its memoized download is not a retry.
+        assert.equal(await refreshListPriceCache(), true);
+        assert.equal(isListPriceCacheFresh(), false);
+        // A second partial body in a row (a later process) is saved fresh:
+        // one retry per TTL, not one per command.
+        clearListPriceCache();
+        clearModelsDevApiForTests();
+        assert.equal(await refreshListPriceCache(), true);
+        assert.equal(isListPriceCacheFresh(), true);
+        assert.equal(readListPriceCache().partial, true);
+        assert.equal(getListPriceRates().anthropic["claude-opus-5-5"].input, 4);
+        // A complete body clears the partial mark.
+        globalThis.fetch = async () => new Response(JSON.stringify(fixtureDoc()), { status: 200 });
+        clearModelsDevApiForTests();
+        assert.equal(await refreshListPriceCache({ force: true }), true);
+        assert.equal(isListPriceCacheFresh(), true);
+        assert.equal(readListPriceCache().partial, false);
+      } finally {
+        globalThis.fetch = realFetch;
+        process.env.NEXUS_TEST = prevTest;
+        clearModelsDevApiForTests();
         clearListPriceCache();
       }
     });
@@ -327,6 +742,41 @@ describe("providerListPricing with list-price cache", () => {
     } finally {
       clearListPriceCache();
     }
+  });
+
+  it("prices cached Google rows and switches tiers above the threshold", () => {
+    setListPriceCacheRates(parseModelsDevListPrices(JSON.stringify(fixtureDoc())));
+    try {
+      assert.equal(canonicalGoogleModelId("vendor/example-google-model[1m]"), "example-google-model");
+      assert.equal(canonicalGoogleModelId("example-google"), null);
+      const rate = providerListPricing({ provider: "google", modelId: "example-google-model" });
+      assert.equal(rate.estimated, false);
+      assert.equal(rate.label, "Example Google Model");
+      assert.equal(rate.inputPerMillion, 3);
+      assert.equal(rate.cacheReadPerMillion, 0.15);
+      const at = (inputTokens) => providerListPricing({
+        provider: "google",
+        modelId: "example-google-tiered",
+        inputTokens,
+      });
+      // Exactly 200K is still the standard tier; one token past it is long.
+      assert.equal(at(200_000).inputPerMillion, 2);
+      assert.equal(at(200_000).contextTier, "standard");
+      assert.equal(at(200_001).inputPerMillion, 4);
+      assert.equal(at(200_001).outputPerMillion, 18);
+      assert.equal(at(200_001).cacheReadPerMillion, 0.4);
+      assert.equal(at(200_001).contextTier, "long");
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("leaves Google ids unpriced with no cached row: there is no bundled fallback", () => {
+    clearListPriceCache();
+    assert.equal(canonicalGoogleModelId("example-google-model"), null);
+    const rate = providerListPricing({ provider: "google", modelId: "example-google-model" });
+    assert.equal(rate.tier, "subscription");
+    assert.equal(rate.estimated, true);
   });
 
   it("falls back to bundled rows and estimated references with an empty cache", () => {

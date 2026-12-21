@@ -20,7 +20,7 @@ import process from "node:process";
 
 import { colorsEnabled } from "../../../ui/color.mjs";
 import { ANSI } from "../../../ui/palette.mjs";
-import { sanitize } from "../../../ui/sanitize.mjs";
+import { sanitize, sanitizeSingleLine } from "../../../ui/sanitize.mjs";
 import {
   COST_COL,
   MODEL_COL,
@@ -32,6 +32,7 @@ import {
   labelFor,
   ModelIndex,
   priceCall,
+  pricingUsage,
   promptText,
   Tally,
   Turn,
@@ -65,8 +66,8 @@ import {
   V,
   vislen,
 } from "./meter-style.mjs";
-import { createBackgroundRefresh, createRecordReader } from "./meter-hooks.mjs";
-import { isSyntheticModel } from "./report.mjs";
+import { createBackgroundRefresh, createRecordReader, PRICE_SERVED_MODEL } from "./meter-hooks.mjs";
+import { attributedModel, isSyntheticModel, proUltrafastPinModel, transcriptRequestedModel, transcriptServedModel, usageWeight } from "./report.mjs";
 
 /** Default footer keys; callers that offer more nav pass their own. */
 const DEFAULT_KEY_HINT = "← agents · q quit";
@@ -87,6 +88,7 @@ class Dashboard {
     // same call can back out the earlier all-zero payload.
     this.seen = new Map();
     this.totals = new Map();     // bucket key -> Tally, insertion-ordered
+    this.bucketCounts = new Map(); // bucket key -> call count, avoids float residue keeping empty rows
     this.colors = new Map();
     this.title = harnessName ? `  ✦  ${harnessName} · Live Cost Meter  ` : Dashboard.TITLE;
     this.session = sessionLabel || (filePath ? path.basename(filePath, ".jsonl").slice(0, 8) : "········");
@@ -125,6 +127,7 @@ class Dashboard {
       this.agents.index = 0;
     }
     this.totals = new Map();
+    this.bucketCounts = new Map();
     // Also the model index: its `unpriced` set drives the footer's "unpriced
     // (excluded)" line, so a model only the OLD session used would keep being
     // listed against a new session that never saw it. Colours too, so the new
@@ -153,7 +156,10 @@ class Dashboard {
     if (rec.type === "user") {
       const p = promptText(rec);
       if (p == null) return;
-      if (this.cur) this.cur.done = true;
+      if (this.cur) {
+        this.cur.done = true;
+        this.cur.pendingRequests.clear();
+      }
       this.cur = new Turn(this.turns.length + 1, p);
       this.turns.push(this.cur);
       return;
@@ -167,30 +173,19 @@ class Dashboard {
     if (Object.hasOwn(msg, "stop_reason")) {
       this.cur.settled = isSettledStopReason(msg.stop_reason);
     }
-    const u = msg.usage;
-    if (!u) return;
-
-    // Sanitized here, at the boundary: the id flows into the badge column, the
-    // footer row and the unpriced list, all of which reach the terminal.
-    const model = sanitize(msg.model) || "unknown";
+    const served = transcriptServedModel(rec, msg);
     // `<synthetic>` is Claude Code's placeholder for a turn that never reached
     // the API (interrupt, local command). It carries an all-zero payload, so
     // tracking it as a model only buys a phantom footer row, a palette colour
     // and a spurious "unpriced (excluded)" entry.
-    if (isSyntheticModel(model)) return;
+    if (isSyntheticModel(served)) return;
+    const hasUsage = Boolean(msg.usage);
+    const request = this.cur.requestFor(msg.id, transcriptRequestedModel(rec.requestedModel), hasUsage || this.seen.has(msg.id));
+    if (!hasUsage && !(request && this.seen.has(msg.id))) return;
+    const u = msg.usage ?? {};
 
-    // Claude Code writes one record per content block, repeating the SAME
-    // message.id — and usage lands on the LAST of them; the earlier blocks are
-    // all-zero. Billing is per API call, so keep one entry per id and revise it
-    // upward when a richer payload arrives. `||` not `??`: an empty-string id
-    // must fall through to the token signature, or every id-less record
-    // collapses into a single bucket and the meter under-reports.
-    //
-    // The token-signature fallback is scoped to the CURRENT TURN. `seen` lives
-    // for the whole session, so a global signature would make two id-less
-    // calls in different turns collide, and the tie rule would drop the later
-    // one, even when both are billable. Repeated content blocks only ever
-    // share a turn, so per-turn scoping still dedupes what it must.
+    // Split blocks share a message ID; without one, scope the usage signature
+    // to the turn so identical calls in different turns don't collide.
     const key = msg.id
       || `t${this.cur.no}:${[
         u.input_tokens,
@@ -198,39 +193,39 @@ class Dashboard {
         u.cache_creation_input_tokens,
         u.output_tokens,
       ].join(":")}`;
-    const priced = priceCall(model, u);
-    const weight = priced.input + priced.cacheRead + priced.write5m + priced.write1h + priced.output;
     const prev = this.seen.get(key);
-    if (prev) {
-      // Ties keep the first record: repeated all-zero blocks shouldn't churn.
-      if (weight <= prev.weight) return;
-      prev.turn.tally.remove(prev.priced);
-      const orphan = this.totals.get(prev.bucket);
-      orphan?.remove(prev.priced);
-      if (orphan && !orphan.cost && !orphan.input && !orphan.cacheRead
-        && !orphan.write5m && !orphan.write1h && !orphan.output) {
-        this.totals.delete(prev.bucket);
-        const index = prev.turn.models.indexOf(prev.bucket);
-        if (index >= 0) prev.turn.models.splice(index, 1);
-      }
-      prev.turn.tally.add(priced);
-      const bucket = this.index.bucket(model, priced);
-      if (!this.totals.has(bucket)) this.totals.set(bucket, new Tally());
-      this.totals.get(bucket).add(priced);
-      if (!prev.turn.models.includes(bucket)) prev.turn.models.push(bucket);
-      if (!priced.priced) prev.turn.hasUnpriced = true;
-      this.seen.set(key, { ...prev, priced, weight, bucket });
-      return;
-    }
-
-    this.cur.tally.add(priced);
-    this.cur.calls += 1;
-    if (!priced.priced) this.cur.hasUnpriced = true;
+    const weight = usageWeight(u);
+    const requestedModel = request || prev?.requestedModel;
+    const richer = !prev || weight > prev.weight;
+    if (!richer && requestedModel === prev.requestedModel) return;
+    const servedModel = richer ? served : prev.servedModel;
+    const usage = richer ? pricingUsage(u) : prev.usage;
+    const priceServedModel = richer ? rec[PRICE_SERVED_MODEL] === true : prev.priceServedModel;
+    const recordModel = richer ? attributedModel(rec, msg) : prev.recordModel;
+    const pin = priceServedModel ? servedModel : proUltrafastPinModel(servedModel, requestedModel);
+    // Sanitized here, at the boundary: badges, footer rows and unpriced IDs reach the terminal.
+    const model = sanitizeSingleLine(!priceServedModel && pin === servedModel ? recordModel : pin) || "unknown";
+    const priced = priceCall(model, usage, requestedModel);
+    const call = { model, servedModel, requestedModel, priceServedModel, recordModel, usage, priced, weight: richer ? weight : prev.weight };
+    const target = prev ? prev.turn : this.cur;
     const bucket = this.index.bucket(model, priced);
-    if (!this.cur.models.includes(bucket)) this.cur.models.push(bucket);
     if (!this.totals.has(bucket)) this.totals.set(bucket, new Tally());
+    this.bucketCounts.set(bucket, (this.bucketCounts.get(bucket) ?? 0) + 1);
+    target.track(bucket, priced, 1);
+    this.index.track(model, priced, 1);
+    if (prev) {
+      target.tally.remove(prev.priced);
+      this.totals.get(prev.bucket)?.remove(prev.priced);
+      const left = (this.bucketCounts.get(prev.bucket) ?? 1) - 1;
+      if (left > 0) this.bucketCounts.set(prev.bucket, left);
+      else { this.bucketCounts.delete(prev.bucket); this.totals.delete(prev.bucket); }
+      target.track(prev.bucket, prev.priced, -1);
+      this.index.track(prev.model, prev.priced, -1);
+    } else target.calls += 1;
     this.totals.get(bucket).add(priced);
-    this.seen.set(key, { turn: this.cur, priced, weight, bucket });
+    target.tally.add(priced);
+    this.seen.set(key, { ...call, turn: target, bucket });
+    if (prev) return target;
   }
 
   /**
@@ -637,14 +632,22 @@ export async function runUsageMeter({
         db.reset();
         shown = 0;
       }
+      const corrections = new Set();
       for (const line of lines) {
         try {
-          for (const rec of reader.records(JSON.parse(line))) db.feed(rec);
+          for (const rec of reader.records(JSON.parse(line))) {
+            const revised = db.feed(rec);
+            if (usePlain && revised?.no <= shown) corrections.add(revised);
+          }
         } catch {
           /* torn write */
         }
       }
       if (usePlain) {
+        const correctedPrefix = "(corrected) ";
+        for (const t of corrections) {
+          stream.write(`${correctedPrefix}${db.turnRow(t, Math.max(1, Dashboard.plainWidth(stream) - correctedPrefix.length))}\n`);
+        }
         for (const t of db.turns.slice(shown)) {
           // `finished`, not `done`: the newest turn is settled but not yet
           // superseded, and withholding it prints nothing for completed work.

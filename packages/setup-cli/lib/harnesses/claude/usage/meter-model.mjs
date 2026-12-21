@@ -8,7 +8,25 @@
 import { dropTrailingQualifier, providerListPricing, splitCloudCopy, splitCloudLabel } from "../../../demo/list-pricing.mjs";
 import { fireworksModelSlug } from "../../../fireworks/model-id.mjs";
 import { sanitize } from "../../../ui/sanitize.mjs";
-import { computeClaudeUsageCost } from "./pricing.mjs";
+import { computeClaudeUsageCost, numberValue } from "./pricing.mjs";
+
+export function pricingUsage(usage) {
+  const cache = usage.cache_creation;
+  return {
+    input_tokens: numberValue(usage.input_tokens),
+    output_tokens: numberValue(usage.output_tokens),
+    cache_read_input_tokens: numberValue(usage.cache_read_input_tokens),
+    cache_creation_input_tokens: numberValue(usage.cache_creation_input_tokens),
+    cache_creation: cache && typeof cache === "object" ? {
+      ephemeral_5m_input_tokens: numberValue(cache.ephemeral_5m_input_tokens),
+      ephemeral_1h_input_tokens: numberValue(cache.ephemeral_1h_input_tokens),
+    } : undefined,
+    server_tool_use: { web_search_requests: numberValue(usage.server_tool_use?.web_search_requests) },
+    speed: usage.speed === "fast" ? "fast" : undefined,
+    inference_geo: usage.inference_geo === "us" ? "us" : undefined,
+    service_tier: usage.service_tier === "batch" ? "batch" : undefined,
+  };
+}
 
 // ── pricing one call ─────────────────────────────────────────────────────────
 
@@ -23,8 +41,8 @@ import { computeClaudeUsageCost } from "./pricing.mjs";
  * @param {string} model
  * @param {object} usage
  */
-export function priceCall(model, usage) {
-  const r = computeClaudeUsageCost(model, usage);
+export function priceCall(model, usage, requestedModel) {
+  const r = computeClaudeUsageCost(model, usage, requestedModel);
   const unpriced = r.estimated || r.cost == null;
   return {
     cost: unpriced ? 0 : r.cost,
@@ -95,6 +113,12 @@ function anthropicLabel(model, fallback) {
   return `${family} ${m[2].replace("-", ".")}${copy ? ` (${copy})` : ""}`;
 }
 
+function changeCount(counts, key, delta) {
+  const count = (counts.get(key) ?? 0) + delta;
+  if (count) counts.set(key, count);
+  else counts.delete(key);
+}
+
 /**
  * Per-model bookkeeping: which bucket a served id aggregates under, and which
  * ids the CLI could not price.
@@ -102,7 +126,15 @@ function anthropicLabel(model, fallback) {
 export class ModelIndex {
   constructor() {
     this.bucketOf = new Map();   // served id -> footer bucket key
-    this.unpriced = new Set();
+    this.unpricedCounts = new Map();
+  }
+
+  get unpriced() {
+    return new Set(this.unpricedCounts.keys());
+  }
+
+  track(model, priced, delta) {
+    if (!priced.priced) changeCount(this.unpricedCounts, model, delta);
   }
 
   /**
@@ -111,9 +143,11 @@ export class ModelIndex {
    * logs) share one footer row and colour.
    */
   bucket(model, priced) {
+    if (!priced.priced) {
+      return this.bucketOf.get(model) ?? model;
+    }
     if (!this.bucketOf.has(model)) {
-      this.bucketOf.set(model, priced.priced ? priced.label : model);
-      if (!priced.priced) this.unpriced.add(model);
+      this.bucketOf.set(model, priced.label);
     }
     return this.bucketOf.get(model);
   }
@@ -161,13 +195,16 @@ export class Tally {
   }
 }
 
+const MAX_PENDING_REQUESTS = 1024;
 /** One user prompt and every API call made answering it. */
 export class Turn {
   constructor(no, prompt) {
     this.no = no;
     this.prompt = prompt;
     this.tally = new Tally();
-    this.models = [];
+    this.modelCounts = new Map();
+    this.pendingRequests = new Map();
+    this.unpricedCount = 0;
     this.calls = 0;
     this.done = false;
     // `done`: a later prompt superseded this turn. `settled`: the model stopped
@@ -179,6 +216,34 @@ export class Turn {
   /** Nothing more is coming for this turn. */
   get finished() {
     return this.done || this.settled;
+  }
+
+  get models() {
+    return [...this.modelCounts.keys()];
+  }
+
+  get hasUnpriced() {
+    return this.unpricedCount > 0;
+  }
+
+  track(bucket, priced, delta) {
+    changeCount(this.modelCounts, bucket, delta);
+    if (!priced.priced) this.unpricedCount += delta;
+  }
+
+  requestFor(id, requested, hasUsage) {
+    if (!id) return requested;
+    if (hasUsage) {
+      const pending = this.pendingRequests.get(id);
+      this.pendingRequests.delete(id);
+      return requested ?? pending;
+    }
+    if (requested) {
+      const pending = this.pendingRequests;
+      if (!pending.has(id) && pending.size >= MAX_PENDING_REQUESTS) pending.delete(pending.keys().next().value);
+      pending.set(id, requested);
+    }
+    return requested;
   }
 }
 

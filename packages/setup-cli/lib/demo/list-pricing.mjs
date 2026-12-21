@@ -10,6 +10,7 @@
  */
 
 import { cachedListRateTable } from "../pricing/list-price-cache.mjs";
+import { isFirerouterRouteRef } from "../fireworks/model-id.mjs";
 import { LABEL_MAX, sanitizeInline } from "../ui/sanitize.mjs";
 
 const ANTHROPIC_PRICING_URL = "https://www.anthropic.com/pricing";
@@ -310,7 +311,9 @@ export function splitCloudLabel(label) {
  * The merge is per row, not wholesale: models.dev omits `fast` / `long` for
  * some models, and a cached row that lacks a tier must keep the bundled one
  * rather than silently pricing fast-mode or long-context calls at the
- * standard rate. A tier the cache does carry replaces the bundled tier whole.
+ * standard rate. A tier the cache does carry replaces the bundled tier whole,
+ * except a long tier models.dev published unreadably (`unpriced`), which never
+ * displaces a verified bundled one.
  */
 function mergeRateTables(bundled, cached) {
   const merged = { ...bundled };
@@ -324,11 +327,15 @@ function mergeRateTables(bundled, cached) {
         ...base,
         ...row,
         ...(row.fast ?? base.fast ? { fast: row.fast ?? base.fast } : {}),
-        ...(row.long ?? base.long ? { long: row.long ?? base.long } : {}),
+        ...(longTier(row, base) ? { long: longTier(row, base) } : {}),
       }
       : row;
   }
   return merged;
+}
+
+function longTier(row, base) {
+  return row.long && !(row.long.unpriced && base.long) ? row.long : base.long;
 }
 
 function anthropicRateTable() {
@@ -337,6 +344,11 @@ function anthropicRateTable() {
 
 function openAiRateTable() {
   return mergeRateTables(OPENAI_LIST_RATES, cachedListRateTable("openai"));
+}
+
+/** Google rates come only from the models.dev cache: there is no bundled table. */
+function googleRateTable() {
+  return cachedListRateTable("google");
 }
 
 /**
@@ -369,16 +381,35 @@ export function canonicalOpenAiModelId(modelId) {
 }
 
 /**
+ * Canonical Google rate-table key for an id (`vendor/model[1m]` -> `model`),
+ * or null when the models.dev cache has no row for it. Doubles as the
+ * classifier: non-null means the id has a real Google list price.
+ * @param {string} modelId
+ * @returns {string | null}
+ */
+export function canonicalGoogleModelId(modelId) {
+  // A Fireworks resource path or FireRouter route never takes a Google row by
+  // its last segment: an unpriced router must stay unpriced so the model that
+  // actually served it gets looked up.
+  if (/^accounts\//i.test(String(modelId ?? "").trim()) || isFirerouterRouteRef(String(modelId ?? ""))) {
+    return null;
+  }
+  return strictTableKey(modelId, googleRateTable());
+}
+
+/**
  * Look up list pricing for a provider + model id. Shared by incumbent detection
  * (harness-swap mode) and the Claude cost engine, so both derive cost the
- * same way. `provider` is "anthropic" | "openai"; anything else returns the
- * not-per-token subscription shape.
+ * same way. `provider` is "anthropic" | "openai" | "google"; anything else
+ * returns the not-per-token subscription shape, as does a Google id with no
+ * cached row (there is no Google reference rate to fall back on).
  *
  * OpenAI tiers GPT-5.5 / 5.6 / 6-Astra by input length: pass `inputTokens` and
  * requests at or above 272K input resolve to the long-context tier (2x
  * input/cache, 1.5x output, applied to the full request). Omitted (or below
  * threshold) resolves to the short tier, so pre-run estimates without a token
- * count keep the previous behavior.
+ * count keep the previous behavior. Google tiers the same way, but only once
+ * the prompt is strictly longer than the row's threshold (200K by default).
  *
  * @param {{ provider: string, modelId: string, speed?: string, inputTokens?: number | null }} args
  * @returns {{ inputPerMillion: number, outputPerMillion: number, cachedInputPerMillion: number, tier: string, contextTier: string, source: string, label: string, estimated: boolean }}
@@ -407,6 +438,9 @@ export function providerListPricing({ provider, modelId, speed = "standard", inp
       const useLong = rate.long
         && Number.isFinite(inputTokens)
         && inputTokens >= threshold;
+      if (useLong && rate.long.unpriced) {
+        return toRateShape(DEFAULT_OPENAI_RATE, OPENAI_PRICING_URL, 1.25, true);
+      }
       const selected = useLong ? { ...rate, ...rate.long } : rate;
       return toRateShape(
         selected,
@@ -420,6 +454,22 @@ export function providerListPricing({ provider, modelId, speed = "standard", inp
     }
     return toRateShape(DEFAULT_OPENAI_RATE, OPENAI_PRICING_URL, 1.25, true);
   }
+  if (provider === "google") {
+    const table = googleRateTable();
+    const key = strictTableKey(modelId, table);
+    const rate = key ? table[key] : null;
+    if (hasCleanRates(rate)) {
+      const long = rate.long && typeof rate.long === "object" ? rate.long : null;
+      const useLong = long
+        && Number.isFinite(inputTokens)
+        && inputTokens > (isCleanRate(long.threshold) ? long.threshold : 0);
+      // An unreadable long tier leaves a long prompt unpriced (below).
+      if (!(useLong && (long.unpriced || !hasCleanRates(long)))) {
+        const selected = useLong ? { ...rate, ...rate.long } : rate;
+        return toRateShape(selected, selected.source, selected.cacheRead, false, useLong ? "long" : "standard");
+      }
+    }
+  }
   // cursor / unknown: not per-token comparable.
   return {
     inputPerMillion: 0,
@@ -430,6 +480,15 @@ export function providerListPricing({ provider, modelId, speed = "standard", inp
     label: "subscription (not per-token)",
     estimated: true,
   };
+}
+
+const isCleanRate = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+/** The cache file is read back from disk, so a row is checked before its rates reach arithmetic. */
+function hasCleanRates(rate) {
+  return Boolean(rate) && typeof rate === "object"
+    && isCleanRate(rate.input) && isCleanRate(rate.output)
+    && ["cacheRead", "cacheWrite5m", "cacheWrite1h"].every((field) => rate[field] == null || isCleanRate(rate[field]));
 }
 
 function toRateShape(rate, source, cachedInput, estimated, contextTier = "standard", copy = null, key = "") {
@@ -445,7 +504,7 @@ function toRateShape(rate, source, cachedInput, estimated, contextTier = "standa
     cacheWrite5mPerMillion: rate.cacheWrite5m ?? 0,
     cacheReadPerMillion: rate.cacheRead ?? cachedInput ?? 0,
     tier: "list",
-    // OpenAI long-context tier ("long") vs every other lookup ("standard").
+    // OpenAI/Google long-context tier ("long") vs every other lookup ("standard").
     contextTier,
     source,
     label: copyLabel(rate.label, copy, key),

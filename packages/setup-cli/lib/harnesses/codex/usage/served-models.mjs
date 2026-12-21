@@ -17,10 +17,6 @@ import { numberValue } from "../../claude/usage/report.mjs";
 import { sanitize } from "../../../ui/sanitize.mjs";
 import { warnInsecureUrlOverride } from "../../../system/url-override-warning.mjs";
 
-/**
- * The prefix for the session-calls route; `/{session_id}/calls` follows.
- * Overridable (`NEXUS_SESSION_CALLS_BASE_URL`) for tests and staging.
- */
 export const SESSION_CALLS_BASE_URL = "https://api.fireworks.ai/inference/v1/nexus/sessions";
 /** Shared by every page of one session's lookup. */
 const SESSION_CALLS_TIMEOUT_MS = 1500;
@@ -39,8 +35,6 @@ const TRACING_OFF_TTL_MS = 24 * 60 * 60 * 1000;
 const TRACING_OFF = "tracing is off for this account";
 
 /**
- * Milliseconds a 429 asks us to wait: Retry-After in seconds or as an HTTP
- * date, clamped to (0, RATE_LIMIT_MAX_MS]; the default when absent or unreadable.
  * @param {string | null | undefined} header
  * @param {number} nowMs
  */
@@ -58,14 +52,11 @@ export function retryAfterMs(header, nowMs = Date.now()) {
  * first 429 instead of firing a volley that mostly gets refused.
  */
 const LOOKUP_CONCURRENCY = 2;
-/** A 429 without a usable Retry-After waits this long before asking again. */
 const RATE_LIMIT_DEFAULT_MS = 60_000;
 /** Ceiling on a server-sent Retry-After, so one bad header can't stall lookups for long. */
 const RATE_LIMIT_MAX_MS = 10 * 60_000;
-/** The failure reason for a session not asked about because the route rate-limited this account. */
 export const SERVED_LOOKUP_RATE_LIMITED = "rate limited; a later run fills these in";
 
-/** Run `fn` over `items` with at most `limit` in flight. */
 async function forEachLimited(items, limit, fn) {
   let next = 0;
   const worker = async () => {
@@ -171,7 +162,6 @@ function servedFrom(call) {
   return { model, billedBy };
 }
 
-/** A row's response id, or "" when it has none. */
 function rowResponseId(row) {
   return typeof row?.response_id === "string" ? row.response_id : "";
 }
@@ -234,7 +224,6 @@ async function readCache(file) {
   return { version: CACHE_VERSION, sessions: {} };
 }
 
-/** `rateLimited` from a cache: owner -> until (ms), unexpired entries only. */
 function liveRateLimits(cache, nowMs) {
   const out = {};
   const raw = cache?.rateLimited;
@@ -306,8 +295,6 @@ function lookupSince(missing, startedAt) {
 }
 
 /**
- * Served models for the calls that need one, keyed by the call's `key`.
- *
  * @param {{
  *   sessions: { sessionId: string, startedAt?: string, calls: { key: string, responseId?: string, signature: string, at?: string, notBefore?: string }[] }[],
  *   apiKey: string,
@@ -358,7 +345,6 @@ export async function resolveServedModels({
       else missing.push(call);
     }
     if (missing.length === 0 || !online) return;
-    // This account recorded no calls for the session: don't ask again for a day.
     if (ours && stored.tracingOffAt && now() - stored.tracingOffAt < TRACING_OFF_TTL_MS) {
       report(TRACING_OFF);
       return;

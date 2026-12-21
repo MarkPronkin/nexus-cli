@@ -1,24 +1,66 @@
-import type { EngineInterface, Timer } from 'claude-code'
+import type { Timer } from 'claude-code'
 import type { FeedbackPrompt } from '../types'
 import type { FeedbackLifecycleState, FeedbackSessionState } from './feedback.mjs'
 
-export type FeedbackHooksDeps<THintAtom, TPromptAtom> = {
-  read: {
-    ($: EngineInterface, atom: THintAtom): Promise<string>
-    ($: EngineInterface, atom: TPromptAtom): Promise<FeedbackPrompt | null>
-  }
-  update: {
-    ($: EngineInterface, atom: THintAtom, fn: (current: string) => string): Promise<void>
-    ($: EngineInterface, atom: TPromptAtom, fn: (current: FeedbackPrompt | null) => FeedbackPrompt | null): Promise<void>
-  }
-  feedbackHint: THintAtom
-  feedbackPrompt: TPromptAtom
-  readSessionModel: ($: EngineInterface) => Promise<{ model: string; why: string }>
+export type FeedbackHost = {
+  readHint: () => Promise<string>
+  writeHint: (value: string) => Promise<unknown>
+  readPrompt: () => Promise<FeedbackPrompt | null>
+  writePrompt: (value: FeedbackPrompt | null) => Promise<unknown>
+  readSessionModel: () => Promise<{ model: string; why: string }>
   userKey: (
-    $: EngineInterface,
     user: { env?: unknown; apiKeyHelper?: unknown } | null | undefined,
     now: number,
   ) => Promise<{ key: string; helperOutcome: string }>
+  env: {
+    nexusTest: () => Promise<string | undefined>
+    entrypoint: () => Promise<string | undefined>
+    ratings: () => Promise<string | undefined>
+    rateReminder: () => Promise<string | undefined>
+    cooldownMin: () => Promise<string | undefined>
+    anthropicModel: () => Promise<string | undefined>
+    home: () => Promise<string | undefined>
+    userProfile: () => Promise<string | undefined>
+    claudeConfigDir: () => Promise<string | undefined>
+    mockUrl: () => Promise<string | undefined>
+  }
+  fs: {
+    read: (path: string) => Promise<string>
+    write: (path: string, data: string, options?: { ifVersion?: number }) => Promise<unknown>
+    stat?: (path: string) => Promise<unknown>
+    rename?: (from: string, to: string) => Promise<unknown>
+    remove?: (path: string, options?: { ifVersion?: number }) => Promise<unknown>
+    exists?: (path: string) => Promise<boolean>
+  }
+  session: {
+    id: () => Promise<string | undefined>
+    cwd: () => Promise<string | undefined>
+    root: () => Promise<string | undefined>
+  }
+  settings: {
+    readUser: () => Promise<{ model?: unknown; env?: unknown; apiKeyHelper?: unknown; hooks?: unknown } | null | undefined>
+    readProject: () => Promise<{ hooks?: unknown } | null | undefined>
+    readLocal: () => Promise<{ hooks?: unknown } | null | undefined>
+  }
+  clock: {
+    now: () => Promise<number>
+    after: (ms: number, fn: () => void) => Timer
+    every: (ms: number, fn: () => void) => Timer
+  }
+  http: {
+    fetch: (
+      url: string,
+      init?: {
+        method?: string
+        headers?: Record<string, string>
+        body?: string
+        redirect?: 'follow' | 'manual'
+      },
+    ) => Promise<{ status: number; ok?: boolean; headers?: Record<string, string>; text?: string }>
+  }
+}
+
+export type FeedbackHooksDeps = {
   isBannerTimerActive?: () => boolean
   random?: () => number
 }
@@ -37,17 +79,17 @@ export type FeedbackHooksController = {
     watchStartedAt: number
   }
   stopTimers: () => void
-  clearBanner: ($: EngineInterface) => Promise<void>
-  refreshHint: ($: EngineInterface) => Promise<void>
-  handleAction: ($: EngineInterface, sessionId: string, action: 'good' | 'bad' | 'dismiss') => Promise<void>
-  maybeNudge: ($: EngineInterface, event?: unknown) => Promise<void>
-  flushPending: ($: EngineInterface) => Promise<void>
-  onSessionStart: ($: EngineInterface, options?: { waitForHint?: boolean }) => Promise<void>
-  onSessionEnd: ($: EngineInterface, e: { reason?: unknown }) => Promise<void>
-  onPromptSubmit: ($: EngineInterface, e?: { text?: unknown }) => Promise<void>
-  onTurnComplete: ($: EngineInterface, event?: unknown) => Promise<void>
+  clearBanner: (host: FeedbackHost) => Promise<void>
+  refreshHint: (host: FeedbackHost) => Promise<void>
+  handleAction: (host: FeedbackHost, sessionId: string, action: 'good' | 'bad' | 'dismiss') => Promise<void>
+  maybeNudge: (host: FeedbackHost, event?: unknown) => Promise<void>
+  flushPending: (host: FeedbackHost) => Promise<void>
+  onSessionStart: (host: FeedbackHost, options?: { waitForHint?: boolean }) => Promise<void>
+  onSessionEnd: (host: FeedbackHost, e: { reason?: unknown }) => Promise<void>
+  onPromptSubmit: (host: FeedbackHost, e?: { text?: unknown }) => Promise<void>
+  onTurnComplete: (host: FeedbackHost, event?: unknown) => Promise<void>
   onAbovePromptRender: (
-    $: EngineInterface,
+    host: FeedbackHost,
     input: {
       hasSurvey: boolean
       isWorking: boolean
@@ -60,12 +102,12 @@ export type FeedbackHooksController = {
     customRateOverride: boolean
   }
   onPromptHintRender: <TEvent extends { props: { isWorking?: boolean; isDraft?: boolean; tail?: string } }, TResult>(
-    $: EngineInterface,
+    host: Pick<FeedbackHost, 'readHint'>,
     e: TEvent,
     next: (e: TEvent) => TResult,
-  ) => Promise<TResult>
+  ) => Promise<Awaited<TResult>>
 }
 
-export function createFeedbackHooks<THintAtom, TPromptAtom>(
-  deps: FeedbackHooksDeps<THintAtom, TPromptAtom>,
+export function createFeedbackHooks(
+  deps?: FeedbackHooksDeps,
 ): FeedbackHooksController

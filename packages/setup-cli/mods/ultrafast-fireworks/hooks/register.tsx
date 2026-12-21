@@ -18,6 +18,7 @@ import {
   formatFeedbackSubmitError,
 } from './feedback.mjs'
 import { createFeedbackHooks } from './feedback-hooks.mjs'
+import type { FeedbackHost } from './feedback-hooks.mjs'
 import { fetchBoostStatus, fireworksKeyFromEnv, helperNodeCandidates, keyFingerprint, keyFromNexusHelper, mockOrigin, nexusKeyHelperArgv } from './rewards.mjs'
 import type { BoostStatus, HelperKeyCache } from './rewards.mjs'
 import { abandonPlay, afterBoostCheck, confirmAutoModel, conversationSeen, frameDrawn, loadMarker, newSession, nextCheck, saveFailed, modelStatsLine, sessionEnded, sessionModel, startPlay, stopForModel, takeSave } from './session.mjs'
@@ -203,11 +204,11 @@ async function play($: EngineInterface, status: Run['status'], fps: number, rows
 }
 
 async function readSessionModel($: EngineInterface) {
-  const read = typeof ($.session as { model?: unknown } | undefined)?.model === 'function'
-    ? () => $.session.model()
-    : undefined
   const modelRead: { why?: string } = {}
-  const model = await sessionModel(read, { after: (ms, fn) => $.clock.after(ms, fn), outcome: modelRead })
+  const model = await sessionModel(() => $.session.model(), {
+    after: (ms, fn) => $.clock.after(ms, fn),
+    outcome: modelRead,
+  })
   const result = { model, why: modelRead.why ?? '' }
   local.lastModel = result
   return result
@@ -366,19 +367,73 @@ async function decideAndPlay($: EngineInterface, status: BoostStatus, model: str
   )
 }
 
+// Claude Code's static scanner forbids passing `$` across module boundaries or
+// probing `$.noun` as a value; wrap every `$` capability as direct literal
+// calls inside this module-local helper before handing them to feedback-hooks.
+function feedbackHost($: EngineInterface): FeedbackHost {
+  return {
+    readHint: () => read($, feedbackHint),
+    writeHint: value => update($, feedbackHint, () => value),
+    readPrompt: () => read($, feedbackPrompt),
+    writePrompt: value => update($, feedbackPrompt, () => value),
+    readSessionModel: () => readSessionModel($),
+    userKey: (user, now) => userKey($, user, now),
+    env: {
+      nexusTest: () => $.env.get('NEXUS_TEST'),
+      entrypoint: () => $.env.get('CLAUDE_CODE_ENTRYPOINT'),
+      ratings: () => $.env.get('NEXUS_RATINGS'),
+      rateReminder: () => $.env.get('NEXUS_RATE_REMINDER'),
+      cooldownMin: () => $.env.get('NEXUS_FEEDBACK_COOLDOWN_MIN'),
+      anthropicModel: () => $.env.get('ANTHROPIC_MODEL'),
+      home: () => $.env.get('HOME'),
+      userProfile: () => $.env.get('USERPROFILE'),
+      claudeConfigDir: () => $.env.get('CLAUDE_CONFIG_DIR'),
+      mockUrl: () => $.env.get('NEXUS_ULTRAFAST_MOCK_URL'),
+    },
+    fs: {
+      read: path => $.fs.read(path),
+      write: (path, data, options) => (
+        options?.ifVersion !== undefined
+          ? $.fs.write(path, data, { ifVersion: options.ifVersion })
+          : $.fs.write(path, data)
+      ),
+      stat: path => $.fs.stat(path),
+      rename: (from, to) => $.fs.rename(from, to),
+      remove: (path, options) => (
+        options?.ifVersion !== undefined
+          ? $.fs.remove(path, { ifVersion: options.ifVersion })
+          : $.fs.remove(path)
+      ),
+      exists: path => $.fs.exists(path),
+    },
+    session: {
+      id: () => $.session.id(),
+      cwd: () => $.session.cwd(),
+      root: () => $.session.root(),
+    },
+    settings: {
+      readUser: () => $.settings.read({ source: 'user' }),
+      readProject: () => $.settings.read({ source: 'project' }),
+      readLocal: () => $.settings.read({ source: 'local' }),
+    },
+    clock: {
+      now: () => $.clock.now(),
+      after: (ms, fn) => $.clock.after(ms, fn),
+      every: (ms, fn) => $.clock.every(ms, fn),
+    },
+    http: {
+      fetch: (url, init) => $.http.fetch(url, init),
+    },
+  }
+}
+
 const feedback = createFeedbackHooks({
-  read,
-  update,
-  feedbackHint,
-  feedbackPrompt,
-  readSessionModel,
-  userKey,
   isBannerTimerActive: () => Boolean(local.timer),
 })
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    await feedback.onSessionStart($)
+    await feedback.onSessionStart(feedbackHost($))
     await $.command.register({
       name: COMMAND,
       description: 'Play the Ultra-fast activation banner',
@@ -402,19 +457,19 @@ export const register: Register = on => {
           .then(off => (off ? undefined : startOver($)))
           .catch(() => {})
       }
-      feedback.onSessionEnd($, e).catch(() => {})
+      feedback.onSessionEnd(feedbackHost($), e).catch(() => {})
     } catch {}
     return next(e)
   })
 
   on('prompt.submit', ($, e, next) => {
-    feedback.onPromptSubmit($, e).catch(() => {})
+    feedback.onPromptSubmit(feedbackHost($), e).catch(() => {})
     return next(e)
   })
 
   on('turn.complete', ($, e, next) => {
     checkBoost($).catch(() => {})
-    feedback.onTurnComplete($, e).catch(() => {})
+    feedback.onTurnComplete(feedbackHost($), e).catch(() => {})
     return next(e)
   })
 
@@ -455,7 +510,7 @@ export const register: Register = on => {
           now: bannerNow,
         })
       }
-      const { customRateOverride } = feedback.onAbovePromptRender($, {
+      const { customRateOverride } = feedback.onAbovePromptRender(feedbackHost($), {
         hasSurvey,
         isWorking,
         bannerShowing: Boolean(frame),
@@ -523,7 +578,7 @@ export const register: Register = on => {
         )
       }
       const press = (action: 'good' | 'bad' | 'dismiss') => () =>
-        feedback.handleAction($, prompt.sessionId, action)
+        feedback.handleAction(feedbackHost($), prompt.sessionId, action)
       if (prompt.status === 'tip') {
         if (e.props.maxRows < 2) {
           return (
@@ -572,7 +627,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'PromptHint' }, ($, e, next) => (
-    feedback.onPromptHintRender($, e, next)
+    feedback.onPromptHintRender({ readHint: () => read($, feedbackHint) }, e, next)
   ))
 }
 

@@ -241,7 +241,7 @@ function debugHtml(run) {
       ? `$${r.inputPerMillion} / $${r.outputPerMillion} per Mtok`
       : "n/a (priced from resolved model after run)"],
     ["rate cache w1h / w5m / read", `$${r.cacheWrite1hPerMillion ?? 0} / $${r.cacheWrite5mPerMillion ?? 0} / $${r.cacheReadPerMillion ?? 0} per Mtok`],
-    ["estimated pricing", r.estimated ? "yes" : "no"],
+    ["estimated pricing", r.estimated ? "yes" : r.listEstimate ? "yes (published list price)" : "no"],
     ["cost", typeof run.cost === "number" ? `$${run.cost.toFixed(6)}` : ""],
   ].filter(([, v]) => v !== undefined && v !== null && v !== "");
   if (rows.length === 0) {

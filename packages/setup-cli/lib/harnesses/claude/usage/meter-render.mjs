@@ -70,11 +70,12 @@ export function agentPaneWorthShowing(list) {
  * @returns {[string, number]} rendered badges and their printable width
  */
 export function renderBadges(turn, colorOf) {
-  if (!turn.models.length) return [`${GHOST}··${R}`, 2];
-  let short = turn.models.map(badgeName);
+  const models = turn.models;
+  if (!models.length) return [`${GHOST}··${R}`, 2];
+  let short = models.map(badgeName);
   if (short.join("+").length > MODEL_COL) {
-    short = turn.models.map((m) => badgeName(m)
-      .slice(0, Math.max(1, Math.floor(MODEL_COL / turn.models.length) - 1)));
+    short = models.map((m) => badgeName(m)
+      .slice(0, Math.max(1, Math.floor(MODEL_COL / models.length) - 1)));
   }
   let raw = short.join("+");
   // Even 1-char initials overflow with enough models, and the turn row pads
@@ -92,10 +93,10 @@ export function renderBadges(turn, colorOf) {
     }
     short = short.slice(0, fit.length || 1);
     raw = `${short.join("+")}+`;
-    const parts = short.map((s, i) => `${colorOf(turn.models[i])}${s}${R}`);
+    const parts = short.map((s, i) => `${colorOf(models[i])}${s}${R}`);
     return [`${parts.join("+")}${GHOST}+${R}`, raw.length];
   }
-  const parts = turn.models.map((m, i) => `${colorOf(m)}${short[i]}${R}`);
+  const parts = models.map((m, i) => `${colorOf(m)}${short[i]}${R}`);
   return [parts.join("+"), raw.length];
 }
 
@@ -217,7 +218,7 @@ export function renderFooter({ totals, unpriced, peers, agentLabel, colorOf, wid
   const lines = [];
   for (const [key, t] of totals) {
     const c = colorOf(key);
-    const fill = grand ? Math.floor((t.cost / grand) * barw) : 0;
+    const fill = grand ? Math.max(0, Math.min(barw, Math.floor((t.cost / grand) * barw))) : 0;
     const bar = barw ? `${c}${"█".repeat(fill)}${R}${D}${"░".repeat(barw - fill)}${R} ` : "";
     const share = `${grand ? ((t.cost / grand) * 100).toFixed(0) : "0"}%`.padStart(SHARE_COL);
     // Full priced label (turn badges stay compact): truncating here would make

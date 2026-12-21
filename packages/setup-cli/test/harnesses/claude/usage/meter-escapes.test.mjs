@@ -5,7 +5,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import { runUsageMeter } from "../../../../lib/harnesses/claude/usage/meter.mjs";
+import { setServerlessCatalogSnapshot } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { hasControlChars, sanitize, sanitizeSingleLine } from "../../../../lib/ui/sanitize.mjs";
+
+setServerlessCatalogSnapshot(null);
 
 const ESC = String.fromCharCode(27);
 const BEL = String.fromCharCode(7);
@@ -52,6 +55,11 @@ async function renderPrompts(prompts, model = "glm-5p2") {
 }
 
 describe("usage meter strips terminal escapes from prompt text", () => {
+  it("keeps attributed router IDs on one terminal line", async () => {
+    const out = await renderPrompts(["a turn"], "accounts/test\raccount/routers/unpriced-example-ultrafast");
+    assert.doesNotMatch(out, /\r/);
+    assert.match(out, /unpriced-example-ultrafast/);
+  });
   it("emits no control characters for any escape-bearing prompt", async () => {
     const out = await renderPrompts([
       `start ${ESC}[2J${ESC}[H PWNED`,

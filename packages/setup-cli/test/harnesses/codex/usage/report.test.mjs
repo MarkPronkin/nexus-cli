@@ -312,6 +312,23 @@ describe("codex usage", () => {
     });
   });
 
+  it("still looks up a call priced only by a Google list estimate, to learn who billed it", async () => {
+    const { setListPriceCacheRates, clearListPriceCache } = await import("../../../../lib/pricing/list-price-cache.mjs");
+    setListPriceCacheRates({ google: { "example-google-model": { label: "Example Google Model", input: 3, output: 15, cacheRead: 0.15, cacheWrite5m: 3, cacheWrite1h: 3 } } });
+    try {
+      await withCodexHome(async (home, codexHome) => {
+        const { readCodexSessionTree, codexServedLookup } = await import("../../../../lib/harnesses/codex/usage/report.mjs");
+        const parentPath = await writeRollout(codexHome, "01", PARENT, [
+          meta(PARENT), ...turn("t1", "example-google-model"), call("t1", "r_google", 100, 0, 10),
+        ]);
+        const lookup = codexServedLookup(await readCodexSessionTree({ codexHome, sessionPath: parentPath }));
+        assert.deepEqual(lookup.calls.map((c) => c.key), ["r_google"]);
+      });
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
   it("puts undated calls after the dated ones in a session's lookup, without unsorting the rest", async () => {
     await withCodexHome(async (home, codexHome) => {
       const { readCodexSessionTree, codexServedLookup } = await import("../../../../lib/harnesses/codex/usage/report.mjs");

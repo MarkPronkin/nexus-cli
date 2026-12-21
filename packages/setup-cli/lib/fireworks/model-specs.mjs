@@ -496,14 +496,24 @@ function fastSpecSlugForBase(baseSlug, routerShortId) {
   return baseSlug.endsWith("-fast") ? baseSlug : `${baseSlug}-fast`;
 }
 
-export function resolveSpecSlug(modelRef) {
+export const foldModelVersion = (model) => model.toLowerCase().replace(/(\d)\.(\d)/g, "$1p$2");
+
+export function canonicalSpecShortId(modelRef) {
   const shortId = specShortIdFromModelRef(modelRef);
   if (FIREWORKS_MODEL_SPECS[shortId]) {
     return shortId;
   }
-  const folded = String(shortId).toLowerCase().replace(/(\d)\.(\d)/g, "$1p$2");
+  const folded = foldModelVersion(shortId);
   if (folded !== shortId && FIREWORKS_MODEL_SPECS[folded]) {
     return folded;
+  }
+  return shortId;
+}
+
+export function resolveSpecSlug(modelRef) {
+  const shortId = canonicalSpecShortId(modelRef);
+  if (FIREWORKS_MODEL_SPECS[shortId]) {
+    return shortId;
   }
   const baseModelId = resolveLiveRouterBaseModelId(modelRef);
   if (baseModelId) {
