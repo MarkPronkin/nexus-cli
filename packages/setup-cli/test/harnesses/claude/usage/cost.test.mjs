@@ -73,6 +73,20 @@ describe("usage totals", () => {
     assert.equal(split.combined.input, 107);
   });
 
+  it("keeps a Google list estimate out of both owners but in combined", () => {
+    const split = billingTotalsForRows([
+      { fireworks: true, priced: true, input: 100, cost: 0.2 },
+      { fireworks: false, priced: true, listEstimate: true, input: 50, cost: 0.4 },
+      { fireworks: true, priced: true, listEstimate: true, input: 25, cost: 0.8 },
+    ]);
+    assert.equal(split.fireworks.cost, 0.2);
+    assert.equal(split.fireworks.input, 100);
+    assert.equal(split.provider.cost, 0);
+    assert.equal(split.provider.input, 0);
+    assert.ok(Math.abs(split.combined.cost - 1.4) < 1e-12, String(split.combined.cost));
+    assert.equal(split.combined.input, 175);
+  });
+
   it("matches the combined cost to within float rounding, not exactly", () => {
     const split = billingTotalsForRows([
       { fireworks: true, priced: true, cost: 0.1 },

@@ -409,6 +409,19 @@ test("browser: compare.html is self-contained and inlines both apps", () => {
   assert.match(html, /4×/);
 });
 
+test("browser: debug details call a published list-price estimate estimated", () => {
+  const result = sampleResult();
+  result.fireworks.rates = { ...result.fireworks.rates, listEstimate: true };
+  const html = buildCompareHtml({
+    result,
+    incumbentAppHtml: "", fireworksAppHtml: "",
+    incumbentRunnable: false, fireworksRunnable: false,
+    incumbentLabel: "A", fireworksLabel: "B",
+    copySummary: "",
+  });
+  assert.match(html, /yes \(published list price\)/);
+});
+
 test("browser: the copy summary stays inside its script as a string", () => {
   const summary = "Raced </script><script>window.pwned=1</script> $& $' vs GLM";
   const html = buildCompareHtml({

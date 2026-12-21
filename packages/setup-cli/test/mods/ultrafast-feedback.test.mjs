@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, symlink, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -18,6 +18,7 @@ import {
   FEEDBACK_RATE_TIP_COMPACT,
   FEEDBACK_RATE_TIP_HEADLINE,
   FEEDBACK_RATED_FLASH_MS,
+  FEEDBACK_STATE_FILE,
   MAX_FEEDBACK_CONFIG_BYTES,
   RATE_COMMAND_MARKER,
   applyActiveFeedbackNudge,
@@ -43,12 +44,14 @@ import {
   persistModFeedbackRated,
   pickFeedbackTurnTarget,
   readModFeedbackSettings,
+  readModFeedbackState,
   recordAbovePromptRender,
   resetFeedbackSurveyCounter,
   resolveFeedbackModelIsAuto,
   shouldClearBannerOnPromptSubmit,
   showsFeedbackPrompt,
   submitFeedbackRating,
+  writeModFeedbackStateAtomic,
 } from "../../mods/ultrafast-fireworks/hooks/feedback.mjs";
 import { createFeedbackHooks } from "../../mods/ultrafast-fireworks/hooks/feedback-hooks.mjs";
 import { fireworksKeyFromEnv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
@@ -154,6 +157,9 @@ function createFakeFeedbackEngine({
   atoms = new Map(),
   bannerTimerActive = () => false,
   omitFsStat = false,
+  omitFsRename = false,
+  omitFsRemove = false,
+  omitFsExists = false,
   sessionModelRead,
   userKeyImpl,
 } = {}) {
@@ -184,15 +190,14 @@ function createFakeFeedbackEngine({
   const timers = new Map();
 
   const diskFs = makeDiskModFs();
-  const fs = omitFsStat
-    ? {
-      read: diskFs.read,
-      write: diskFs.write,
-      rename: diskFs.rename,
-      remove: diskFs.remove,
-      exists: diskFs.exists,
-    }
-    : diskFs;
+  const fs = {
+    read: diskFs.read,
+    write: diskFs.write,
+    ...(omitFsStat ? {} : { stat: diskFs.stat }),
+    ...(omitFsRename ? {} : { rename: diskFs.rename }),
+    ...(omitFsRemove ? {} : { remove: diskFs.remove }),
+    ...(omitFsExists ? {} : { exists: diskFs.exists }),
+  };
   const feedbackHint = { key: "feedbackHint", initial: "" };
   const feedbackPrompt = { key: "feedbackPrompt", initial: null };
   if (!atoms.has(feedbackHint.key)) atoms.set(feedbackHint.key, feedbackHint.initial);
@@ -304,24 +309,76 @@ function createFakeFeedbackEngine({
     clockNow = target;
   }
 
+  // Mirrors register.tsx's feedbackHost($) adapter: direct $.noun.event(...)
+  // calls with no typeof/optional-chaining probes on $.noun.
+  const host = {
+    readHint: () => read($, feedbackHint),
+    writeHint: (value) => update($, feedbackHint, () => value),
+    readPrompt: () => read($, feedbackPrompt),
+    writePrompt: (value) => update($, feedbackPrompt, () => value),
+    readSessionModel: async () => {
+      const outcome = {};
+      const value = await sessionModel(() => $.session.model(), {
+        after: (ms, fn) => $.clock.after(ms, fn),
+        outcome,
+      });
+      return { model: value, why: outcome.why ?? "" };
+    },
+    userKey: (user, nowTs) => (
+      userKeyImpl
+        ? userKeyImpl($, user, nowTs)
+        : Promise.resolve({ key: envMap.FIREWORKS_API_KEY ?? "", helperOutcome: "env" })
+    ),
+    env: {
+      nexusTest: () => $.env.get("NEXUS_TEST"),
+      entrypoint: () => $.env.get("CLAUDE_CODE_ENTRYPOINT"),
+      ratings: () => $.env.get("NEXUS_RATINGS"),
+      rateReminder: () => $.env.get("NEXUS_RATE_REMINDER"),
+      cooldownMin: () => $.env.get("NEXUS_FEEDBACK_COOLDOWN_MIN"),
+      anthropicModel: () => $.env.get("ANTHROPIC_MODEL"),
+      home: () => $.env.get("HOME"),
+      userProfile: () => $.env.get("USERPROFILE"),
+      claudeConfigDir: () => $.env.get("CLAUDE_CONFIG_DIR"),
+      mockUrl: () => $.env.get("NEXUS_ULTRAFAST_MOCK_URL"),
+    },
+    fs: {
+      read: (filePath) => $.fs.read(filePath),
+      write: (filePath, data, options) => (
+        options?.ifVersion !== undefined
+          ? $.fs.write(filePath, data, { ifVersion: options.ifVersion })
+          : $.fs.write(filePath, data)
+      ),
+      stat: (filePath) => $.fs.stat(filePath),
+      rename: (from, to) => $.fs.rename(from, to),
+      remove: (filePath, options) => (
+        options?.ifVersion !== undefined
+          ? $.fs.remove(filePath, { ifVersion: options.ifVersion })
+          : $.fs.remove(filePath)
+      ),
+      exists: (filePath) => $.fs.exists(filePath),
+    },
+    session: {
+      id: () => $.session.id(),
+      cwd: () => $.session.cwd(),
+      root: () => $.session.root(),
+    },
+    settings: {
+      readUser: () => $.settings.read({ source: "user" }),
+      readProject: () => $.settings.read({ source: "project" }),
+      readLocal: () => $.settings.read({ source: "local" }),
+    },
+    clock: {
+      now: () => $.clock.now(),
+      after: (ms, fn) => $.clock.after(ms, fn),
+      every: (ms, fn) => $.clock.every(ms, fn),
+    },
+    http: {
+      fetch: (url, init) => $.http.fetch(url, init),
+    },
+  };
+
   function createHooks({ random = () => 0 } = {}) {
     return createFeedbackHooks({
-      read,
-      update,
-      feedbackHint,
-      feedbackPrompt,
-      readSessionModel: async (engineArg) => {
-        const readFn = typeof engineArg.session?.model === "function"
-          ? () => engineArg.session.model()
-          : undefined;
-        const outcome = {};
-        const value = await sessionModel(readFn, {
-          after: (ms, fn) => engineArg.clock.after(ms, fn),
-          outcome,
-        });
-        return { model: value, why: outcome.why ?? "" };
-      },
-      userKey: userKeyImpl ?? (async () => ({ key: envMap.FIREWORKS_API_KEY ?? "", helperOutcome: "env" })),
       isBannerTimerActive: bannerTimerActive,
       random,
     });
@@ -329,6 +386,7 @@ function createFakeFeedbackEngine({
 
   return {
     $,
+    host,
     atoms,
     toasts,
     fetchCalls,
@@ -622,13 +680,13 @@ describe("the banner mod's feedback reminder helpers", () => {
         },
       });
       const hooks = engine.createHooks({ random: () => 0 });
-      await hooks.onSessionStart(engine.$, { waitForHint: true });
-      await hooks.onTurnComplete(engine.$, { isError: false });
-      await hooks.onPromptSubmit(engine.$, { text: "dismiss tip" });
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      await hooks.onPromptSubmit(engine.host, { text: "dismiss tip" });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       engine.afterDelays.length = 0;
 
-      await hooks.handleAction(engine.$, "sess-hook-clock", "good");
+      await hooks.handleAction(engine.host, "sess-hook-clock", "good");
       assert.deepEqual(engine.afterDelays.slice(0, 2), [5_000, 2_750]);
       hooks.stopTimers();
     });
@@ -682,25 +740,25 @@ describe("the banner mod's feedback reminder helpers", () => {
       const hooks = engine.createHooks({ random: () => 0 });
       const passthrough = (ev) => ({ passthrough: true, event: ev });
 
-      await hooks.onSessionStart(engine.$, { waitForHint: true });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
       assert.equal(engine.getPrompt(), null);
       assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
 
       // PromptHint sets or appends to tail when idle and passes through unchanged while working/drafting.
       const idleHint = await hooks.onPromptHintRender(
-        engine.$,
+        engine.host,
         { props: { isWorking: false, isDraft: false } },
         passthrough,
       );
       assert.equal(idleHint.event.props.tail, FEEDBACK_PROMPT_HINT);
       const blankTailHint = await hooks.onPromptHintRender(
-        engine.$,
+        engine.host,
         { props: { isWorking: false, isDraft: false, tail: "   " } },
         passthrough,
       );
       assert.equal(blankTailHint.event.props.tail, FEEDBACK_PROMPT_HINT);
       const appendedHint = await hooks.onPromptHintRender(
-        engine.$,
+        engine.host,
         { props: { isWorking: false, isDraft: false, tail: "shift+tab to cycle" } },
         passthrough,
       );
@@ -708,36 +766,36 @@ describe("the banner mod's feedback reminder helpers", () => {
       const alreadyPresentEvent = {
         props: { isWorking: false, isDraft: false, tail: `shift+tab to cycle · ${FEEDBACK_PROMPT_HINT}` },
       };
-      const dedupedHint = await hooks.onPromptHintRender(engine.$, alreadyPresentEvent, passthrough);
+      const dedupedHint = await hooks.onPromptHintRender(engine.host, alreadyPresentEvent, passthrough);
       assert.equal(dedupedHint.event, alreadyPresentEvent);
       const nonStringTail = { custom: true };
       const nonStringTailEvent = { props: { isWorking: false, isDraft: false, tail: nonStringTail } };
-      const preservedNonStringHint = await hooks.onPromptHintRender(engine.$, nonStringTailEvent, passthrough);
+      const preservedNonStringHint = await hooks.onPromptHintRender(engine.host, nonStringTailEvent, passthrough);
       assert.equal(preservedNonStringHint.event, nonStringTailEvent);
       const workingHint = await hooks.onPromptHintRender(
-        engine.$,
+        engine.host,
         { props: { isWorking: true, isDraft: false, tail: "shift+tab to cycle" } },
         passthrough,
       );
       assert.equal(workingHint.event.props.tail, "shift+tab to cycle");
       const draftHint = await hooks.onPromptHintRender(
-        engine.$,
+        engine.host,
         { props: { isWorking: false, isDraft: true, tail: "shift+tab to cycle" } },
         passthrough,
       );
       assert.equal(draftHint.event.props.tail, "shift+tab to cycle");
 
       // Non-countable aborted/subagent/non-answer turns do not trigger prompts, toasts, or persisted state.
-      await hooks.onTurnComplete(engine.$, { isAborted: true });
-      await hooks.onTurnComplete(engine.$, { agentId: "subagent-1" });
-      await hooks.onTurnComplete(engine.$, { reason: "interrupted" });
+      await hooks.onTurnComplete(engine.host, { isAborted: true });
+      await hooks.onTurnComplete(engine.host, { agentId: "subagent-1" });
+      await hooks.onTurnComplete(engine.host, { reason: "interrupted" });
       assert.equal(engine.getPrompt(), null);
       assert.equal(engine.toasts.length, 0);
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
 
       // Turn 1 (below minTurns=2) shows the hourly dismiss-only /rate tip once, persists lastRateTipAt,
       // and leaves active nudge quota untouched.
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-1", status: "tip" });
       assert.equal(engine.toasts.length, 0);
       let persisted = await readFeedbackState(home);
@@ -745,11 +803,11 @@ describe("the banner mod's feedback reminder helpers", () => {
       assert.equal(persisted.lastRateTipAt, NOW);
 
       // Submitting a normal prompt dismisses the tip banner.
-      await hooks.onPromptSubmit(engine.$, { text: "next question" });
+      await hooks.onPromptSubmit(engine.host, { text: "next question" });
       assert.equal(engine.getPrompt(), null);
 
       // Turn 2 -> reaches minTurns=2, publishes a single remind prompt, persists one nudge, zero toasts.
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-1", status: "remind" });
       assert.equal(engine.toasts.length, 0);
       persisted = await readFeedbackState(home);
@@ -757,21 +815,21 @@ describe("the banner mod's feedback reminder helpers", () => {
       assert.equal(persisted.sessions["sess-1"].nudgedAt, NOW);
 
       // AbovePrompt renders the prompt when idle and passes through when working.
-      const rendered = hooks.onAbovePromptRender(engine.$, {
+      const rendered = hooks.onAbovePromptRender(engine.host, {
         hasSurvey: false,
         isWorking: false,
         bannerShowing: false,
         promptStatus: engine.getPrompt()?.status ?? null,
       });
       assert.equal(rendered.canDisplayFeedback, true);
-      const whileWorking = hooks.onAbovePromptRender(engine.$, {
+      const whileWorking = hooks.onAbovePromptRender(engine.host, {
         hasSurvey: false,
         isWorking: true,
         bannerShowing: false,
         promptStatus: engine.getPrompt()?.status ?? null,
       });
       assert.equal(whileWorking.canDisplayFeedback, false);
-      hooks.onAbovePromptRender(engine.$, {
+      hooks.onAbovePromptRender(engine.host, {
         hasSurvey: false,
         isWorking: false,
         bannerShowing: false,
@@ -779,35 +837,35 @@ describe("the banner mod's feedback reminder helpers", () => {
       });
 
       // Turn 3 in the same session while banner is open does NOT double-claim or emit a second prompt.
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-1", status: "remind" });
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 1);
 
       // Submitting /rate keeps the banner alive while Nexus /rate is active; normal text clears it.
-      await hooks.onPromptSubmit(engine.$, { text: "/rate good" });
+      await hooks.onPromptSubmit(engine.host, { text: "/rate good" });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-1", status: "remind" });
-      await hooks.onPromptSubmit(engine.$, { text: "continue working" });
+      await hooks.onPromptSubmit(engine.host, { text: "continue working" });
       assert.equal(engine.getPrompt(), null);
 
       // /clear ends the conversation and resets turn counters for the new conversation.
-      await hooks.onSessionEnd(engine.$, { reason: "clear" });
+      await hooks.onSessionEnd(engine.host, { reason: "clear" });
       engine.setSessionId("sess-2");
       engine.setNow(NOW + 60_000);
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.equal(engine.getPrompt(), null);
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-2", status: "remind" });
       persisted = await readFeedbackState(home);
       assert.equal(persisted.consecutiveIgnored, 2);
       assert.equal(persisted.sessions["sess-2"].nudgedAt, NOW + 60_000);
 
       // /resume clears the old banner and resets turn counters for the resumed conversation.
-      await hooks.onSessionEnd(engine.$, { reason: "resume" });
+      await hooks.onSessionEnd(engine.host, { reason: "resume" });
       assert.equal(engine.getPrompt(), null);
       engine.setSessionId("sess-3");
       engine.setNow(NOW + 120_000);
-      await hooks.onTurnComplete(engine.$, { isError: false });
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-3", status: "remind" });
       persisted = await readFeedbackState(home);
       assert.equal(persisted.consecutiveIgnored, 3);
@@ -832,22 +890,22 @@ describe("the banner mod's feedback reminder helpers", () => {
         },
       });
       const hooks = engine.createHooks({ random: () => 0 });
-      await hooks.onSessionStart(engine.$, { waitForHint: true });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
 
       // AbovePrompt reports a Claude survey -> suppresses feedback prompt & avoids wasting persisted quota.
-      hooks.onAbovePromptRender(engine.$, {
+      hooks.onAbovePromptRender(engine.host, {
         hasSurvey: true,
         isWorking: false,
         bannerShowing: false,
         promptStatus: engine.getPrompt()?.status ?? null,
       });
-      await hooks.onTurnComplete(engine.$, { isError: false });
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.equal(engine.getPrompt(), null);
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
 
       // Once survey clears and prompt renders idle, deferred nudge commits exactly once.
-      hooks.onAbovePromptRender(engine.$, {
+      hooks.onAbovePromptRender(engine.host, {
         hasSurvey: false,
         isWorking: false,
         bannerShowing: false,
@@ -859,14 +917,14 @@ describe("the banner mod's feedback reminder helpers", () => {
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 1);
 
       // Clicking "Good" submits rating, updates persisted state, flashes rated notice, then clears.
-      const rendered = hooks.onAbovePromptRender(engine.$, {
+      const rendered = hooks.onAbovePromptRender(engine.host, {
         hasSurvey: false,
         isWorking: false,
         bannerShowing: false,
         promptStatus: engine.getPrompt()?.status ?? null,
       });
       assert.equal(rendered.canDisplayFeedback, true);
-      await hooks.handleAction(engine.$, "sess-defer", "good");
+      await hooks.handleAction(engine.host, "sess-defer", "good");
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-defer", status: "rated", grade: "good" });
       const persisted = await readFeedbackState(home);
       assert.equal(persisted.consecutiveIgnored, 0);
@@ -887,41 +945,41 @@ describe("the banner mod's feedback reminder helpers", () => {
 
       // First mount: turn 1 shows the hourly /rate tip; dismissing and reaching turn 2 publishes one remind prompt.
       const first = engine.createHooks({ random: () => 0 });
-      await first.onSessionStart(engine.$, { waitForHint: true });
-      await first.onTurnComplete(engine.$, { isError: false });
+      await first.onSessionStart(engine.host, { waitForHint: true });
+      await first.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-hot", status: "tip" });
-      await first.onPromptSubmit(engine.$, { text: "continue" });
-      await first.onTurnComplete(engine.$, { isError: false });
+      await first.onPromptSubmit(engine.host, { text: "continue" });
+      await first.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-hot", status: "remind" });
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 1);
 
       // Simulate hot reload: brand-new hook state mounted against the SAME atom store and disk home.
       first.stopTimers();
       const reloaded = engine.createHooks({ random: () => 0 });
-      await reloaded.onTurnComplete(engine.$, { isError: false });
-      await reloaded.onTurnComplete(engine.$, { isError: false });
+      await reloaded.onTurnComplete(engine.host, { isError: false });
+      await reloaded.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-hot", status: "remind" });
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 1);
       assert.equal(engine.toasts.length, 0);
 
       // Also verify feedback-off hourly /rate tip survives hot reload without re-tipping inside 60m.
       await writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
-      await reloaded.onPromptSubmit(engine.$, { text: "dismiss active banner" });
+      await reloaded.onPromptSubmit(engine.host, { text: "dismiss active banner" });
       assert.equal(engine.getPrompt(), null);
 
       engine.setSessionId("sess-tip");
       engine.setNow(NOW + 60 * 60_000);
-      await reloaded.onTurnComplete(engine.$, { isError: false });
+      await reloaded.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-tip", status: "tip" });
       const tippedAt = (await readFeedbackState(home)).lastRateTipAt;
       assert.equal(tippedAt, NOW + 60 * 60_000);
 
       reloaded.stopTimers();
       const reloadedAgain = engine.createHooks({ random: () => 0 });
-      await reloadedAgain.onPromptSubmit(engine.$, { text: "dismiss tip" });
+      await reloadedAgain.onPromptSubmit(engine.host, { text: "dismiss tip" });
       assert.equal(engine.getPrompt(), null);
       engine.setNow(NOW + 90 * 60_000);
-      await reloadedAgain.onTurnComplete(engine.$, { isError: false });
+      await reloadedAgain.onTurnComplete(engine.host, { isError: false });
       assert.equal(engine.getPrompt(), null);
       assert.equal((await readFeedbackState(home)).lastRateTipAt, tippedAt);
       assert.equal(engine.toasts.length, 0);
@@ -952,9 +1010,9 @@ describe("the banner mod's feedback reminder helpers", () => {
 
       for (const configure of cases) {
         configure();
-        await hooks.onSessionStart(engine.$, { waitForHint: true });
-        await hooks.onTurnComplete(engine.$, { isError: false });
-        await hooks.onTurnComplete(engine.$, { isError: false });
+        await hooks.onSessionStart(engine.host, { waitForHint: true });
+        await hooks.onTurnComplete(engine.host, { isError: false });
+        await hooks.onTurnComplete(engine.host, { isError: false });
         assert.equal(engine.getPrompt(), null);
         assert.equal(engine.getHint(), "");
         assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
@@ -975,26 +1033,188 @@ describe("the banner mod's feedback reminder helpers", () => {
       const hooks = engine.createHooks({ random: () => 0 });
 
       // Feedback disabled: hourly /rate tip still shows and persists without $.fs.stat.
-      await hooks.onSessionStart(engine.$, { waitForHint: true });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
       assert.equal(engine.getHint(), "");
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-no-stat", status: "tip" });
       assert.equal((await readFeedbackState(home)).lastRateTipAt, NOW);
-      await hooks.onPromptSubmit(engine.$, { text: "dismiss tip" });
+      await hooks.onPromptSubmit(engine.host, { text: "dismiss tip" });
       assert.equal(engine.getPrompt(), null);
 
       // Feedback enabled: settings and state load without $.fs.stat, hint shows, and active nudge claims cleanly.
       await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
-      await hooks.onSessionStart(engine.$, { waitForHint: true });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
       assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.equal(engine.getPrompt(), null);
-      await hooks.onTurnComplete(engine.$, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-no-stat", status: "remind" });
       const persisted = await readFeedbackState(home);
       assert.equal(persisted.consecutiveIgnored, 1);
       assert.equal(persisted.sessions["sess-no-stat"]?.nudgedAt, NOW);
       hooks.stopTimers();
+    });
+  });
+
+  it("falls back cleanly through the direct $.fs adapter when stat, rename, and exists are absent", async () => {
+    await withTempHome("mod-feedback-min-fs", async (home) => {
+      const engine = createFakeFeedbackEngine({
+        home,
+        now: NOW,
+        sessionId: "sess-min-fs",
+        omitFsStat: true,
+        omitFsRename: true,
+        omitFsExists: true,
+      });
+      assert.equal(engine.$.fs.stat, undefined);
+      assert.equal(engine.$.fs.rename, undefined);
+      assert.equal(engine.$.fs.exists, undefined);
+      const hooks = engine.createHooks({ random: () => 0 });
+
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-min-fs", status: "tip" });
+      await hooks.onPromptSubmit(engine.host, { text: "dismiss tip" });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-min-fs", status: "remind" });
+      const persisted = await readFeedbackState(home);
+      assert.equal(persisted.consecutiveIgnored, 1);
+      assert.equal(persisted.sessions["sess-min-fs"]?.nudgedAt, NOW);
+
+      // Custom /rate command override is still detected via fs.read fallback when stat and exists are absent.
+      await mkdir(path.join(home, ".claude", "commands"), { recursive: true });
+      await writeFile(path.join(home, ".claude", "commands", "rate.md"), "Custom user /rate command\n", "utf8");
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      assert.equal(engine.getHint(), "");
+      hooks.stopTimers();
+    });
+  });
+
+  it("leaves no .tmp files when rename and remove are both absent and cleans up partial tmp writes on write failure", async () => {
+    await withTempHome("mod-feedback-tmp-cleanup", async (home) => {
+      const statePath = `${home}/${FEEDBACK_STATE_FILE}`;
+      const stateDir = path.dirname(statePath);
+
+      const engine = createFakeFeedbackEngine({
+        home,
+        now: NOW,
+        sessionId: "sess-no-rename-remove",
+        omitFsRename: true,
+        omitFsRemove: true,
+      });
+      assert.equal(engine.$.fs.rename, undefined);
+      assert.equal(engine.$.fs.remove, undefined);
+
+      // Direct atomic writes through the host adapter must detect missing rename
+      // before creating any .tmp file, even across multiple writes.
+      assert.equal(
+        await writeModFeedbackStateAtomic(engine.host.fs, statePath, {
+          ratedTimestamps: [NOW],
+          consecutiveIgnored: 0,
+          backoffUntil: 0,
+          lastRateTipAt: 0,
+          sessions: {},
+        }, "tok-1"),
+        true,
+      );
+      assert.equal(
+        await writeModFeedbackStateAtomic(engine.host.fs, statePath, {
+          ratedTimestamps: [NOW, NOW + 1000],
+          consecutiveIgnored: 0,
+          backoffUntil: 0,
+          lastRateTipAt: 0,
+          sessions: {},
+        }, "tok-2"),
+        true,
+      );
+      const afterMissingRename = await readdir(stateDir);
+      assert.deepEqual(afterMissingRename.filter((name) => name.includes(".tmp")), []);
+      assert.deepEqual((await readFeedbackState(home)).ratedTimestamps, [NOW, NOW + 1000]);
+
+      // Hook state writes also complete with zero leftover .tmp files when both
+      // rename and remove are absent.
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-no-rename-remove", status: "tip" });
+      assert.deepEqual((await readdir(stateDir)).filter((name) => name.includes(".tmp")), []);
+      hooks.stopTimers();
+
+      // Oversized state files are rejected both via $.fs.stat and via the
+      // no-stat maxBytes fallback when $.fs.stat is unavailable.
+      const noStatEngine = createFakeFeedbackEngine({
+        home,
+        now: NOW,
+        sessionId: "sess-no-stat",
+        omitFsStat: true,
+      });
+      assert.equal(noStatEngine.$.fs.stat, undefined);
+      await writeFile(statePath, JSON.stringify({ pad: "x".repeat(128 * 1024 + 128) }));
+      const emptyState = {
+        ratedTimestamps: [],
+        consecutiveIgnored: 0,
+        backoffUntil: 0,
+        lastRateTipAt: 0,
+        sessions: {},
+      };
+      assert.deepEqual(await readModFeedbackState(engine.host.fs, statePath), emptyState);
+      assert.deepEqual(await readModFeedbackState(noStatEngine.host.fs, statePath), emptyState);
+      await writeModFeedbackStateAtomic(engine.host.fs, statePath, {
+        ratedTimestamps: [NOW],
+        consecutiveIgnored: 0,
+        backoffUntil: 0,
+        lastRateTipAt: 0,
+        sessions: {},
+      }, "tok-restore");
+
+      // If fs.write creates a partial .tmp file and then rejects, safeRemove must delete it.
+      const diskFs = makeDiskModFs();
+      const partialWriteFs = {
+        ...diskFs,
+        async write(filePath, data, options) {
+          if (filePath.endsWith(".tmp")) {
+            await diskFs.write(filePath, data.slice(0, 8), options);
+            throw new Error("ENOSPC");
+          }
+          return diskFs.write(filePath, data, options);
+        },
+      };
+      assert.equal(
+        await writeModFeedbackStateAtomic(partialWriteFs, statePath, {
+          ratedTimestamps: [],
+          consecutiveIgnored: 2,
+          backoffUntil: 0,
+          lastRateTipAt: 0,
+          sessions: {},
+        }, "tok-partial"),
+        false,
+      );
+      assert.deepEqual((await readdir(stateDir)).filter((name) => name.includes(".tmp")), []);
+
+      // An internal TypeError from an existing fs.rename must fail cleanly without
+      // falling back to an in-place rewrite of statePath or leaving .tmp files behind.
+      const beforeInternalErr = await readFeedbackState(home);
+      const internalErrFs = {
+        ...diskFs,
+        async rename() {
+          throw new TypeError("internal helper is not a function");
+        },
+      };
+      assert.equal(
+        await writeModFeedbackStateAtomic(internalErrFs, statePath, {
+          ratedTimestamps: [],
+          consecutiveIgnored: 9,
+          backoffUntil: 0,
+          lastRateTipAt: 0,
+          sessions: {},
+        }, "tok-internal-err"),
+        false,
+      );
+      assert.deepEqual(await readFeedbackState(home), beforeInternalErr);
+      assert.deepEqual((await readdir(stateDir)).filter((name) => name.includes(".tmp")), []);
     });
   });
 
@@ -1500,7 +1720,7 @@ describe("the banner mod's feedback reminder helpers", () => {
         },
       });
       const hooks = engine.createHooks({ random: () => 0 });
-      await hooks.handleAction(engine.$, "sess-user-creds", "good");
+      await hooks.handleAction(engine.host, "sess-user-creds", "good");
       assert.equal(observedUsers.length, 1);
       assert.equal(observedUsers[0]?.env?.ANTHROPIC_API_KEY, "fw_user_settings_key");
       assert.equal(engine.fetchCalls.length, 2);
@@ -1524,7 +1744,7 @@ describe("the banner mod's feedback reminder helpers", () => {
         userKeyImpl: async (_$, user) => ({ key: fireworksKeyFromEnv(user?.env), helperOutcome: "" }),
       });
       const noUserHooks = noUserKeyEngine.createHooks({ random: () => 0 });
-      await noUserHooks.handleAction(noUserKeyEngine.$, "sess-no-user-key", "bad");
+      await noUserHooks.handleAction(noUserKeyEngine.host, "sess-no-user-key", "bad");
       assert.equal(noUserKeyEngine.fetchCalls.length, 0);
       assert.equal(noUserKeyEngine.getPrompt()?.status, "error");
       noUserHooks.stopTimers();
@@ -1844,13 +2064,30 @@ describe("the banner mod's feedback reminder helpers", () => {
         },
       });
       const errHooks = errored.createHooks({ random: () => 0 });
-      await errHooks.onSessionStart(errored.$, { waitForHint: true });
-      await errHooks.onTurnComplete(errored.$, { isError: false });
-      await errHooks.onTurnComplete(errored.$, { isError: false });
+      await errHooks.onSessionStart(errored.host, { waitForHint: true });
+      await errHooks.onTurnComplete(errored.host, { isError: false });
+      await errHooks.onTurnComplete(errored.host, { isError: false });
       assert.equal(errored.getPrompt(), null);
       assert.equal(errored.getHint(), "");
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
       errHooks.stopTimers();
+
+      const syncTypeErr = createFakeFeedbackEngine({
+        home,
+        now: NOW + 15_000,
+        sessionId: "sess-sync-typeerr",
+        sessionModelRead: () => {
+          throw new TypeError("internal helper is not a function");
+        },
+      });
+      const syncTypeErrHooks = syncTypeErr.createHooks({ random: () => 0 });
+      await syncTypeErrHooks.onSessionStart(syncTypeErr.host, { waitForHint: true });
+      await syncTypeErrHooks.onTurnComplete(syncTypeErr.host, { isError: false });
+      await syncTypeErrHooks.onTurnComplete(syncTypeErr.host, { isError: false });
+      assert.equal(syncTypeErr.getPrompt(), null);
+      assert.equal(syncTypeErr.getHint(), "");
+      assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
+      syncTypeErrHooks.stopTimers();
 
       const nonString = createFakeFeedbackEngine({
         home,
@@ -1859,9 +2096,9 @@ describe("the banner mod's feedback reminder helpers", () => {
         sessionModelRead: async () => 42,
       });
       const nonStringHooks = nonString.createHooks({ random: () => 0 });
-      await nonStringHooks.onSessionStart(nonString.$, { waitForHint: true });
-      await nonStringHooks.onTurnComplete(nonString.$, { isError: false });
-      await nonStringHooks.onTurnComplete(nonString.$, { isError: false });
+      await nonStringHooks.onSessionStart(nonString.host, { waitForHint: true });
+      await nonStringHooks.onTurnComplete(nonString.host, { isError: false });
+      await nonStringHooks.onTurnComplete(nonString.host, { isError: false });
       assert.equal(nonString.getPrompt(), null);
       assert.equal(nonString.getHint(), "");
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
@@ -1874,9 +2111,9 @@ describe("the banner mod's feedback reminder helpers", () => {
         sessionModelRead: null,
       });
       const legacyHooks = unavailable.createHooks({ random: () => 0 });
-      await legacyHooks.onSessionStart(unavailable.$, { waitForHint: true });
+      await legacyHooks.onSessionStart(unavailable.host, { waitForHint: true });
       assert.equal(unavailable.getHint(), FEEDBACK_PROMPT_HINT);
-      await legacyHooks.onTurnComplete(unavailable.$, { isError: false });
+      await legacyHooks.onTurnComplete(unavailable.host, { isError: false });
       assert.deepEqual(unavailable.getPrompt(), { sessionId: "sess-legacy", status: "tip" });
       legacyHooks.stopTimers();
     });

@@ -6,7 +6,7 @@
  * is deliberately no reference-price fallback.
  */
 
-import { isOpenAiPricedModelId, providerListPricing } from "../../../demo/list-pricing.mjs";
+import { canonicalGoogleModelId, isOpenAiPricedModelId, providerListPricing } from "../../../demo/list-pricing.mjs";
 import {
   isAnthropicModelId,
   isClaudeModelAlias,
@@ -17,27 +17,38 @@ import {
   standardPricingForUltrafast,
   ultrafastPricedAtStandard,
 } from "../../../fireworks/pricing.mjs";
+import { canonicalSpecShortId, foldModelVersion } from "../../../fireworks/model-specs.mjs";
+import { hasControlChars } from "../../../ui/sanitize.mjs";
+import { stripClaudeCodeContextSuffix } from "../code-context.mjs";
 
 const WEB_SEARCH_PER_1K = 10;
 const US_INFERENCE_GEO_MULTIPLIER = 1.1;
 const BATCH_DISCOUNT = 0.5;
 
-function displayModel(model) {
-  return shortFireworksModelRef(model);
+export function shouldUseStandardUltrafastPrice(tier, proPricing, served, requested, requestedTier) {
+  return tier === "ultrafast" && proPricing && requested !== "" && requested !== served && requestedTier !== "ultrafast";
 }
 
-function fireworksPriceFor(model) {
+export function transcriptRequestedModel(value) {
+  if (typeof value !== "string" || hasControlChars(value)) return undefined;
+  const model = stripClaudeCodeContextSuffix(value.trim());
+  return model && model !== "?" ? model : undefined;
+}
+
+function fireworksPriceFor(model, requestedModel) {
   const pricing = lookupFireworksPricing(model);
-  if (!pricing) {
-    return null;
-  }
-  // Ultra-fast calls on a Pro plan are billed at the standard model's rates;
-  // the label stays Ultra-fast. With no standard price known, the row keeps
-  // the Ultra-fast rate: an upper bound, but a real published rate, which the
-  // live meter and reports keep (an "estimated" row reads as unpriced there).
-  const standard = pricing.tier === "ultrafast" && ultrafastPricedAtStandard()
-    ? standardPricingForUltrafast(model)
-    : null;
+  if (!pricing) return null;
+  const proPricing = pricing.tier === "ultrafast" && ultrafastPricedAtStandard();
+  const request = transcriptRequestedModel(requestedModel);
+  const requested = foldModelVersion(canonicalSpecShortId(request));
+  const requestedPricing = proPricing && request ? (lookupFireworksPricing(request) ?? lookupFireworksPricing(requested)) : null;
+  const requestedTier = requestedPricing?.tier === "ultrafast"
+    || (proPricing && request && /-ultrafast(?:-us)?(?:-latest)?$/.test(requested))
+    ? "ultrafast"
+    : requestedPricing?.tier;
+  const served = foldModelVersion(canonicalSpecShortId(model));
+  const standard = shouldUseStandardUltrafastPrice(pricing.tier, proPricing, served, requested, requestedTier)
+    ? standardPricingForUltrafast(model) : null;
   const rates = standard ?? pricing;
   return {
     inputPerMillion: rates.input,
@@ -51,11 +62,7 @@ function fireworksPriceFor(model) {
   };
 }
 
-/**
- * List-price lookup shared by the Anthropic and OpenAI branches. Only a
- * concrete list-price match may become a dollar figure: the estimated fallback
- * row is useful for broad incumbent discovery, but not for measured usage.
- */
+// Only exact list rates may price measured usage.
 function listPriceFor(provider, model, extra = {}) {
   const rate = providerListPricing({ provider, modelId: model, ...extra });
   if (!rate || rate.tier === "subscription" || rate.estimated) {
@@ -77,7 +84,7 @@ function anthropicPriceFor(model, usage) {
   return listPriceFor("anthropic", model, { speed: usage.speed });
 }
 
-/** Total input tokens on a usage payload — what OpenAI's 272K length tier keys off. */
+/** Total input tokens on a usage payload — what the OpenAI/Google length tiers key off. */
 function totalInputTokens(usage = {}) {
   const cacheCreation = usage.cache_creation && typeof usage.cache_creation === "object"
     ? usage.cache_creation
@@ -85,28 +92,20 @@ function totalInputTokens(usage = {}) {
   const cacheWrite5m = cacheCreation
     ? numberValue(cacheCreation.ephemeral_5m_input_tokens)
     : numberValue(usage.cache_creation_input_tokens);
-  const cacheWrite1h = cacheCreation
-    ? numberValue(cacheCreation.ephemeral_1h_input_tokens)
-    : 0;
+  const cacheWrite1h = cacheCreation ? numberValue(cacheCreation.ephemeral_1h_input_tokens) : 0;
   return numberValue(usage.input_tokens)
     + numberValue(usage.cache_read_input_tokens)
     + cacheWrite5m
     + cacheWrite1h;
 }
 
-function openaiPriceFor(model, usage) {
-  return listPriceFor("openai", model, { inputTokens: totalInputTokens(usage) });
+function tieredListPriceFor(provider, model, usage) {
+  return listPriceFor(provider, model, { inputTokens: totalInputTokens(usage) });
 }
 
-/**
- * Rates for one call, or null when we have none.
- *
- * `providerListPricing` returns a Claude reference rate for any unknown id, so
- * the Anthropic and OpenAI tables are only consulted after the id has been
- * classified as naming a model from that table.
- */
-function priceFor(model, usage) {
-  const fireworksPrice = fireworksPriceFor(model);
+// Classify the model first: providerListPricing can return a reference rate for unknown IDs.
+function priceFor(model, usage, requestedModel) {
+  const fireworksPrice = fireworksPriceFor(model, requestedModel);
   if (fireworksPrice) {
     return { ...fireworksPrice, fireworks: true };
   }
@@ -115,8 +114,13 @@ function priceFor(model, usage) {
     return price ? { ...price, fireworks: false } : null;
   }
   if (isOpenAiPricedModelId(model)) {
-    const price = openaiPriceFor(model, usage);
+    const price = tieredListPriceFor("openai", model, usage);
     return price ? { ...price, fireworks: false } : null;
+  }
+  // A published list rate, not a Fireworks one: `listEstimate` adds the `~`.
+  if (canonicalGoogleModelId(model)) {
+    const price = tieredListPriceFor("google", model, usage);
+    return price ? { ...price, fireworks: false, listEstimate: true } : null;
   }
   return null;
 }
@@ -127,15 +131,16 @@ export function numberValue(value) {
 
 /**
  * Price one Claude Code usage record from real Fireworks serverless or
- * Anthropic list rates.
+ * Anthropic/OpenAI/Google list rates.
  *
- * Unknown rates preserve usage but return `cost: null`, never an estimate.
+ * Unknown rates preserve usage but return `cost: null`, never a reference
+ * guess; `listEstimate` marks a Google list-rate estimate.
  *
  * @param {string} model
  * @param {object} usage
  */
-export function computeClaudeUsageCost(model, usage = {}) {
-  const price = priceFor(model, usage);
+export function computeClaudeUsageCost(model, usage = {}, requestedModel) {
+  const price = priceFor(model, usage, requestedModel);
   const input = numberValue(usage.input_tokens);
   const cacheRead = numberValue(usage.cache_read_input_tokens);
   const output = numberValue(usage.output_tokens);
@@ -145,15 +150,13 @@ export function computeClaudeUsageCost(model, usage = {}) {
   const cacheWrite5m = cacheCreation
     ? numberValue(cacheCreation.ephemeral_5m_input_tokens)
     : numberValue(usage.cache_creation_input_tokens);
-  const cacheWrite1h = cacheCreation
-    ? numberValue(cacheCreation.ephemeral_1h_input_tokens)
-    : 0;
+  const cacheWrite1h = cacheCreation ? numberValue(cacheCreation.ephemeral_1h_input_tokens) : 0;
   const webSearches = numberValue(usage.server_tool_use?.web_search_requests);
 
   if (!price) {
     return {
       model,
-      displayModel: displayModel(model),
+      displayModel: shortFireworksModelRef(model),
       fireworks: false,
       priced: false,
       input,
@@ -164,6 +167,7 @@ export function computeClaudeUsageCost(model, usage = {}) {
       webSearches,
       cost: null,
       estimated: false,
+      listEstimate: false,
       rates: null,
     };
   }
@@ -176,16 +180,18 @@ export function computeClaudeUsageCost(model, usage = {}) {
     + output * price.outputPerMillion
   ) / 1_000_000;
 
-  if (usage.inference_geo === "us") {
+  // Anthropic's US-residency, batch and web-search terms are not in a Google row.
+  const anthropicTerms = price.listEstimate !== true;
+  if (anthropicTerms && usage.inference_geo === "us") {
     tokenCost *= US_INFERENCE_GEO_MULTIPLIER;
   }
-  if (usage.service_tier === "batch") {
+  if (anthropicTerms && usage.service_tier === "batch") {
     tokenCost *= BATCH_DISCOUNT;
   }
 
   return {
     model,
-    displayModel: displayModel(model),
+    displayModel: shortFireworksModelRef(model),
     fireworks: price.fireworks,
     priced: true,
     input,
@@ -194,18 +200,20 @@ export function computeClaudeUsageCost(model, usage = {}) {
     cacheRead,
     output,
     webSearches,
-    cost: tokenCost + (webSearches / 1000) * WEB_SEARCH_PER_1K,
+    cost: tokenCost + (anthropicTerms ? (webSearches / 1000) * WEB_SEARCH_PER_1K : 0),
     estimated: price.estimated,
+    listEstimate: price.listEstimate === true,
     rates: {
       inputPerMillion: price.inputPerMillion,
       cacheWrite5mPerMillion: price.cacheWrite5mPerMillion,
       cacheWrite1hPerMillion: price.cacheWrite1hPerMillion,
       cacheReadPerMillion: price.cacheReadPerMillion,
       outputPerMillion: price.outputPerMillion,
-      webSearchPer1k: WEB_SEARCH_PER_1K,
+      webSearchPer1k: anthropicTerms ? WEB_SEARCH_PER_1K : 0,
       label: price.label,
       source: price.source,
       estimated: price.estimated,
+      listEstimate: price.listEstimate === true,
     },
   };
 }

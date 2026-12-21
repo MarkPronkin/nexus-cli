@@ -359,7 +359,7 @@ export function priceClaudeUsage({ model, resolvedModel = "", usage }) {
     ? resolvedModel
     : (requestedIsPriced ? requested : (resolvedModel || model));
   return priceModel && usage
-    ? computeClaudeUsageCost(priceModel, usage)
+    ? computeClaudeUsageCost(priceModel, usage, requested)
     : null;
 }
 

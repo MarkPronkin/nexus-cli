@@ -35,7 +35,14 @@ import {
   specShortIdFromModelRef,
 } from "../../fireworks/model-specs.mjs";
 import { lookupFireworksPricing } from "../../fireworks/pricing.mjs";
-import { canonicalOpenAiModelId, dropTrailingQualifier, isOpenAiPricedModelId, providerListPricing, splitCloudLabel } from "../../demo/list-pricing.mjs";
+import {
+  canonicalGoogleModelId,
+  canonicalOpenAiModelId,
+  dropTrailingQualifier,
+  isOpenAiPricedModelId,
+  providerListPricing,
+  splitCloudLabel,
+} from "../../demo/list-pricing.mjs";
 import {
   AUTO_MODEL_ID,
   FIREROUTER_MODEL_ID,
@@ -364,6 +371,12 @@ export function claudeStatusLineModelLabel(modelId) {
       return openai.label;
     }
   }
+  if (canonicalGoogleModelId(id)) {
+    const google = providerListPricing({ provider: "google", modelId: id });
+    if (google?.label && !google.estimated) {
+      return google.label;
+    }
+  }
   const shortId = specShortIdFromModelRef(id) || id;
   if (!/(?:^|-)[a-z]?\d+p\d+(?:-|$)/.test(shortId)) {
     return shortId;
@@ -372,6 +385,20 @@ export function claudeStatusLineModelLabel(modelId) {
   const region = withoutLatest.endsWith("-us") ? " (US)" : "";
   const base = withoutLatest.replace(/-us$/, "");
   return appendLatestRouterSuffix(id, `${prettyModelName(base)}${region}`);
+}
+
+/**
+ * The legend row a call's model id belongs to. List-priced spellings
+ * (`astra`, `gpt-6`, `firerouter/astra`, `vendor/model[1m]`) name one
+ * rate-table row but distinct spec slugs, so without canonicalization one
+ * model renders as two legend rows.
+ * @param {string} modelId
+ * @returns {string}
+ */
+function legendModelId(modelId) {
+  return canonicalOpenAiModelId(modelId)
+    ?? canonicalGoogleModelId(modelId)
+    ?? resolveSpecSlug(modelId);
 }
 
 async function isFile(filePath) {
@@ -386,7 +413,7 @@ async function isFile(filePath) {
  * Fireworks-accurate usage for the session (parent + subagents).
  * @param {string} transcriptPath
  * @param {{ home?: string }} [opts]
- * @returns {Promise<{ cost: number, estimated: boolean, lastModel: string, tps: number | null, models: Array<{ label: string, share: number, calls: number, cost: number }>, cachePct: string } | null>}
+ * @returns {Promise<{ cost: number | null, pricedCost: number, pricedCalls: number, estimated: boolean, lastModel: string, tps: number | null, models: Array<{ label: string, share: number, calls: number, cost: number }>, cachePct: string } | null>}
  */
 export async function claudeStatusLineUsage(transcriptPath, { home = process.env.HOME ?? "" } = {}) {
   const target = String(transcriptPath ?? "").trim();
@@ -403,16 +430,13 @@ export async function claudeStatusLineUsage(transcriptPath, { home = process.env
   ];
   if (allRows.length === 0) {
     return isMaskedResponseModel(lastModel) || isMaskedResponseModel(lastResponseModel)
-      ? { cost: null, estimated: false, lastModel, lastResponseModel, tps: null, models: [], cachePct: "—" }
+      ? { cost: null, pricedCost: 0, pricedCalls: 0, estimated: false, lastModel, lastResponseModel, tps: null, models: [], cachePct: "—" }
       : null;
   }
   /** @type {Map<string, { calls: number, cost: number | null, input: number, cacheRead: number, cacheWrite5m: number, cacheWrite1h: number }>} */
   const byModel = new Map();
   for (const row of allRows) {
-    // OpenAI alias spellings (`astra`, `gpt-6`, `firerouter/astra`) name the
-    // same rate-table row as `gpt-6-astra` but distinct spec slugs, so without
-    // canonicalization one model renders as two legend rows.
-    const sid = canonicalOpenAiModelId(row.model) ?? resolveSpecSlug(row.model);
+    const sid = legendModelId(row.model);
     if (!sid) continue;
     const entry = byModel.get(sid)
       ?? {
@@ -452,7 +476,11 @@ export async function claudeStatusLineUsage(transcriptPath, { home = process.env
     }));
   return {
     cost: report.grandTotals.cost,
-    estimated: report.estimated,
+    // The priced part of a total that `cost: null` withholds: the line shows
+    // the known spend and marks the gap rather than blanking the session.
+    pricedCost: allRows.reduce((sum, row) => sum + (row.cost ?? 0), 0),
+    pricedCalls: allRows.filter((row) => row.cost != null).length,
+    estimated: report.estimated || allRows.some((row) => row.listEstimate === true),
     lastModel,
     lastResponseModel,
     // The parent transcript's own last call: subagent logs carry their own
@@ -464,6 +492,28 @@ export async function claudeStatusLineUsage(transcriptPath, { home = process.env
 }
 
 const MODEL_BAR_WIDTH = 16;
+
+/**
+ * The session total as status-line text, one of four shapes:
+ * - `$0.1234`: every call priced at a published rate;
+ * - `~$0.1234`: every call priced, some at a list-rate estimate;
+ * - `$0.1234 + n/a` (or `~$…`): some calls priced, the rest have no rate, so
+ *   the figure is the known spend and the gap stays visible;
+ * - `cost n/a`: no call priced.
+ * @param {{ cost: number | null, pricedCost?: number, pricedCalls?: number, estimated?: boolean }} usage
+ * @returns {string}
+ */
+export function formatStatusLineTotal(usage) {
+  const tilde = usage.estimated ? "~" : "";
+  const bold = COLOR ? COLOR.bold : "";
+  if (usage.cost != null) {
+    return `${tilde}${bold}${paint("primary", formatUsageCost(usage.cost))}`;
+  }
+  if (!(usage.pricedCalls > 0)) {
+    return paint("secondary", `cost ${UNPRICED_TEXT}`);
+  }
+  return `${tilde}${bold}${paint("primary", formatUsageCost(usage.pricedCost ?? 0))}${paint("secondary", ` + ${UNPRICED_TEXT}`)}`;
+}
 
 /**
  * The last call's generated-token rate as status-line text, or "" when
@@ -676,18 +726,24 @@ export function fitClaudeStatusLineRows({
   usage,
   legend,
   width,
+  barDroppable = false,
+  totalFallback = "",
 }) {
   const fits = (text) => visibleWidth(text) <= width;
   let compact = false;
   let warningBelow = "";
   let creditBelow = "";
+  let dropBar = false;
+  // usage[0] is the bar (or slot label), usage[1] the session total.
+  let total = usage[1];
+  const lead = () => [
+    claudeStatusLineUltrafastBadge(badge, { compact }),
+    warningBelow ? "" : keyExpiry,
+    ...(dropBar ? [] : [usage[0]]),
+    total,
+  ];
   const rows = () => [
-    joinParts([
-      claudeStatusLineUltrafastBadge(badge, { compact }),
-      warningBelow ? "" : keyExpiry,
-      ...usage,
-      creditBelow ? "" : creditStanding,
-    ]),
+    joinParts([...lead(), ...usage.slice(2), creditBelow ? "" : creditStanding]),
     joinParts([warningBelow, creditBelow, ...legend]),
   ];
   if (!fits(rows()[0]) && keyExpiry) {
@@ -696,6 +752,14 @@ export function fitClaudeStatusLineRows({
   }
   if (!fits(rows()[0]) && badge) compact = true;
   if (!fits(rows()[0]) && creditStanding) creditBelow = creditStanding;
+  // Last resort: the legend row carries the same per-model breakdown, so the
+  // bar goes before the total can be clipped (a clipped `+ n/a` would leave a
+  // partial figure reading as the whole bill).
+  if (!fits(rows()[0]) && barDroppable) dropBar = true;
+  // A partial total (`$X + n/a`) is shown only if all of it is visible: when
+  // the row up to and including it still overflows (a badge, a key warning),
+  // it gives way to the shorter `cost n/a` rather than lose its gap marker.
+  if (totalFallback && !fits(joinParts(lead()))) total = totalFallback;
   return rows();
 }
 
@@ -826,7 +890,7 @@ export async function renderClaudeStatusLine(input = {}, { home = process.env.HO
 
   const lastModel = usage?.lastModel?.trim() ?? "";
   const lastId = lastModel && lastModel !== "?"
-    ? (canonicalOpenAiModelId(lastModel) ?? resolveSpecSlug(lastModel))
+    ? legendModelId(lastModel)
     : "";
   const isRouter = isPerTurnRouterSlot(slotModelId);
   const currentIndex = lastId && isRouter
@@ -857,9 +921,7 @@ export async function renderClaudeStatusLine(input = {}, { home = process.env.HO
   const creditStanding = await claudeStatusLineCreditStanding(statusHome, now, { env, minted });
   const usageParts = [
     bar || paint("secondary", slotLabel),
-    usage && (usage.cost == null
-      ? paint("secondary", `cost ${UNPRICED_TEXT}`)
-      : `${usage.estimated ? "~" : ""}${COLOR ? COLOR.bold : ""}${paint("primary", formatUsageCost(usage.cost))}`),
+    usage && formatStatusLineTotal(usage),
     tps,
     routedModel,
   ];
@@ -882,6 +944,10 @@ export async function renderClaudeStatusLine(input = {}, { home = process.env.HO
     usage: usageParts,
     legend,
     width: claudeStatusLineWidth(env),
+    barDroppable: Boolean(bar),
+    totalFallback: usage && usage.cost == null && usage.pricedCalls > 0
+      ? paint("secondary", `cost ${UNPRICED_TEXT}`)
+      : "",
   });
 
   return withStatusLineLogo([line1, line2].filter(Boolean)).join("\n");

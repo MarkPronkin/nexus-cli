@@ -36,13 +36,22 @@ const AZURE_KEY = "azure-test-key-1234567890";
 
 function runIsolatedCliWithoutNexusTest(args, { home, cwd, env = {} }) {
   return new Promise((resolve, reject) => {
+    const cacheDir = path.join(home, "cache");
     if (args.includes("on")) {
-      seedOnCommandCatalog(home, args);
+      const previousCacheDir = process.env.NEXUS_CACHE_DIR;
+      process.env.NEXUS_CACHE_DIR = cacheDir;
+      try {
+        seedOnCommandCatalog(home, args);
+      } finally {
+        if (previousCacheDir === undefined) delete process.env.NEXUS_CACHE_DIR;
+        else process.env.NEXUS_CACHE_DIR = previousCacheDir;
+      }
     }
     const childEnv = { ...process.env, ...env };
     delete childEnv.NEXUS_TEST;
     delete childEnv.NEXUS_TEST_PI_VERSION;
     childEnv.HOME = home;
+    childEnv.NEXUS_CACHE_DIR = cacheDir;
     childEnv.NEXUS_SECRET_STORE = "memory";
     childEnv.NEXUS_NO_UPDATE_CHECK = "1";
     childEnv.NEXUS_NO_TELEMETRY = "1";
@@ -1259,6 +1268,80 @@ describe("Pi project-trust version gate", () => {
     });
   });
 
+  it("does not normalize away missing directories in POSIX PATH entries", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-path-components-", async (home) => {
+      const later = path.join(home, "later");
+      await mkdir(later);
+      await writeFile(path.join(home, "pi"), "#!/bin/sh\n", { mode: 0o700 });
+      const bin = path.join(later, "pi");
+      await writeFile(bin, "#!/bin/sh\n", { mode: 0o700 });
+      for (const first of [`${home}/missing/..`, "missing/.."]) {
+        const env = { HOME: home, PATH: [first, later].join(path.delimiter) };
+        assert.equal(resolvedPiBinary({ env, home, cwd: home, root: home }), bin);
+      }
+    });
+  });
+
+  it("verifies the npm Pi reached through an absolute POSIX parent path", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-parent-component-", async (home) => {
+      const bin = await createPiPackageFixture(home);
+      const child = path.join(bin, "child");
+      const alias = path.join(home, "alias");
+      const cwd = path.join(home, "work");
+      await mkdir(child);
+      await mkdir(cwd);
+      await symlink(child, alias);
+      for (const entry of [`${child}/..`, `${alias}/..`]) {
+        const env = { HOME: home, PATH: entry };
+        const options = { env, home, cwd, root: home };
+        assert.equal(installedPiVersion(options), "1.8.0");
+        assert.equal(piProjectTrustIssue(options), "");
+      }
+    });
+  });
+
+  it("explains why a relative PATH winner cannot be trusted", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-relative-", async (home) => {
+      await writeFile(path.join(home, "pi"), "#!/bin/sh\n", { mode: 0o700 });
+      const issue = piProjectTrustIssue({ env: { HOME: home, PATH: "." }, home, cwd: home, root: home });
+      assert.match(issue, /relative PATH entry/);
+    });
+  });
+
+  it("reports a visible but unverified Pi launcher without running it or trusting a later Pi", { skip: process.platform === "win32" }, async () => {
+    await withTempDir("nexus-pi-unverified-", async (home) => {
+      const bin = path.join(home, "usr", "bin");
+      const cwd = path.join(home, "work");
+      await mkdir(bin, { recursive: true });
+      await mkdir(cwd);
+      const ran = path.join(home, "launcher-ran");
+      await writeFile(path.join(bin, "pi"), '#!/bin/sh\n: > "$HOME/launcher-ran"\nprintf "1.9.0\\n"\n', { mode: 0o755 });
+      const verifiedBin = await createPiPackageFixture(home, { version: "1.8.0" });
+      const authPath = path.join(home, ".pi", "agent", "auth.json");
+      const missing = piProjectTrustIssue({
+        env: { HOME: home, PATH: path.join(home, "empty-bin") },
+        home,
+        cwd,
+        root: path.join(home, "empty-system"),
+      });
+      assert.match(missing, /Could not determine the installed Pi version/);
+      assert.doesNotMatch(missing, /Nexus found `pi`/);
+
+      for (const dirs of [[bin], [bin, verifiedBin]]) {
+        const res = await runIsolatedCliWithoutNexusTest(["pi", "on"], {
+          home,
+          cwd,
+          env: { PATH: [...dirs, BASE_BIN_DIR].join(path.delimiter), FIREWORKS_API_KEY: TEST_KEY },
+        });
+        assert.notEqual(res.code, 0);
+        await assert.rejects(readFile(ran, "utf8"), { code: "ENOENT" });
+        await assert.rejects(readFile(authPath, "utf8"), { code: "ENOENT" });
+        assert.match(res.stderr + res.stdout, /Nexus found `pi` but could not verify its installation/);
+        assert.match(res.stderr + res.stdout, /verified Pi comes first on PATH/);
+      }
+    });
+  });
+
   it("reports issues for old versions, unknown versions, and defaultProjectTrust=always", () => {
     assert.match(piProjectTrustIssue({ version: "0.73.1" }), /Pi 0\.73\.1/);
     assert.match(piProjectTrustIssue({ version: "" }), /Could not determine/);
@@ -1319,6 +1402,7 @@ describe("Pi project-trust version gate", () => {
 
       assert.equal(await readFile(settingsPath, "utf8"), originalSettings);
       await assert.rejects(readFile(authPath, "utf8"), { code: "ENOENT" });
+      await assert.rejects(readFile(path.join(path.dirname(settingsPath), "models.json"), "utf8"), { code: "ENOENT" });
     });
   });
 

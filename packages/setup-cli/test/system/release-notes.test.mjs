@@ -120,6 +120,30 @@ describe("release notes", () => {
     assert.equal(releases[0].version, version);
   });
 
+  it("formats the v0.12.11 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.11");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.11/);
+    assert.deepEqual(release, {
+      version: "0.12.11",
+      highlights: [
+        "Claude Code 2.1.287 or newer: Fixed the Nexus mod failing to load on startup, which restores the Ultra-fast activation banner, `/ultrafast-demo`, Feedback Mode surveys, and the `/rate good|bad` tip.",
+        "Claude Code: `/rate` no longer echoes `Original prompt: /rate ...` above the input line after submitting a rating, usage hint, or error.",
+        "Pi on Linux: `nexus pi` now recognizes the root-owned distro-packaged Pi launcher at `/usr/bin/pi` (or `/bin/pi` when `/bin` links to `/usr/bin`), such as on Arch/Omarchy, without running `pi`. When `pi` is found through an unverified or relative `PATH` entry, the error now says so unless an earlier trust or managed-launcher check triggers first.",
+        "Usage and status line: Cached Google list rates count toward combined totals in `nexus claude usage` and its live meter, which flags models with unpriced calls. The Claude Code status line marks Google estimates with `~$` and shows known spend plus `+ n/a` when some calls are unpriced. If none are priced or that partial total won't fit, it shows `cost n/a`. Codex usage uses the reported serving model's rate instead of a Google estimate when a serving model is found (showing `n/a` if that model has no rate). The demo's debug view labels published list-price estimates.",
+        "Usage pricing: On Pro-family plans, usage reports and live meters for Claude Code and Codex now estimate explicit Ultra-fast pins at the Ultra-fast rate, and use the base rate only when the transcript identifies an automatic Ultra-fast drop. Calls without a recorded requested model keep the Ultra-fast rate.",
+      ],
+      improvements: [],
+    });
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.10", "0.12.11").map((entry) => entry.version), ["0.12.11"]);
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.10 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.10");

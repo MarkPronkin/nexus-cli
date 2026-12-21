@@ -72,12 +72,14 @@ export const BILLING_LABELS = Object.freeze({
 });
 
 export const BILLING_OWNERS = Object.freeze(Object.keys(BILLING_LABELS));
-const hasOwner = (row) => row.priced !== false && row.cost != null;
+// A Google list-rate estimate can be Fireworks-billed (Nexus Auto's Vertex
+// route) or the user's own key, and the transcript can't tell which.
+const hasOwner = (row) => row.priced !== false && row.cost != null && row.listEstimate !== true;
 
 /**
  * Split rows by who bills them: a row priced at a Fireworks rate is
  * Fireworks-billed, any other priced row is billed by the user's provider.
- * An unpriced row has no known owner, so only `combined` includes it.
+ * An unpriced row or a Google estimate has no known owner: only `combined` has it.
  */
 export function billingTotalsForRows(rows) {
   return {

@@ -1,8 +1,4 @@
-/**
- * Claude-Code-like agent picker for live usage.
- * Built on `runPrompt` (same framework as session picker / launcher menus)
- * with METER gold/ghost so the handoff from the live meter stays continuous.
- */
+// METER gold/ghost keeps the handoff from the live meter continuous.
 
 import path from "node:path";
 import process from "node:process";
@@ -17,7 +13,6 @@ import { agentPaneWorthShowing } from "./meter.mjs";
 import { formatUsageCachePct, formatUsageCost } from "./format.mjs";
 import { COST_COL } from "./meter-layout.mjs";
 
-/** Returned when ←/Esc should resume the previous live meter without switching. */
 export const CLAUDE_USAGE_AGENT_RESUME = Object.freeze({ resume: true });
 
 /**
@@ -82,10 +77,6 @@ export function formatClaudeUsageAgentChoice(agent, opts = {}) {
 }
 
 /**
- * Interactive agent list. Returns the chosen agent, RESUME, or null to quit.
- *
- * Keys: ↑/↓ move · Enter track · Esc resume · q quit
- *
  * @param {{
  *   sessionPath: string,
  *   input?: NodeJS.ReadStream,
@@ -193,7 +184,6 @@ export async function promptClaudeUsageAgent({
         index = (index + 1) % agents.length;
         return undefined;
       }
-      // One key per action, matching the in-frame pane: Enter picks, Esc resumes.
       if (seq === KEY.ENTER_CR || seq === KEY.ENTER_LF) {
         return { done: true, value: agents[index] };
       }
@@ -302,7 +292,6 @@ export function attachAgentBackKey({
         if (typeof onQuit === "function") onQuit();
         return;
       }
-      // Tab toggles focus between the turn table and the agents pane.
       if (seq === "\t" && paneLive()) {
         pane.focused = !pane.focused;
         paneChanged();

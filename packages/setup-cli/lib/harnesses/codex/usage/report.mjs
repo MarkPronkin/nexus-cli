@@ -28,11 +28,9 @@ import { usageSignature } from "./served-models.mjs";
 
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/;
 const THREAD_ID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
-/** Bytes of a rollout's start the live parser re-checks to notice a rewrite. */
 const HEAD_CHECK_BYTES = 256;
 /** `session_meta` carries the base instructions inline, so the first line can be long. */
 const HEAD_LIMIT_BYTES = 4 * 1024 * 1024;
-/** Advice in the unpriced note: catalog refresh can't price a router call. */
 const CODEX_UNPRICED_HINT = "Codex logs only the requested model, so an `auto` call is priced once the model"
   + " that served it is looked up with your Fireworks key; the next run retries any that weren't (-v says why)."
   + " For another model, refresh the catalog (nexus model list --refresh) or see https://docs.fireworks.ai/serverless/pricing.";
@@ -67,9 +65,6 @@ async function collectRollouts(dir) {
 
 
 /**
- * Rollouts in day folders (`YYYY/MM/DD`) on or after `fromDay`. Folders are
- * compared level by level, so earlier years and months are never opened.
- *
  * @param {string} sessionsDir
  * @param {string} fromDay
  */
@@ -99,34 +94,29 @@ async function collectRolloutsFrom(sessionsDir, fromDay) {
 }
 
 /**
- * A model id read from a log or the lookup, safe to print: control sequences
- * stripped and whitespace removed (model ids never contain any).
- *
+ * Printed in every view: strip control sequences and whitespace (model ids
+ * have none).
  * @param {unknown} value
  */
 function cleanModelId(value) {
   return typeof value === "string" ? sanitize(value).replace(/\s+/g, "") : "";
 }
 
-/** Thread id from a rollout filename; the basename when it carries none. */
 export function codexThreadIdFromPath(filePath) {
   return path.basename(filePath).match(THREAD_ID_RE)?.[1] ?? sanitize(path.basename(filePath, ".jsonl"));
 }
 
-/** An id-shaped value (letters, digits, `-`, `_`), as Codex writes thread ids. */
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
- * An id read from a rollout, or "" when it isn't id-shaped. Thread ids are
- * printed to the terminal and sent in the lookup URL, so log content that
- * isn't a plain id is never used as one.
+ * Thread ids are printed to the terminal and sent in the lookup URL, so log
+ * content that isn't a plain id is never used as one.
  */
 function safeId(value) {
   const id = typeof value === "string" ? value : "";
   return SAFE_ID_RE.test(id) ? id : "";
 }
 
-/** The first line of a rollout, read without loading the whole file. */
 async function readFirstLine(filePath) {
   let handle;
   try {
@@ -165,14 +155,12 @@ function sessionMetaFrom(line) {
   }
 }
 
-/** Parent thread of a subagent / guardian rollout, or "" for a top-level thread. */
 function parentThreadOf(meta) {
   if (!meta) return "";
   const spawn = meta.source?.subagent?.thread_spawn;
   return String(meta.parent_thread_id || spawn?.parent_thread_id || "");
 }
 
-/** Short label for a subagent thread: its nickname, else what spawned it. */
 function subagentLabel(meta, threadId) {
   // Both parts come from the log and are printed to a terminal: strip control
   // sequences and fold whitespace, as Claude's subagent labels do.
@@ -197,16 +185,14 @@ function rolloutRoots(codexHome) {
   return [path.join(codexHome, "sessions")];
 }
 
-/** A rollout's day folder (`YYYY/MM/DD`) relative to the sessions root. */
 function dayOf(sessionsDir, filePath) {
   return path.relative(sessionsDir, path.dirname(filePath));
 }
 
 /**
- * Describe every rollout that could be a subagent of `parents`: a subagent
- * starts after its parent, so only the parents' day folders and later count.
- * The lookback picks parent sessions; it never trims a picked session's
- * subagents, so a session's totals are the same however it was selected.
+ * A subagent starts after its parent, so only the parents' day folders and
+ * later count. The lookback never trims a picked session's subagents, so a
+ * session's totals are the same however it was selected.
  *
  * @param {object[]} parents described parent rollouts
  * @param {object[]} described rollouts already described
@@ -224,9 +210,6 @@ async function withSubagentCandidates(parents, described, files, sessionsDir) {
 }
 
 /**
- * Top-level rollouts, newest first, plus every rollout that could be one of
- * their subagents (for subagent lookup).
- *
  * @param {{ codexHome: string, home?: string, session?: string, lastN?: number|string, withinDays?: number|string }} args
  */
 export async function findCodexRollouts({ codexHome, home = "", session = "", lastN = 1, withinDays } = {}) {
@@ -240,7 +223,6 @@ export async function findCodexRollouts({ codexHome, home = "", session = "", la
     : "";
   const files = (await Promise.all(rolloutRoots(codexHome).map(collectRollouts))).flat();
   if (explicit && await fileExists(explicit)) {
-    // A path names the session exactly; its subagents still come along.
     const parent = await describeRollout(explicit);
     return { parents: [parent], all: await withSubagentCandidates([parent], [parent], files, sessionsDir) };
   }
@@ -285,7 +267,6 @@ export async function findCodexRollouts({ codexHome, home = "", session = "", la
     return { parents: [match], all: await withSubagentCandidates([match], recent, files, sessionsDir) };
   }
 
-  // Newest first, a batch at a time, until enough top-level sessions turn up.
   const want = parseLastN(lastN);
   const recent = [];
   const BATCH = 32;
@@ -305,7 +286,6 @@ function promptFromContent(content) {
     .join(" ");
 }
 
-/** A Codex usage payload in the field names `computeClaudeUsageCost` prices. */
 export function codexUsageToClaudeUsage(usage = {}) {
   const input = numberValue(usage.input_tokens);
   const cached = numberValue(usage.cached_input_tokens);
@@ -323,10 +303,9 @@ export function codexUsageToClaudeUsage(usage = {}) {
 }
 
 /**
- * A parser that reads one rollout record at a time and reports what each one
- * means: a new turn, a typed prompt, an API call, or the turn settling. The
- * snapshot report and the live meter share it, so a call gets the same `key`
- * in both, and a served model cached under that key stays attached.
+ * The snapshot report and the live meter share this parser, so a call gets
+ * the same `key` in both, and a served model cached under that key stays
+ * attached.
  *
  * Current Codex writes a `token_usage_record` per response, followed by an
  * `event_msg`/`token_count` that repeats it. Older builds write only
@@ -351,7 +330,6 @@ export function createCodexCallParser({ scope = "" } = {}) {
   let sawUsageRecords = false;
   let calls = 0;
 
-  /** The turn number for `turnId`, and whether this record opened it. */
   const turnFor = (turnId) => {
     if (!turnId) return { no: turn, opened: false };
     if (!turnNumbers.has(turnId)) {
@@ -446,10 +424,6 @@ export function createCodexCallParser({ scope = "" } = {}) {
   };
 }
 
-/**
- * One unpriced call per API call in a rollout, plus the session's turn count
- * and first typed prompt.
- */
 function parseCodexCalls(text) {
   const parser = createCodexCallParser();
   const calls = [];
@@ -484,20 +458,18 @@ function callFrom({ model, usage, turn, responseId, timestamp, index, scope = ""
 }
 
 /**
- * Price parsed calls. A call `served` resolves (see `served-models.mjs`) is
- * priced as the model that actually ran, keeping the requested one alongside.
- *
  * @param {ReturnType<typeof parseCodexCalls>} parsed
  * @param {Map<string, { model: string, billedBy: string | null }>} [served]
  */
 function priceCodexCalls(parsed, served = new Map()) {
   const rows = parsed.calls.map((call) => {
     const hit = served.get(call.key);
+    const requestedModel = call.model === "?" ? undefined : call.model;
     const row = {
-      ...computeClaudeUsageCost(hit?.model || call.model, codexUsageToClaudeUsage(call.usage)),
+      ...computeClaudeUsageCost(hit?.model || call.model, codexUsageToClaudeUsage(call.usage), requestedModel),
       turn: call.turn,
     };
-    if (hit?.model && hit.model !== call.model) row.requestedModel = call.model;
+    if (requestedModel && hit?.model && hit.model !== requestedModel) row.requestedModel = requestedModel;
     if (hit?.billedBy) row.billedBy = hit.billedBy;
     return row;
   });
@@ -506,12 +478,16 @@ function priceCodexCalls(parsed, served = new Map()) {
   return rows;
 }
 
-/** Calls whose requested model has no price of its own (`auto` and other routers). */
+/**
+ * Calls whose requested model has no price of its own (`auto` and other
+ * routers), or only a Google list estimate: the gateway's record says who
+ * billed it.
+ */
 function needsServedModel(call) {
-  return !computeClaudeUsageCost(call.model, {}).priced;
+  const row = computeClaudeUsageCost(call.model, {});
+  return !row.priced || row.listEstimate;
 }
 
-/** One priced row per API call in a rollout (no served-model lookup). */
 export function parseCodexUsageLog(text) {
   return priceCodexCalls(parseCodexCalls(text));
 }
@@ -534,10 +510,7 @@ function reportFromRows(rollout, rows, { sessionName = "" } = {}) {
   return report;
 }
 
-/**
- * Thread names Codex keeps in `session_index.jsonl` (later lines win, so a
- * rename overrides the first title).
- */
+/** Later lines win, so a rename overrides the first title. */
 export async function readCodexThreadNames(codexHome) {
   /** @type {Map<string, string>} */
   const names = new Map();
@@ -559,7 +532,6 @@ export async function readCodexThreadNames(codexHome) {
   return names;
 }
 
-/** Subagent rollouts of `threadId`, including their own subagents. */
 function descendantsOf(threadId, all) {
   const out = [];
   const queue = [threadId];
@@ -578,8 +550,8 @@ function descendantsOf(threadId, all) {
 }
 
 /**
- * `parseCodexCalls` for a file, read a line at a time: a long session (or one
- * huge tool output) never has to fit in memory as a single string.
+ * Read a line at a time: a long session (or one huge tool output) never has
+ * to fit in memory as a single string.
  *
  * @param {string} filePath
  */
@@ -609,11 +581,6 @@ async function parseRollout(rollout) {
 }
 
 /**
- * `parseCodexCallsFromFile` for a caller that re-reads the same rollouts on a
- * timer (the live meter): `state` keeps the parser, the byte offset and any
- * unfinished last line, so each read parses only what was appended since. A
- * file that shrank was rewritten and is parsed again from the start.
- *
  * @param {string} filePath
  * @param {{ parser?: ReturnType<typeof createCodexCallParser>, offset?: number, partial?: Buffer, calls?: object[], firstPrompt?: string }} state
  */
@@ -685,7 +652,6 @@ async function parseAppended(filePath, state) {
   }
 }
 
-/** A session's parent and subagent rollouts, parsed but not yet priced. */
 async function parseSession(parent, all, parse = parseRollout) {
   const [main, ...subagents] = await Promise.all([parent, ...descendantsOf(parent.threadId, all ?? [])].map(parse));
   return dedupeSessionCalls({ main, subagents });
@@ -701,7 +667,6 @@ async function parseSession(parent, all, parse = parseRollout) {
  * @param {{ main: { parsed: { calls: { responseId: string }[] } }, subagents: { parsed: { calls: { responseId: string }[] } }[] }} session
  */
 function dedupeSessionCalls(session) {
-  /** Response id -> the rollout that first logged it. */
   const firstIn = new Map();
   const keep = ({ rollout, parsed }) => {
     // Response ids this rollout repeats from an EARLIER rollout (a fork's
@@ -787,9 +752,6 @@ function priceSession(session, names, served) {
 }
 
 /**
- * Parse every session, resolve served models for the router calls in one
- * batch, then price.
- *
  * @param {object[]} parents
  * @param {object[] | null} all
  * @param {string} codexHome
@@ -815,8 +777,6 @@ async function readSessionReports(parents, all, codexHome, resolveServed) {
 }
 
 /**
- * One session's parent and subagent rollouts, parsed, for the live meter.
- *
  * Rollout heads never change once written, so `cache` (filePath -> description)
  * lets a caller that re-reads the tree every few seconds describe each rollout
  * once. Only rollouts in the parent's day folder or later can be its
@@ -851,20 +811,12 @@ export async function readCodexSessionTree({ codexHome, sessionPath, cache = new
   return parseSession(parent, all, parse);
 }
 
-/**
- * The served-model lookup for a session tree: every call that needs a served
- * model, with the session's root id and start time.
- *
- * @param {Awaited<ReturnType<typeof readCodexSessionTree>>} tree
- */
+/** @param {Awaited<ReturnType<typeof readCodexSessionTree>>} tree */
 export function codexServedLookup(tree) {
   return servedLookupFor(tree);
 }
 
 /**
- * Main + subagent entries for the live meter's agents pane and picker, priced
- * with whatever served models are known so far.
- *
  * @param {Awaited<ReturnType<typeof readCodexSessionTree>>} tree
  * @param {Map<string, { model: string, billedBy: string | null }>} [served]
  * @param {Map<string, string>} [names] thread names from `readCodexThreadNames`
@@ -900,11 +852,7 @@ function reportHasUsage(report) {
  *   => Promise<Map<string, { model: string, billedBy: string | null }>>} ResolveServed
  */
 
-/**
- * The latest (or `session`-matched) Codex session, priced, with its subagents.
- *
- * @param {{ codexHome: string, home?: string, session?: string, resolveServed?: ResolveServed }} args
- */
+/** @param {{ codexHome: string, home?: string, session?: string, resolveServed?: ResolveServed }} args */
 export async function readCodexUsage({ codexHome, home = "", session = "", withinDays, resolveServed }) {
   const { parents, all } = await findCodexRollouts({ codexHome, home, session, lastN: 1, withinDays });
   if (parents.length === 0) {
@@ -914,9 +862,6 @@ export async function readCodexUsage({ codexHome, home = "", session = "", withi
 }
 
 /**
- * The latest N top-level Codex sessions, in the group shape
- * `formatClaudeUsageReports` and the interactive display take.
- *
  * `includeEmpty` keeps sessions with no calls yet (the live picker wants a
  * session that has only just started).
  *

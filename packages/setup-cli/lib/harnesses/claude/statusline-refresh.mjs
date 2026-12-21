@@ -23,7 +23,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
@@ -35,7 +35,7 @@ import {
   releaseCreditStandingRefreshLock,
 } from "../../fireworks/credit-standing.mjs";
 import { reloadServerlessCatalogSnapshot } from "../../fireworks/serverless-catalog-cache.mjs";
-import { reloadListPriceRates } from "../../pricing/list-price-cache.mjs";
+import { LIST_PRICE_PROVIDERS, reloadListPriceRates } from "../../pricing/list-price-cache.mjs";
 import { isHttpsOrLoopbackHttp, isLoopbackHostname } from "../../system/loopback.mjs";
 import { SESSION_ID_RE, hasNexusSessionRecord, isSessionRecordExpired, sessionRecordDir, sessionRecordPath } from "./session-records.mjs";
 
@@ -162,8 +162,16 @@ function markerFor(home, sessionId) {
   return path.join(markerDir(home), `${sessionId}.refreshed`);
 }
 
+/**
+ * A model's claim is keyed on the list-price providers too: a session that
+ * already gave up on a model before a release that can price it gets one more
+ * attempt, instead of staying unpriced for the rest of the session.
+ */
 function claimFileFor(home, sessionId, modelKey) {
-  const digest = createHash("sha256").update(modelKey).digest("hex").slice(0, 16);
+  const digest = createHash("sha256")
+    .update(`${LIST_PRICE_PROVIDERS.join(",")}\0${modelKey}`)
+    .digest("hex")
+    .slice(0, 16);
   return path.join(markerDir(home), `${sessionId}.${digest}.claim`);
 }
 
@@ -285,27 +293,6 @@ function unpricedModelKeys(usage) {
 }
 
 /**
- * Models this session attempted before per-model claim files existed, from
- * the older JSON marker. Markers that predate per-model tracking hold a bare
- * timestamp and read as "none attempted", which grants those sessions one
- * more refresh.
- */
-function readAttemptedModels(marker) {
-  let raw;
-  try {
-    raw = readFileSync(marker, "utf8");
-  } catch {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed?.models) ? parsed.models.map(String) : [];
-  } catch {
-    return [];
-  }
-}
-
-/**
  * Claim a healing attempt for this session's unpriced models. Each model gets
  * one attempt per session, so an unpriceable model cannot use up the attempt a
  * later `/model` switch needs. Synchronous and side-effect free beyond the
@@ -329,13 +316,12 @@ export function claimSessionPriceHealing({ home = "", transcriptPath = "", usage
     ensurePrivateDirSync(path.join(home, ".nexus"));
     const dir = markerDir(home);
     ensurePrivateDirSync(dir);
-    const attempted = readAttemptedModels(markerFor(home, sessionId)) ?? [];
     const claimed = [];
     try {
+      // The older per-session marker is not consulted: it was written by
+      // releases that priced fewer providers, so like a pre-provider claim it
+      // must not block the attempt this release can now complete.
       for (const key of unpricedModelKeys(usage)) {
-        if (attempted.includes(key)) {
-          continue;
-        }
         // Exclusive create: of two concurrent turns, only one gets the model.
         const file = claimFileFor(home, sessionId, key);
         try {

@@ -8,6 +8,8 @@
  * bottom of the layering with `meter-style`.
  */
 
+export const PRICE_SERVED_MODEL = Symbol("priceServedModel");
+
 /**
  * Turns parsed log lines into the records the Dashboard tallies.
  *

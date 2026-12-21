@@ -43,13 +43,13 @@ export function lookupFireworksPricing(modelRef) {
   };
 }
 
-/** Plan tiers billed at the standard model's rates for Ultra-fast calls. */
+/** Plan tiers billed at the standard model's rates for Ultra-fast drops. */
 const ULTRAFAST_AT_STANDARD_PLAN_TIERS = new Set(["PRO"]);
 /** Plan states that don't count: an ended plan, or one not yet paid for. */
 const PLAN_STATES_WITHOUT_STANDARD_PRICING = new Set(["ENDED", "PENDING_PAYMENT"]);
 
 /**
- * Whether the account's Ultra-fast calls are billed at the standard model's
+ * Whether the account's Ultra-fast drops are billed at the standard model's
  * rates: its cached plan is Pro (Nexus Pass included) and in force.
  * `NEXUS_ULTRAFAST_STANDARD_PRICING=0` turns it off.
  * @returns {boolean}
@@ -58,6 +58,10 @@ export function ultrafastPricedAtStandard() {
   if (process.env.NEXUS_ULTRAFAST_STANDARD_PRICING === "0") {
     return false;
   }
+  return hasProUltrafastPricing();
+}
+
+export function hasProUltrafastPricing() {
   const { tier, state } = cachedNexusPlan();
   return ULTRAFAST_AT_STANDARD_PLAN_TIERS.has(tier) && !PLAN_STATES_WITHOUT_STANDARD_PRICING.has(state);
 }

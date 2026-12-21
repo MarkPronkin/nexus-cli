@@ -53,8 +53,8 @@ export function piPackageDir(env, { cwd, home, root } = {}) {
   home ||= env.HOME || os.homedir();
   const bin = resolvedPiBinary({ env, cwd, home, root });
   if (!bin) return null;
-  return piPackageDirForBinary(bin, process.platform, { verifyEntrypoint: true, cwd, env, home })
-    ?? piPackageDirForBinary(bin, process.platform, { cwd, env, home });
+  return piPackageDirForBinary(bin, process.platform, { verifyEntrypoint: true, cwd, env, home, root })
+    ?? piPackageDirForBinary(bin, process.platform, { cwd, env, home, root });
 }
 
 /** Fireworks ids in the catalog bundled with the installed pi-ai (nested or hoisted). */

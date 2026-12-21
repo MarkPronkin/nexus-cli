@@ -6,16 +6,9 @@ import {
   lookupModelSpec,
 } from "./model-specs.mjs";
 
-// Fireworks AI models are available as first-party models inside Microsoft
-// Foundry (formerly Azure AI Foundry). Foundry exposes an OpenAI-compatible
-// inference API, so harnesses that speak OpenAI (OpenCode) can route through a
-// Foundry project endpoint using an Azure API key instead of the Fireworks
-// gateway. See: https://docs.fireworks.ai/ecosystem/integrations/azure-foundry
-
-// Default Foundry deployment name for the GLM model published by Fireworks.
-// Foundry model ids are the catalog Model ID chosen at deploy time (e.g.
-// `FW-GLM-5.2`, `FW-MiniMax-M2.5`). Override with --model to match your
-// deployment name. Catalog: https://ai.azure.com/catalog/models?source=fireworks
+// Foundry model ids are the catalog Model ID chosen at deploy time, so
+// --model must match the deployment name.
+// Catalog: https://ai.azure.com/catalog/models?source=fireworks
 export const DEFAULT_AZURE_MODEL = "FW-GLM-5.2";
 
 /**
@@ -36,7 +29,6 @@ export const AZURE_FOUNDRY_SUPPORTED_MODELS = {
 };
 
 /**
- * Map a Foundry catalog Model ID to a Fireworks serverless spec slug when known.
  * @param {string} deploymentName
  * @returns {string | null}
  */
@@ -48,7 +40,6 @@ export function azureFoundryDeploymentToSlug(deploymentName) {
 }
 
 /**
- * Resolve a Foundry deployment to a Fireworks model spec slug when known.
  * @param {string} deploymentName
  * @returns {string | null}
  */
@@ -60,7 +51,6 @@ export function resolveAzureFoundryModelSlug(deploymentName) {
   return slug;
 }
 
-/** Context/modality limits for a Foundry deployment from the shared Fireworks specs. */
 export function lookupAzureFoundryModelLimits(deploymentName) {
   const slug = resolveAzureFoundryModelSlug(deploymentName);
   if (!slug) {
@@ -69,10 +59,8 @@ export function lookupAzureFoundryModelLimits(deploymentName) {
   return lookupFireworksModelLimits(slug);
 }
 
-// npm adapter OpenCode loads for any OpenAI-compatible provider.
 export const AZURE_OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
 
-// Display name shown by the harness for the Azure-backed provider.
 export const AZURE_PROVIDER_LABEL = "Fireworks on Microsoft Foundry";
 
 /**
@@ -88,8 +76,6 @@ export function resolveAzureBaseUrl(ctx, configured, storedBaseUrl) {
   return ctx.baseUrlFromFlag ? ctx.baseUrl : (configured.baseUrl || storedBaseUrl);
 }
 
-// Environment variable / reference used when the Azure key is provided via the
-// environment rather than written literally into a config file.
 export const AZURE_API_KEY_ENV = "AZURE_API_KEY";
 export const AZURE_API_KEY_ENV_REF = `{env:${AZURE_API_KEY_ENV}}`;
 
@@ -106,12 +92,9 @@ const FIREWORKS_KEY_AS_AZURE_MESSAGE =
   + "Use the endpoint key from Microsoft Foundry.";
 
 /**
- * Does this stored value reference the AZURE_API_KEY env var rather than hold
- * a literal key? Harnesses store the reference in different shapes — OpenCode
- * and Codex use `{env:AZURE_API_KEY}`, Pi uses `$AZURE_API_KEY` (and the
- * `${AZURE_API_KEY}` form is also accepted). All three mean "no secret on
- * disk", which matters for file-permission decisions (env-ref configs must
- * NOT be chmod'd to 0600).
+ * Harnesses store the reference in different shapes: OpenCode and Codex use
+ * `{env:AZURE_API_KEY}`, Pi uses `$AZURE_API_KEY` or `${AZURE_API_KEY}`. All
+ * mean "no secret on disk": env-ref configs must NOT be chmod'd to 0600.
  * @param {string} key
  */
 export function isAzureApiKeyEnvRef(key) {
@@ -138,7 +121,6 @@ function validatedAzureKeyResult(apiKey, apiKeyFromFlag, reusedExistingKey) {
 }
 
 /**
- * Heuristic: does this URL look like a Microsoft Foundry / Azure AI endpoint?
  * @param {string} url
  */
 export function isAzureBaseUrl(url) {
@@ -146,21 +128,11 @@ export function isAzureBaseUrl(url) {
 }
 
 /**
- * Normalize a Foundry endpoint to its OpenAI-compatible base URL.
- *
- * Foundry's OpenAI-compatible API (`/chat/completions`, which the
- * `@ai-sdk/openai-compatible` adapter appends to the base) always lives at the
- * **resource root** — `https://<resource>.services.ai.azure.com/openai/v1` —
- * never under the project path. So for any Azure host we reduce the URL to its
- * origin and append `/openai/v1`, which means all of these resolve correctly:
- *
- *   - bare resource root            (`.../`)
- *   - the portal "project endpoint" (`.../api/projects/<name>`)
- *   - the Foundry Models route      (`.../models`)
- *   - an already-correct base       (`.../openai/v1`)
- *
- * For non-Azure hosts (custom gateways / APIM proxies) we stay conservative:
- * preserve the supplied path and only ensure an `/openai/v1` suffix.
+ * Foundry's OpenAI-compatible API always lives at the resource root
+ * (`https://<resource>.services.ai.azure.com/openai/v1`), never under the
+ * project path, so an Azure host is reduced to its origin. Other hosts
+ * (custom gateways, APIM proxies) keep their path and get an `/openai/v1`
+ * suffix.
  *
  * @param {string} endpoint
  * @returns {string}
@@ -191,17 +163,8 @@ export function normalizeAzureBaseUrl(endpoint) {
 }
 
 /**
- * Resolve the Azure API key and how it should be stored for `<harness> on`.
- *
- * Resolution order (mirrors resolveAzureBaseUrl):
- *   1. explicit `--api-key` (configure-only; stored literally)
- *   2. the key configured via `nexus configure` (stored literally)
- *   3. existing stored key on a previous `on` (reused as-is)
- *   4. `AZURE_API_KEY` environment variable (stored as the {env:...} reference)
- *
  * `configure` outranks the harness-stored key so `nexus configure --api-key`
- * rotates the credential of an already-enabled harness on its next `on` — the
- * stored key only wins when nothing is configured.
+ * rotates the credential of an already-enabled harness on its next `on`.
  *
  * @param {{
  *   apiKey?: string,
@@ -244,7 +207,6 @@ export async function resolveAzureOnApiKey({
 }
 
 /**
- * Resolve the {env:AZURE_API_KEY} reference to the real environment value.
  * @param {string} storedKey
  */
 export function effectiveAzureApiKey(storedKey) {

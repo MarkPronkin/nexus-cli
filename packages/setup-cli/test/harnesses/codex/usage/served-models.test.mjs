@@ -19,9 +19,11 @@ import {
   servedModelLookupEnabled,
   usageSignature,
 } from "../../../../lib/harnesses/codex/usage/served-models.mjs";
-import { scopedCacheFilePath } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
+import { getServerlessCatalogSnapshot, scopedCacheFilePath, setServerlessCatalogSnapshot } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { globalConfigPath } from "../../../../lib/config/global-config.mjs";
 import { runFireconnect } from "../../../helpers.mjs";
+
+setServerlessCatalogSnapshot(null);
 
 const ROOT = "a1000000-0000-7000-8000-00000000a001";
 const CHILD = "b2000000-0000-7000-8000-00000000b002";
@@ -373,6 +375,35 @@ describe("codex served-model lookup", () => {
       assert.equal(main.cost, computeClaudeUsageCost("glm-5p2", codexUsageToClaudeUsage(usage(13_228, 3_712, 66))).cost);
       assert.equal(report.subagents[0].rows[0].model, SERVED);
       assert.equal(report.unpriced, 0);
+
+      const previous = getServerlessCatalogSnapshot();
+      const prevUltrafastFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      setServerlessCatalogSnapshot({
+        planTier: "PRO", planState: "ACTIVE", pricingById: new Map(), routerBaseModelById: new Map(),
+      });
+      try {
+        const resolveUltra = async () => new Map([["resp_main", { model: "deepseek-v4p1-flash-1017-ultrafast" }]]);
+        const dropped = await readCodexUsage({ codexHome, home, resolveServed: resolveUltra });
+        assert.equal(dropped.rows[0].rates.inputPerMillion, 0.30);
+        const rootPath = path.join(dir, `rollout-2026-11-01T10-00-00-${ROOT}.jsonl`);
+        const rootText = await readFile(rootPath, "utf8");
+        await writeFile(rootPath, rootText.split("\n").filter((line) => !line.includes('"type":"turn_context"')).join("\n"));
+        try {
+          const withoutRequest = await readCodexUsage({ codexHome, home, resolveServed: resolveUltra });
+          assert.equal(withoutRequest.rows[0].requestedModel, undefined);
+          assert.equal(withoutRequest.rows[0].rates.inputPerMillion, 1.20);
+          await writeFile(rootPath, rootText.replace('"model":"auto"', '"model":"deepseek-v4p1-flash-1017-ultrafast"'));
+          const pinned = await readCodexUsage({ codexHome, home, resolveServed: resolveUltra });
+          assert.equal(pinned.rows[0].rates.inputPerMillion, 1.20);
+        } finally {
+          await writeFile(rootPath, rootText);
+        }
+      } finally {
+        setServerlessCatalogSnapshot(previous);
+        if (prevUltrafastFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+        else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevUltrafastFlag;
+      }
 
       // A failing lookup leaves the rows as they were: requested model, n/a.
       const fallback = await readCodexUsage({ codexHome, home, resolveServed: async () => { throw new Error("boom"); } });

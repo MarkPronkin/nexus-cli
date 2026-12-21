@@ -12,6 +12,13 @@ import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mj
 import { setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { lookupFireworksPricing } from "../../../lib/fireworks/pricing.mjs";
 import {
+  clearListPriceCache,
+  deletePersistedListPriceCache,
+  setListPriceCacheRates,
+} from "../../../lib/pricing/list-price-cache.mjs";
+import { ensureCacheParent, scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
+import { waitForPricedUsage } from "../../../lib/harnesses/claude/statusline-refresh.mjs";
+import {
   claudeStatusLineCommand,
   claudeStatusLineCreditStanding,
   claudeStatusLineKeyExpiry,
@@ -20,6 +27,7 @@ import {
   claudeStatusLineUsage,
   fitClaudeStatusLineRows,
   formatStatusLineCreditIndicator,
+  formatStatusLineTotal,
   formatTokensPerSecond,
   isFireconnectStatusLine,
   renderClaudeStatusLine,
@@ -33,8 +41,13 @@ import {
   writeCreditStandingCache,
   writeStoredKeyFingerprint,
 } from "../../../lib/fireworks/credit-standing.mjs";
-import { clearListPriceCache, setListPriceCacheRates } from "../../../lib/pricing/list-price-cache.mjs";
-import { mockServerlessModel, mockServerlessModelRows, runFireconnect, withTempHome } from "../../helpers.mjs";
+import {
+  mockServerlessModel,
+  mockServerlessModelRows,
+  runFireconnect,
+  withTempHome,
+  withTempHomeEnv,
+} from "../../helpers.mjs";
 import { clearMintedKeyState, mintedKeyStatePath, writeMintedKeyState } from "../../../lib/keys/mint-api-key.mjs";
 
 const USER_STATUS_LINE = { type: "command", command: "~/my-own-statusline.sh" };
@@ -150,7 +163,7 @@ describe("claude status line", () => {
     await withTempHome("statusline-us-unpriced", async (home) => {
       const transcript = path.join(home, "session.jsonl");
       // US rates are set per model, so nothing can be inferred from the base
-      // rate: an unknown US id must withhold a figure rather than understate
+      // rate: an unknown US id must stay a visible gap rather than understate
       // the bill.
       await writeFile(transcript, [
         assistantLine({ id: "m1", model: "accounts/fireworks/models/glm-5p2", output: 1_000_000 }),
@@ -169,7 +182,8 @@ describe("claude status line", () => {
       }, { home }));
       // The qualifier survives compaction: two rates must not share one name.
       assert.match(plain, /GLM 5\.2 \(US\) n\/a/, plain);
-      assert.match(plain, /cost n\/a/, plain);
+      // The total is the priced leg plus the gap, never a bare $4.40.
+      assert.match(plain, /\$4\.4000 \+ n\/a/, plain);
     });
   });
 
@@ -628,7 +642,7 @@ describe("claude status line", () => {
     });
   });
 
-  it("leaves the session total unavailable when only some calls are priced", async () => {
+  it("shows the priced part of a session total and marks the unpriced gap", async () => {
     await withTempHome("statusline-partly-unpriced", async (home) => {
       const transcript = path.join(home, "session.jsonl");
       await writeFile(transcript, [
@@ -642,11 +656,12 @@ describe("claude status line", () => {
       }, { home }));
 
       // $0.66 of known spend plus an unknown is not a $0.66 session, so the
-      // total withholds the figure — while the legend still reports the per-model
-      // cost it does know, and n/a for the one it doesn't.
+      // total reads as the known part plus a visible gap — and the legend
+      // reports the per-model cost it does know, and n/a for the one it doesn't.
       const [total, legend] = plain.split("\n");
-      assert.match(total, /cost n\/a/, plain);
-      assert.doesNotMatch(total, /\$/, plain);
+      assert.match(total, /\$0\.6600 \+ n\/a/, plain);
+      assert.doesNotMatch(total, /cost n\/a/, plain);
+      assert.doesNotMatch(total, /~\$/, plain);
       assert.match(legend, /DeepSeek V4 Flash \$0\.66/, plain);
       assert.match(legend, /some-unlisted-model n\/a/, plain);
 
@@ -662,6 +677,167 @@ describe("claude status line", () => {
         [0.5, 0.5],
         "when spend share is unknowable, every segment uses call share",
       );
+    });
+  });
+
+  it("renders exactly one total shape per priced/estimated state", () => {
+    const plain = (usage) => stripAnsi(formatStatusLineTotal(usage));
+    assert.equal(plain({ cost: 1.5, pricedCost: 1.5, pricedCalls: 2, estimated: false }), "$1.5000");
+    assert.equal(plain({ cost: 1.5, pricedCost: 1.5, pricedCalls: 2, estimated: true }), "~$1.5000");
+    assert.equal(plain({ cost: null, pricedCost: 1.5, pricedCalls: 1, estimated: false }), "$1.5000 + n/a");
+    assert.equal(plain({ cost: null, pricedCost: 1.5, pricedCalls: 1, estimated: true }), "~$1.5000 + n/a");
+    // A free priced call still counts as priced: $0 plus the gap, not n/a.
+    assert.equal(plain({ cost: null, pricedCost: 0, pricedCalls: 1, estimated: false }), "$0 + n/a");
+    assert.equal(plain({ cost: null, pricedCost: 0, pricedCalls: 0, estimated: false }), "cost n/a");
+    // Usage from an older shape without the priced-part fields stays n/a.
+    assert.equal(plain({ cost: null, estimated: false }), "cost n/a");
+  });
+
+  it("prices Google-served calls at the cached list rate as an estimate", async () => {
+    setListPriceCacheRates({
+      google: {
+        "example-google-model": {
+          label: "Example Google Model",
+          input: 3,
+          output: 15,
+          cacheRead: 0.15,
+          cacheWrite5m: 3,
+          cacheWrite1h: 3,
+          source: "https://models.dev",
+        },
+      },
+    });
+    try {
+      await withTempHome("statusline-google-estimate", async (home) => {
+        const transcript = path.join(home, "session.jsonl");
+        await writeFile(transcript, [
+          assistantLine({ id: "m1", model: "example-google-model", input: 1_000_000, output: 100_000 }),
+          assistantLine({ id: "m2", model: "vendor/example-google-model", cacheRead: 1_000_000 }),
+          assistantLine({ id: "m3", model: "accounts/fireworks/models/deepseek-v4-flash", output: 1_000_000 }),
+        ].join("\n"));
+
+        const usage = await claudeStatusLineUsage(transcript, { home });
+        // Both spellings are one legend row, named from the cached row.
+        const google = usage.models.find((m) => m.label === "Example Google Model");
+        assert.ok(google, usage.models.map((m) => m.label).join(", "));
+        assert.equal(google.calls, 2);
+        assert.ok(Math.abs(google.cost - 4.65) < 1e-12, String(google.cost));
+        assert.equal(usage.estimated, true);
+
+        const plain = stripAnsi(await renderClaudeStatusLine({
+          model: { id: "firerouter" },
+          transcript_path: transcript,
+        }, { home }));
+        const [total, legend] = plain.split("\n");
+        // 4.65 at the Google list rate plus 0.66 at the Fireworks rate, as an estimate.
+        assert.match(total, /~\$5\.3100/, plain);
+        assert.doesNotMatch(total, /n\/a/, plain);
+        assert.match(legend, /Example Google Model \$4\.6500/, plain);
+      });
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("labels a Google model from its id when the cached label is not a string", () => {
+    setListPriceCacheRates({
+      google: { "example-google-model": { label: { toString: 1 }, input: 3, output: 15, source: "https://models.dev" } },
+    });
+    try {
+      assert.equal(claudeStatusLineModelLabel("example-google-model"), "example-google-model");
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("heals a Google session once a refresh adds the Google rows", async () => {
+    // A cache from before Google rows existed: only the other providers.
+    setListPriceCacheRates({ anthropic: {}, openai: {} });
+    try {
+      await withTempHome("statusline-google-heal", async (home) => {
+        const transcript = path.join(home, "session.jsonl");
+        await writeFile(transcript, [
+          assistantLine({ id: "m1", model: "example-google-model", input: 1_000_000 }),
+        ].join("\n"));
+        const readUsage = () => claudeStatusLineUsage(transcript, { home });
+        const stale = await readUsage();
+        assert.equal(stale.cost, null);
+        assert.equal(stale.pricedCalls, 0);
+
+        // Stand-in for the detached runner: the second poll sees its rows.
+        let ticks = 0;
+        const healed = await waitForPricedUsage({
+          readUsage,
+          reloadCaches: () => {
+            ticks += 1;
+            if (ticks === 2) {
+              setListPriceCacheRates({
+                google: {
+                  "example-google-model": {
+                    label: "Example Google Model", input: 3, output: 15, cacheRead: 0.15,
+                    cacheWrite5m: 3, cacheWrite1h: 3, source: "https://models.dev",
+                  },
+                },
+              });
+            }
+          },
+          child: { exitCode: null },
+          timeoutMs: 1000,
+          intervalMs: 1,
+        });
+        assert.equal(healed.cost, 3);
+        assert.equal(healed.estimated, true);
+        assert.equal(stripAnsi(formatStatusLineTotal(healed)), "~$3.0000");
+      });
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("heals from the cache file a refresh runner writes, through the default reload", async () => {
+    await withTempHomeEnv("statusline-google-heal-disk", async (home) => {
+      // Keep the fixture inside this spec's temp HOME even when the caller
+      // exported its own NEXUS_CACHE_DIR.
+      const prevCacheDir = process.env.NEXUS_CACHE_DIR;
+      process.env.NEXUS_CACHE_DIR = path.join(home, "cache");
+      try {
+        // In memory: a cache from before Google rows existed.
+        setListPriceCacheRates({ anthropic: {}, openai: {} });
+        const transcript = path.join(home, "session.jsonl");
+        await writeFile(transcript, assistantLine({ id: "m1", model: "example-google-model", input: 1_000_000 }));
+        const readUsage = () => claudeStatusLineUsage(transcript, { home });
+        assert.equal((await readUsage()).cost, null);
+
+        // What the detached runner leaves behind: the refreshed cache file.
+        const file = scopedCacheFilePath("list-price-cache.json");
+        ensureCacheParent(file);
+        await writeFile(file, JSON.stringify({
+          cachedAt: Date.now(),
+          rates: {
+            google: {
+              "example-google-model": {
+                label: "Example Google Model", input: 3, output: 15, cacheRead: 0.15,
+                cacheWrite5m: 3, cacheWrite1h: 3, source: "https://models.dev",
+              },
+            },
+          },
+        }), { mode: 0o600 });
+        const healed = await waitForPricedUsage({
+          readUsage,
+          child: { exitCode: 0 },
+          timeoutMs: 1000,
+          intervalMs: 1,
+        });
+        assert.equal(healed.cost, 3);
+        assert.equal(stripAnsi(formatStatusLineTotal(healed)), "~$3.0000");
+      } finally {
+        deletePersistedListPriceCache();
+        if (prevCacheDir === undefined) {
+          delete process.env.NEXUS_CACHE_DIR;
+        } else {
+          process.env.NEXUS_CACHE_DIR = prevCacheDir;
+        }
+      }
     });
   });
 
@@ -1881,6 +2057,50 @@ describe("claude status line credit visibility", () => {
       );
       assert.equal(spawns, 1);
     });
+  });
+
+  it("drops the bar before a narrow line can clip the unpriced gap", () => {
+    const parts = {
+      badge: null,
+      keyExpiry: "",
+      shortKeyExpiry: "",
+      usage: ["━━━━━━━━━━━━━━━━", "$4.4000 + n/a"],
+      legend: ["━ GLM 5.2 $4.4000 · ━ some-unlisted-model n/a"],
+    };
+    const [wide] = fitClaudeStatusLineRows({ ...parts, width: 100, barDroppable: true }).map(stripAnsi);
+    assert.equal(wide, "━━━━━━━━━━━━━━━━ · $4.4000 + n/a");
+    const [narrow] = fitClaudeStatusLineRows({ ...parts, width: 28, barDroppable: true }).map(stripAnsi);
+    assert.equal(narrow, "$4.4000 + n/a");
+    // A slot label (no bar to drop) is never removed.
+    const [label] = fitClaudeStatusLineRows({ ...parts, width: 28 }).map(stripAnsi);
+    assert.match(label, /^━{16}/);
+  });
+
+  it("never shows a partial total without its gap marker, badge or not", () => {
+    const parts = {
+      keyExpiry: "",
+      shortKeyExpiry: "",
+      usage: ["━━━━━━━━━━━━━━━━", "~$3.0000 + n/a", "▓▓▓░░ 450 TPS"],
+      legend: ["━ Example Google Model $3.0000 · ━ some-unlisted-model n/a"],
+      barDroppable: true,
+      totalFallback: "cost n/a",
+    };
+    const badge = { share: "100%", left: "5h 00m" };
+    // With the Ultra-fast badge at 48 columns the full figure fits only without it.
+    const [withBadge] = fitClaudeStatusLineRows({ ...parts, badge, width: 48 }).map(stripAnsi);
+    assert.doesNotMatch(withBadge.slice(0, 48), /\$3\.0000(?! \+ n\/a)/, withBadge);
+    // Whatever the width, the visible part of row 1 never shows the dollars alone.
+    for (const b of [null, badge]) {
+      for (let width = 8; width <= 100; width += 1) {
+        const [row] = fitClaudeStatusLineRows({ ...parts, badge: b, width }).map(stripAnsi);
+        const visible = [...row].slice(0, width).join("");
+        if (visible.includes("$")) {
+          assert.match(visible, /\$3\.0000 \+ n\/a/, `width ${width}, badge ${Boolean(b)}: ${visible}`);
+        }
+      }
+    }
+    const [wide] = fitClaudeStatusLineRows({ ...parts, badge, width: 100 }).map(stripAnsi);
+    assert.match(wide, /~\$3\.0000 \+ n\/a/, wide);
   });
 
   it("moves the credit indicator to row 2 on narrow terminals so it is not truncated", () => {

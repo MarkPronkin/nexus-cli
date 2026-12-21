@@ -108,6 +108,13 @@ describe("the banner mod's session steps", () => {
     const never = () => ({ cancel() {} });
     for (const [read, clock, why] of [
       [undefined, never, "unavailable"],
+      [() => ({}).model(), never, "unavailable"],
+      [() => (undefined).model(), never, "unavailable"],
+      [() => { throw new TypeError("$.session.model is not a function. (In '$.session.model()', '$.session.model' is undefined)"); }, never, "unavailable"],
+      [() => { throw new TypeError("undefined is not an object (evaluating '$.session.model')"); }, never, "unavailable"],
+      [() => { throw new TypeError("not a function"); }, never, "error"],
+      [() => { throw new TypeError("internal helper is not a function"); }, never, "error"],
+      [async () => { throw new TypeError("internal helper is not a function"); }, never, "error"],
       [() => new Promise(() => {}), after, "timeout"],
       [async () => { throw new Error("no such API"); }, never, "error"],
       [async () => 42, never, "not-string"],

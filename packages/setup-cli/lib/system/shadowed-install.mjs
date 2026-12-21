@@ -23,7 +23,6 @@ const LAUNCHER_ENTRY_PATHS = new RegExp(
 );
 const ENTRY_NAMES = new Set(["nexus.mjs", "fireconnect.mjs"]);
 
-/** The `packages/setup-cli` directory this process is running from. */
 export function runningPackageDir() {
   return fileURLToPath(new URL("../..", import.meta.url));
 }
@@ -37,9 +36,8 @@ function realpathOrNull(file) {
 }
 
 /**
- * Up to `maxBytes` of a regular file, or "" for anything else. Opens without
- * blocking and checks the open descriptor, so a pipe or device in place of
- * the file cannot stall the CLI.
+ * Opens without blocking and checks the open descriptor, so a pipe or device
+ * in place of the file cannot stall the CLI.
  */
 function readRegularFile(file, maxBytes, { whole = false } = {}) {
   let fd;
@@ -64,7 +62,6 @@ function readRegularFile(file, maxBytes, { whole = false } = {}) {
   }
 }
 
-/** A package's manifest, read as a bounded regular file, or null. */
 function readManifest(packageDir) {
   try {
     const manifest = JSON.parse(readRegularFile(path.join(packageDir, "package.json"), MANIFEST_MAX_BYTES, { whole: true }));
@@ -79,7 +76,6 @@ function readVersion(packageDir) {
   return typeof version === "string" && VERSION_PATTERN.test(version) ? version : "";
 }
 
-/** The file a dependency's manifest says it loads from, relative to its dir. */
 function dependencyEntry(manifest) {
   let { exports } = manifest;
   if (exports && typeof exports === "object" && "." in exports) {
@@ -95,11 +91,10 @@ function dependencyEntry(manifest) {
 }
 
 /**
- * True when every runtime dependency of `manifest` is installed under
- * `packageDir` with the file it loads from. Only `dependencies` count, as for
- * the CLI's own dependency check: npm may leave an optional dependency out of
- * a complete install, and the CLI declares no peer dependencies. Manifests are
- * read bounded, so a swapped or oversized one can't stall the check.
+ * Only `dependencies` count, as for the CLI's own dependency check: npm may
+ * leave an optional dependency out of a complete install, and the CLI declares
+ * no peer dependencies. Manifests are read bounded, so a swapped or oversized
+ * one can't stall the check.
  */
 function dependenciesInstalled(packageDir, manifest) {
   for (const name of Object.keys(manifest.dependencies ?? {})) {
@@ -127,9 +122,6 @@ function dependenciesInstalled(packageDir, manifest) {
 }
 
 /**
- * The package directory a `nexus` command on PATH runs: a link to the entry
- * point (npm global, `npm link`) or a launcher script that names it.
- *
  * @param {string} file
  * @returns {string | null} real path of the package directory
  */
@@ -284,9 +276,7 @@ export function nexusCommandsOnPath(environment = process.env, { cwd = "" } = {}
 }
 
 /**
- * True when `home` names the HOME this shell runs with, so a shadowing copy
- * found there is the one the shell starts. Compared as absolute paths, so
- * `--home "$HOME/"` still counts.
+ * Compared as absolute paths, so `--home "$HOME/"` still counts.
  *
  * @param {string | undefined} home
  * @param {Record<string, string | undefined>} [environment]
@@ -297,8 +287,6 @@ export function isShellHome(home, environment = process.env) {
 }
 
 /**
- * Detect that this process runs from a copy `nexus update` never touches,
- * while a newer copy, the one it does update, is installed in `~/.nexus/cli`.
  * Not attempted on Windows, where the usual update message is kept. Never throws.
  *
  * @param {{
@@ -375,7 +363,6 @@ export function detectShadowedInstall({
       managedDir: path.dirname(path.dirname(managedReal)),
       managedVersion,
       shadowPath,
-      // What a shell starts once `shadowPath` is removed.
       next,
     };
   } catch {
@@ -391,8 +378,7 @@ function printable(value) {
 const PLAIN_PATH = /^\/[\w@%+=:,./-]*$/;
 
 /**
- * The command that removes the `nexus` on PATH that starts this copy. "" when
- * there is none, or when its path would need quoting, which differs by shell.
+ * "" when the path would need quoting, which differs by shell.
  *
  * @param {NonNullable<ReturnType<typeof detectShadowedInstall>>} shadow
  */
@@ -401,9 +387,6 @@ export function shadowFixCommand(shadow) {
 }
 
 /**
- * What to tell the user instead of offering an update that cannot reach the
- * copy they are running.
- *
  * @param {NonNullable<ReturnType<typeof detectShadowedInstall>>} shadow
  * @returns {string[]}
  */
@@ -444,8 +427,6 @@ export function shadowedInstallLines(shadow) {
 }
 
 /**
- * After an update: say so when this process still runs an older copy.
- *
  * @param {ReturnType<typeof detectShadowedInstall>} shadow
  * @param {(text: string) => void} [write]
  */

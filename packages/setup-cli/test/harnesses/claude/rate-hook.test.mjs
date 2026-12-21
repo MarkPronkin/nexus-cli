@@ -810,6 +810,10 @@ globalThis.fetch = (url, init) => {
         const parsed = JSON.parse(out);
         assert.equal(parsed.decision, "block");
         assert.match(parsed.reason, /Rating recorded/);
+        assert.deepEqual(parsed.hookSpecificOutput, {
+          hookEventName: "UserPromptSubmit",
+          suppressOriginalPrompt: true,
+        });
         assert.equal(requests.length, 1);
         assert.equal(requests[0].url, `/v1/accounts/${OTHER_ACCOUNT_ID}/signals:batch`);
         assert.equal(requests[0].headers["x-api-key"], OTHER_KEY);
@@ -1240,6 +1244,7 @@ globalThis.fetch = (url, init) => {
       const bigRate = JSON.parse(runBin(JSON.stringify({ session_id: "s-1", prompt: `/rate bad ${"x".repeat(80_000)}` })));
       assert.equal(bigRate.decision, "block");
       assert.match(bigRate.reason, /too large/i);
+      assert.equal(bigRate.hookSpecificOutput?.suppressOriginalPrompt, true);
 
       // Oversized /rate prompt with JSON-escaped leading whitespace (\n\t) also blocks.
       const bigEscaped = JSON.parse(runBin(JSON.stringify({ session_id: "s-1", prompt: `\n\t/rate bad ${"x".repeat(80_000)}` })));
@@ -1254,6 +1259,7 @@ globalThis.fetch = (url, init) => {
       const badUsage = JSON.parse(runBin(JSON.stringify({ session_id: "s-1", prompt: "/rate" })));
       assert.equal(badUsage.decision, "block");
       assert.match(badUsage.reason, /Usage: \/rate good/);
+      assert.equal(badUsage.hookSpecificOutput?.suppressOriginalPrompt, true);
       assert.equal(existsSync(path.join(home, ".nexus", "ratings")), false);
 
       // Broken/partial install where rate-hook.mjs cannot be imported fails CLOSED
@@ -1273,6 +1279,7 @@ globalThis.fetch = (url, init) => {
       }));
       assert.equal(failClosed.decision, "block");
       assert.equal(failClosed.reason, "Could not send rating right now — please try /rate again.");
+      assert.equal(failClosed.hookSpecificOutput?.suppressOriginalPrompt, true);
 
       const normalStillPasses = execFileSync(process.execPath, [brokenBin], {
         input: JSON.stringify({ session_id: "s-1", prompt: "normal prompt" }),

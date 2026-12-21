@@ -27,7 +27,11 @@ import {
 } from "../../../../lib/fireworks/credit-standing.mjs";
 import { deletePersistedCatalogCache } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { writeMintedKeyState } from "../../../../lib/keys/mint-api-key.mjs";
-import { clearListPriceCache, deletePersistedListPriceCache, setListPriceCacheRates } from "../../../../lib/pricing/list-price-cache.mjs";
+import {
+  clearListPriceCache,
+  deletePersistedListPriceCache,
+  setListPriceCacheRates,
+} from "../../../../lib/pricing/list-price-cache.mjs";
 
 function jsonl(entries) {
   return `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
@@ -509,6 +513,92 @@ describe("claude usage", () => {
     assert.equal(row.estimated, false);
     // The tokens are still real and still reported.
     assert.equal(row.input, 1_000_000);
+  });
+
+  it("prices a Google model at its cached list rate, marked as an estimate", () => {
+    setListPriceCacheRates({
+      google: {
+        "example-google-model": {
+          label: "Example Google Model",
+          input: 3,
+          output: 15,
+          cacheRead: 0.15,
+          cacheWrite5m: 3,
+          cacheWrite1h: 3,
+          source: "https://models.dev",
+          long: { input: 6, output: 22.5, cacheRead: 0.3, cacheWrite5m: 6, cacheWrite1h: 6, threshold: 200_000 },
+        },
+      },
+    });
+    try {
+      const row = computeClaudeUsageCost("vendor/example-google-model", {
+        input_tokens: 100_000,
+        cache_read_input_tokens: 100_000,
+        output_tokens: 10_000,
+      });
+      // 100K*3 + 100K*0.15 + 10K*15, per 1M.
+      assert.equal(row.priced, true);
+      assert.ok(Math.abs(row.cost - 0.465) < 1e-12, String(row.cost));
+      assert.equal(row.listEstimate, true);
+      assert.equal(row.rates.listEstimate, true, "the demo reads the flag from the rates");
+      // A real rate, not the reference fallback the meter reads as unpriced.
+      assert.equal(row.estimated, false);
+      // 150K + 100K cached = 250K prompt tokens: the whole call bills at the long tier.
+      const long = computeClaudeUsageCost("example-google-model", {
+        input_tokens: 150_000,
+        cache_read_input_tokens: 100_000,
+        output_tokens: 10_000,
+      });
+      assert.equal(long.rates.inputPerMillion, 6);
+      assert.ok(Math.abs(long.cost - 1.155) < 1e-12, String(long.cost));
+      // Anthropic's US-residency, batch and web-search terms don't touch a Google estimate.
+      const plain = computeClaudeUsageCost("example-google-model", { input_tokens: 1_000_000 });
+      const adjusted = computeClaudeUsageCost("example-google-model", {
+        input_tokens: 1_000_000,
+        inference_geo: "us",
+        service_tier: "batch",
+        server_tool_use: { web_search_requests: 10 },
+      });
+      assert.equal(adjusted.cost, plain.cost);
+      assert.equal(adjusted.rates.webSearchPer1k, 0);
+      // Cache writes bill at the input rate (no 1.25x premium), 5m and 1h alike.
+      const writes = computeClaudeUsageCost("example-google-model", {
+        cache_creation: { ephemeral_5m_input_tokens: 50_000, ephemeral_1h_input_tokens: 50_000 },
+      });
+      assert.ok(Math.abs(writes.cost - 0.3) < 1e-12, String(writes.cost));
+      // A Fireworks router whose slug matches a Google row stays unpriced, so
+      // callers still look up the model that served it.
+      const router = computeClaudeUsageCost("accounts/fireworks/routers/example-google-model", { input_tokens: 1_000 });
+      assert.equal(router.priced, false);
+      assert.equal(router.cost, null);
+      // A FireRouter route whose last member has a Google row stays unpriced too.
+      const route = computeClaudeUsageCost("firerouter/glm-5p2/example-google-model", { input_tokens: 1_000 });
+      assert.equal(route.priced, false);
+    } finally {
+      clearListPriceCache();
+    }
+    // A damaged cache row (a rate that isn't a number) is unpriced, never a throw.
+    setListPriceCacheRates({
+      google: {
+        "example-google-model": { input: { valueOf: 1, toString: 1 }, output: 15, cacheRead: 0.15, cacheWrite5m: 3, cacheWrite1h: 3 },
+        "example-google-long": {
+          input: 3, output: 15, cacheRead: 0.15, cacheWrite5m: 3, cacheWrite1h: 3,
+          long: { input: "6", output: 22.5, cacheRead: 0.3, cacheWrite5m: 6, cacheWrite1h: 6, threshold: 200_000 },
+        },
+      },
+    });
+    try {
+      assert.equal(computeClaudeUsageCost("example-google-model", { input_tokens: 1_000 }).cost, null);
+      // A bad long tier leaves only long prompts unpriced; short ones keep the standard rate.
+      assert.equal(computeClaudeUsageCost("example-google-long", { input_tokens: 300_000 }).cost, null);
+      assert.ok(computeClaudeUsageCost("example-google-long", { input_tokens: 1_000 }).cost > 0);
+    } finally {
+      clearListPriceCache();
+    }
+    // With no cached row the same id is simply unpriced.
+    const cold = computeClaudeUsageCost("example-google-model", { input_tokens: 1_000 });
+    assert.equal(cold.cost, null);
+    assert.equal(cold.listEstimate, false);
   });
 
   it("leaves a total unknown when any call in it is unpriced", () => {

@@ -11,6 +11,8 @@ import {
   setServerlessCatalogSnapshot,
 } from "../../lib/fireworks/serverless-catalog-cache.mjs";
 
+setServerlessCatalogSnapshot(null);
+
 test("demo and transcript/statusline pricing use the same serverless rates", () => {
   const usage = {
     input_tokens: 17_319,
@@ -37,6 +39,23 @@ test("demo returns no price when neither selected nor resolved model has a rate"
   });
   assert.equal(pricing.cost, null);
   assert.equal(pricing.rates, null);
+});
+
+test("demo prices an Auto Ultra-fast drop at standard rates on Pro", () => {
+  const previous = getServerlessCatalogSnapshot();
+  setServerlessCatalogSnapshot({
+    planTier: "PRO", planState: "ACTIVE", pricingById: new Map(), routerBaseModelById: new Map(),
+  });
+  try {
+    const pricing = priceClaudeUsage({
+      model: "auto",
+      resolvedModel: "deepseek-v4p1-flash-1017-ultrafast",
+      usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 },
+    });
+    assert.equal(pricing.cost, 1.50);
+  } finally {
+    setServerlessCatalogSnapshot(previous);
+  }
 });
 
 test("demo prices FireRouter from its served backend even if the router has a catalog rate", () => {

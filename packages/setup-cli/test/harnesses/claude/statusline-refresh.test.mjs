@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import fs, { existsSync, mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -163,6 +164,51 @@ describe("claimSessionPriceHealing", () => {
     });
   });
 
+  it("ignores a claim made before the list-price providers changed", () => {
+    withTempHome((home) => {
+      const prev = process.env.NEXUS_TEST;
+      delete process.env.NEXUS_TEST;
+      try {
+        const usage = { models: [{ id: "example-google-model", label: "example-google-model", cost: null }] };
+        // A release that could not price this model claimed it under the
+        // model-only key; that claim must not block a release that can.
+        const dir = path.join(home, ".nexus", "statusline-refresh");
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const oldDigest = createHash("sha256").update("example-google-model").digest("hex").slice(0, 16);
+        writeFileSync(path.join(dir, `sess-old.${oldDigest}.claim`), String(Date.now()));
+        assert.equal(claimSessionPriceHealing({ home, transcriptPath: "/t/sess-old.jsonl", usage }), true);
+        assert.equal(claimSessionPriceHealing({ home, transcriptPath: "/t/sess-old.jsonl", usage }), false);
+      } finally {
+        if (prev === undefined) {
+          delete process.env.NEXUS_TEST;
+        } else {
+          process.env.NEXUS_TEST = prev;
+        }
+      }
+    });
+  });
+
+  it("does not let an older per-session marker block a model", () => {
+    withTempHome((home) => {
+      const prev = process.env.NEXUS_TEST;
+      delete process.env.NEXUS_TEST;
+      try {
+        const dir = path.join(home, ".nexus", "statusline-refresh");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(markerFile(home, "legacy-json"), JSON.stringify({ models: ["Mystery"] }));
+        const opts = { home, transcriptPath: "/t/legacy-json.jsonl", usage: unpricedUsage() };
+        assert.equal(claimSessionPriceHealing(opts), true);
+        assert.equal(claimSessionPriceHealing(opts), false);
+      } finally {
+        if (prev === undefined) {
+          delete process.env.NEXUS_TEST;
+        } else {
+          process.env.NEXUS_TEST = prev;
+        }
+      }
+    });
+  });
+
   it("claims again when a new unpriced model joins the session", () => {
     withTempHome((home) => {
       const prev = process.env.NEXUS_TEST;
@@ -296,34 +342,26 @@ describe("claimSessionPriceHealing", () => {
     withTempHome((home) => {
       const prev = process.env.NEXUS_TEST;
       delete process.env.NEXUS_TEST;
-      const realRead = fs.readFileSync;
+      const realWrite = fs.writeFileSync;
       try {
         const opts = { home, transcriptPath: "/t/race.jsonl", usage: unpricedUsage() };
         const dir = path.join(home, ".nexus", "statusline-refresh");
         let raced = false;
         let other = null;
-        // The other turn runs in full between this turn's marker read and its claim.
-        fs.readFileSync = function readThenRace(file, ...rest) {
-          let result;
-          let error;
-          try {
-            result = realRead.call(this, file, ...rest);
-          } catch (caught) {
-            error = caught;
-          }
-          if (!raced && String(file).startsWith(dir)) {
+        // The other turn runs in full just before this turn creates its claim.
+        fs.writeFileSync = function raceThenWrite(file, ...rest) {
+          if (!raced && String(file).startsWith(dir) && String(file).endsWith(".claim")) {
             raced = true;
             other = claimSessionPriceHealing(opts);
           }
-          if (error) throw error;
-          return result;
+          return realWrite.call(this, file, ...rest);
         };
         syncBuiltinESMExports();
         const mine = claimSessionPriceHealing(opts);
         assert.equal(other, true);
         assert.equal(mine, false, "both turns claimed the same model");
       } finally {
-        fs.readFileSync = realRead;
+        fs.writeFileSync = realWrite;
         syncBuiltinESMExports();
         if (prev === undefined) {
           delete process.env.NEXUS_TEST;
