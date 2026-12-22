@@ -17,7 +17,7 @@ import {
   standardPricingForUltrafast,
   ultrafastPricedAtStandard,
 } from "../../../fireworks/pricing.mjs";
-import { canonicalSpecShortId, foldModelVersion } from "../../../fireworks/model-specs.mjs";
+import { canonicalSpecShortId, foldModelVersion, isUltrafastPinShortId } from "../../../fireworks/model-specs.mjs";
 import { hasControlChars } from "../../../ui/sanitize.mjs";
 import { stripClaudeCodeContextSuffix } from "../code-context.mjs";
 
@@ -42,10 +42,8 @@ function fireworksPriceFor(model, requestedModel) {
   const request = transcriptRequestedModel(requestedModel);
   const requested = foldModelVersion(canonicalSpecShortId(request));
   const requestedPricing = proPricing && request ? (lookupFireworksPricing(request) ?? lookupFireworksPricing(requested)) : null;
-  const requestedTier = requestedPricing?.tier === "ultrafast"
-    || (proPricing && request && /-ultrafast(?:-us)?(?:-latest)?$/.test(requested))
-    ? "ultrafast"
-    : requestedPricing?.tier;
+  const requestedTier = requestedPricing?.tier === "ultrafast" || (proPricing && request && isUltrafastPinShortId(requested))
+    ? "ultrafast" : requestedPricing?.tier;
   const served = foldModelVersion(canonicalSpecShortId(model));
   const standard = shouldUseStandardUltrafastPrice(pricing.tier, proPricing, served, requested, requestedTier)
     ? standardPricingForUltrafast(model) : null;

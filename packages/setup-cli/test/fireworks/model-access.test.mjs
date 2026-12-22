@@ -6,6 +6,7 @@ import {
   formatBlockedModelsStatusNote,
   formatModelAccessStatusNote,
   isModelAccessDenial,
+  isModelEnabledOnAccount,
   isModelInCatalog,
   modelAccessReport,
   modelNotAvailableMessage,
@@ -82,6 +83,21 @@ describe("isModelInCatalog", () => {
   });
 });
 
+describe("isModelEnabledOnAccount", () => {
+  const accountModelIds = ["example-model", "accounts/fireworks/models/example-general-model"];
+
+  it("accepts coding catalog models and non-coding models enabled on the account", () => {
+    assert.equal(isModelEnabledOnAccount("example-model", CATALOG, accountModelIds), true);
+    assert.equal(isModelEnabledOnAccount("example-general-model", CATALOG, accountModelIds), true);
+    assert.equal(isModelEnabledOnAccount("accounts/fireworks/models/example-general-model", CATALOG, accountModelIds), true);
+  });
+
+  it("rejects models not enabled on the account", () => {
+    assert.equal(isModelEnabledOnAccount("blocked-model", CATALOG, accountModelIds), false);
+    assert.equal(isModelEnabledOnAccount("accounts/example-account/models/example-model", CATALOG, accountModelIds), false);
+  });
+});
+
 describe("blockedConfiguredModels", () => {
   it("reports configured models the catalog doesn't list, with their slot", () => {
     const blocked = blockedConfiguredModels([
@@ -107,6 +123,14 @@ describe("blockedConfiguredModels", () => {
 
   it("reports nothing without a catalog to compare with", () => {
     assert.deepEqual(blockedConfiguredModels([{ slot: "main", model: "blocked-model" }], []), []);
+  });
+
+  it("does not report a non-coding model enabled on the account as blocked", () => {
+    const blocked = blockedConfiguredModels([
+      { slot: "main", model: "example-general-model" },
+      { slot: "haiku", model: "blocked-model" },
+    ], CATALOG, { accountModelIds: ["example-general-model"] });
+    assert.deepEqual(blocked, [{ slot: "haiku", model: "blocked-model" }]);
   });
 });
 
@@ -200,6 +224,18 @@ describe("modelAccessReport", () => {
       process.env.HOME = prior;
       await rm(otherHome, { recursive: true, force: true });
     }
+  });
+
+  it("keeps a non-coding configured model enabled on the account out of the blocked list", () => {
+    const snapshot = buildServerlessCatalogSnapshot(ALLOWED_ROWS);
+    snapshot.accountModelIds = ["example-model", "other-model", "example-general-model"];
+    cacheServerlessCatalogSnapshot(snapshot);
+    const report = modelAccessReport([
+      { slot: "haiku", model: "example-general-model" },
+      { slot: "main", model: "blocked-model" },
+    ]);
+    assert.equal(report.checked, true);
+    assert.deepEqual(report.blocked, [{ slot: "main", model: "blocked-model" }]);
   });
 
   it("compares with the cached catalog and says when it was fetched", () => {

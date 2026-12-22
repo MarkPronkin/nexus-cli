@@ -214,6 +214,76 @@ describe("model-servability assertRequestedModelsServable", () => {
     }
   });
 
+  it("accepts an explicit model enabled on the account without the coding useCase", async () => {
+    const rows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        use_cases: ["coding"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-general-model",
+        use_cases: ["chat"],
+      }),
+    ];
+    await withFetchMock(rows, async () => {
+      await assert.doesNotReject(() =>
+        assertRequestedModelServable("example-general-model", { apiKey: "fw_test_key" }),
+      );
+    });
+  });
+
+  it("refetches before refusing a model a fresh cache doesn't list", () => withTempHomeEnv("servability-refetch", async () => {
+    const coding = mockServerlessModel({
+      id: "accounts/fireworks/models/example-coding-model",
+      use_cases: ["coding"],
+    });
+    const general = mockServerlessModel({
+      id: "accounts/fireworks/models/example-general-model",
+      use_cases: ["chat"],
+    });
+    await withFetchMock([coding], async () => {
+      await assertRequestedModelServable("example-coding-model", { apiKey: "fw_test_key" });
+      let fetches = 0;
+      globalThis.fetch = async () => {
+        fetches += 1;
+        return { ok: true, json: async () => ({ object: "list", data: [coding, general] }) };
+      };
+      await assert.doesNotReject(() =>
+        assertRequestedModelServable("example-general-model", { apiKey: "fw_test_key" }),
+      );
+      assert.ok(fetches > 0, "a cached miss asks the gateway again");
+      fetches = 0;
+      await assertRequestedModelServable("example-coding-model", { apiKey: "fw_test_key" });
+      assert.equal(fetches, 0, "a cached hit doesn't refetch");
+
+      globalThis.fetch = async () => { throw new Error("offline"); };
+      await assert.rejects(
+        () => assertRequestedModelServable("example-absent-model", { apiKey: "fw_test_key" }),
+        /isn't in this account's model list.*Nexus couldn't refresh the model list: /s,
+        "a failed refresh keeps the cached answer and says so",
+      );
+    });
+  }));
+
+  it("rejects an explicit id absent from the account's model list", async () => {
+    const rows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        use_cases: ["coding"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-general-model",
+        use_cases: ["chat"],
+      }),
+    ];
+    await withFetchMock(rows, async () => {
+      await assert.rejects(
+        () => assertRequestedModelServable("example-blocked-model", { apiKey: "fw_test_key" }),
+        /isn't in this account's model list/,
+      );
+    });
+  });
+
   it("validates every applicable id in one fetch", async () => {
     clearCatalogCache();
     let fetchCount = 0;

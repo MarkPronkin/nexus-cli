@@ -26,7 +26,8 @@ import {
 import { rowSupportsImageInput } from "../../fireworks/vision.mjs";
 import { planModelList } from "../../harness/catalog-refresh.mjs";
 import { cachedListRateTable } from "../../pricing/list-price-cache.mjs";
-import { cachedCodexStockModels } from "./stock-models.mjs";
+import { codexPlanCoverageOf } from "./plan-coverage.mjs";
+import { cachedCodexStockModels, cachedCodexStockVersion } from "./stock-models.mjs";
 
 export { MODEL_OVERRIDES };
 
@@ -429,11 +430,40 @@ function codexSignInDescription(label) {
   return `Every turn on ${label}, paid by your Codex sign-in.`;
 }
 
+export const CODEX_GPT_FIREWORKS_BILLED_NOTE = "Billed by Fireworks: your ChatGPT plan doesn't include this model.";
+
+function codexGptDescription(tagline) {
+  return tagline ? `${CODEX_GPT_FIREWORKS_BILLED_NOTE} ${tagline}` : CODEX_GPT_FIREWORKS_BILLED_NOTE;
+}
+
+function isCodexFallbackSignInDescription(row) {
+  return row.description === CODEX_GPT_FIREWORKS_BILLED_NOTE
+    || row.description === codexSignInDescription(row.display_name);
+}
+
 function isCodexSignInRow(row) {
   return isCodexSignInGptCandidate(row?.slug)
     && (Boolean(row.base_instructions)
       || (Number.isFinite(row.priority) && row.priority !== CODEX_FIREWORKS_PRIORITY)
-      || row.description === codexSignInDescription(row.display_name));
+      || isCodexFallbackSignInDescription(row));
+}
+
+/**
+ * A sign-in row with the billing note added or dropped to match `coverage`;
+ * any other row as it is. For rows the sign-in block doesn't rebuild.
+ */
+function withCodexBillingNote(row, coverage, stockVersion) {
+  if (!isCodexSignInRow(row) || typeof row.description !== "string") return row;
+  const uncovered = codexPlanCoverageOf(row.slug, coverage, stockVersion) === "uncovered";
+  if (!row.base_instructions && isCodexFallbackSignInDescription(row)) {
+    const description = uncovered ? CODEX_GPT_FIREWORKS_BILLED_NOTE : codexSignInDescription(row.display_name);
+    return row.description === description ? row : { ...row, description };
+  }
+  const prefix = `${CODEX_GPT_FIREWORKS_BILLED_NOTE} `;
+  const noted = row.description === CODEX_GPT_FIREWORKS_BILLED_NOTE || row.description.startsWith(prefix);
+  if (noted === uncovered) return row;
+  if (uncovered) return { ...row, description: codexGptDescription(row.description) };
+  return { ...row, description: row.description === CODEX_GPT_FIREWORKS_BILLED_NOTE ? "" : row.description.slice(prefix.length) };
 }
 
 export function isCodexFireworksPickerRow(row) {
@@ -459,16 +489,20 @@ function fallbackOpenaiLabel(id) {
  * @param {Record<string, { label?: string, contextWindow?: number, imageInput?: boolean }>} [modelsDev]
  *   models.dev's OpenAI rows, keyed by model ID
  * @param {Array<{ slug: string }> | null} [stock] stock Codex's catalog rows
+ * @param {import("./plan-coverage.mjs").CodexPlanCoverage | null} [coverage] the models the sign-in serves
  */
 export function buildCodexOpenaiCatalogEntry(
   id,
   modelsDev = cachedListRateTable("openai"),
   stock = cachedCodexStockModels(),
+  coverage = null,
 ) {
   const native = stock?.find((row) => row.slug === id);
   if (native) {
     return {
       ...native,
+      ...(codexPlanCoverageOf(id, coverage, cachedCodexStockVersion()) === "uncovered"
+        ? { description: codexGptDescription(native.description) } : {}),
       ...CODEX_TRANSPORT_FIELDS,
       ...(typeof native.default_reasoning_level === "string"
         ? { nexus_bundled_default_reasoning_level: native.default_reasoning_level } : {}),
@@ -482,7 +516,9 @@ export function buildCodexOpenaiCatalogEntry(
     ...buildCodexCatalogEntry({
       name: id,
       displayName: label,
-      description: codexSignInDescription(label),
+      description: codexPlanCoverageOf(id, coverage, cachedCodexStockVersion()) === "uncovered"
+        ? CODEX_GPT_FIREWORKS_BILLED_NOTE
+        : codexSignInDescription(label),
       contextLength: row.contextWindow ?? CODEX_OPENAI_FALLBACK_CONTEXT_WINDOW,
       supportsImageInput: row.imageInput ?? true,
       supportsTools: true,
@@ -513,14 +549,14 @@ export function isCodexStaleFirerouterRow(row) {
     && row.slug !== CODEX_FIREROUTER_ROUTE;
 }
 
-function refreshedCodexSignInRows(ids, savedModels, modelsDev, stock) {
+function refreshedCodexSignInRows(ids, savedModels, modelsDev, stock, coverage) {
   const savedBySlug = new Map(savedModels.map((row) => [row?.slug, row]));
   return ids.map((id) => {
-    const row = buildCodexOpenaiCatalogEntry(id, modelsDev, stock);
+    const row = buildCodexOpenaiCatalogEntry(id, modelsDev, stock, coverage);
     const saved = savedBySlug.get(id);
     const savedDefault = saved?.default_reasoning_level;
     const previousDefault = saved?.nexus_bundled_default_reasoning_level
-      ?? (saved && !saved.base_instructions && saved.description === codexSignInDescription(saved.display_name)
+      ?? (saved && !saved.base_instructions && isCodexFallbackSignInDescription(saved)
         ? CODEX_OPENAI_FALLBACK_DEFAULT_EFFORT : undefined);
     const levels = row.supported_reasoning_levels;
     const savedOverride = savedDefault === saved?.nexus_user_default_reasoning_level;
@@ -544,13 +580,16 @@ function refreshedCodexSignInRows(ids, savedModels, modelsDev, stock) {
  * user explicitly selects one (`addCodexSelectedModel`).
  * @param {Array<{ slug?: string }>} models
  * @param {Array<{ slug?: string, default_reasoning_level?: string }>} [savedModels]
+ * @param {import("./plan-coverage.mjs").CodexPlanCoverage | null} [coverage] the models the sign-in serves
  */
-export function withCodexSignInRows(models = [], savedModels = models) {
+export function withCodexSignInRows(models = [], savedModels = models, coverage = null) {
   const stock = cachedCodexStockModels();
   const modelsDev = cachedListRateTable("openai");
-  const block = refreshedCodexSignInRows(codexOpenaiModelIds(stock), savedModels, modelsDev, stock);
+  const block = refreshedCodexSignInRows(codexOpenaiModelIds(stock), savedModels, modelsDev, stock, coverage);
   const blockSlugs = new Set(block.map((row) => row.slug));
-  return [...block, ...models.filter((row) => !blockSlugs.has(row?.slug))];
+  const stockVersion = cachedCodexStockVersion();
+  return [...block, ...models.filter((row) => !blockSlugs.has(row?.slug))
+    .map((row) => withCodexBillingNote(row, coverage, stockVersion))];
 }
 
 /**
@@ -563,10 +602,20 @@ export function missingCodexSignInRows(models = []) {
   return codexOpenaiModelIds().filter((id) => !slugs.has(id));
 }
 
-export function hasStaleCodexBundledMetadata(models) {
+export function hasStaleCodexBundledMetadata(models, coverage = null) {
   const savedBySlug = new Map(models.map((row) => [row?.slug, row]));
   const stock = cachedCodexStockModels();
-  const block = refreshedCodexSignInRows(bundledCodexGptIds(stock), models, {}, stock);
+  const stockVersion = cachedCodexStockVersion();
+  const bundledIds = bundledCodexGptIds(stock);
+  const bundled = new Set(bundledIds);
+  // Rows outside the bundled list (shipped fallbacks, a selected model, rows
+  // left after the stock cache is lost): only the billing note is compared,
+  // since their labels come from models.dev, which this check doesn't read.
+  if (models.some((row) => row && !bundled.has(row.slug) && withCodexBillingNote(row, coverage, stockVersion) !== row)) {
+    return true;
+  }
+  if (!bundledIds.length) return false;
+  const block = refreshedCodexSignInRows(bundledIds, models, {}, stock, coverage);
   return withCodexConstantFields(block, stock).some((row) => {
     const saved = savedBySlug.get(row.slug);
     return saved && !isDeepStrictEqual(row, saved);
@@ -664,8 +713,11 @@ export function refreshCodexCatalogRows(models = [], snapshot = null, freshModel
     .filter(Boolean);
 }
 
-/** Add the selected model without changing existing rows. */
-export function addCodexSelectedModel(models, catalog, modelId) {
+/**
+ * Add the selected model without changing existing rows.
+ * @param {import("./plan-coverage.mjs").CodexPlanCoverage | null} [coverage] the models the sign-in serves
+ */
+export function addCodexSelectedModel(models, catalog, modelId, coverage = null) {
   if (models.some((row) => codexRowMatchesModelId(row, modelId))) {
     return models;
   }
@@ -675,7 +727,7 @@ export function addCodexSelectedModel(models, catalog, modelId) {
   } else if (isAutoModelId(modelId)) {
     entry = buildCodexAutoCatalogEntry(modelId);
   } else if (isCodexOpenaiModelSlug(modelId)) {
-    entry = buildCodexOpenaiCatalogEntry(modelId);
+    entry = buildCodexOpenaiCatalogEntry(modelId, undefined, undefined, coverage);
   } else {
     entry = catalog?.models?.find((row) => codexRowMatchesModelId(row, modelId));
     if (!entry && isGemini4NeonModelId(modelId)) {

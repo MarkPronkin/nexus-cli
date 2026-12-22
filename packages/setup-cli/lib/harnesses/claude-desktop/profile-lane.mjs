@@ -31,7 +31,8 @@ import {
   resolveFireworksKeyWithSource,
   tryReadKeychainSecret,
 } from "../../keys/api-key.mjs";
-import { loadServerlessCatalog } from "../../fireworks/models.mjs";
+import { loadServerlessCatalogFor } from "../../fireworks/model-servability.mjs";
+import { catalogKeyFingerprint } from "../../fireworks/serverless-catalog-cache.mjs";
 import { canonicalRequestedModelId, GEMINI_4_NEON_MODEL_ID, isGemini4NeonModelId, normalizeModelId, shortFireworksModelRef } from "../../fireworks/model-id.mjs";
 import { isFirerouterModelPattern, resolveFireworksModelLabel } from "../../fireworks/model-specs.mjs";
 import { writeFileAtomic } from "../../io/atomic-write.mjs";
@@ -687,12 +688,24 @@ async function writeManualModels(home, list) {
  * Anthropic ids; the anthropic/-prefixed spelling works when the bare pool is
  * out). Stored in manual-models.json (durable across off/on).
  */
-export async function customModelEntry(home, shortId, { catalogIds, usedNames } = {}) {
-  const cache = (await readJson(path.join(home, ".nexus", "catalog-cache.json")))?.snapshot?.entries ?? [];
+export async function customModelEntry(home, shortId, { catalogIds, usedNames, accountModelIds } = {}) {
+  const snapshot = (await readJson(path.join(home, ".nexus", "catalog-cache.json")))?.snapshot ?? {};
+  const cache = snapshot.entries ?? [];
+  // A loaded list, even an empty one, wins: the loader withholds another
+  // account's list after a key switch, and the disk copy may still be theirs.
+  const enabledIds = Array.isArray(accountModelIds)
+    ? accountModelIds
+    : (Array.isArray(snapshot.accountModelIds) ? snapshot.accountModelIds : []);
   const neon = isGemini4NeonModelId(shortId);
-  const hit = cache.find((e) => e?.shortId === shortId || e?.id === shortId || e?.baseModelId?.endsWith(`/${shortId}`)
+  const enabled = enabledIds.includes(shortId) || enabledIds.includes(shortFireworksModelRef(shortId));
+  const exact = cache.find((e) => e?.shortId === shortId || e?.id === shortId
     || (neon && (isGemini4NeonModelId(e?.shortId) || isGemini4NeonModelId(e?.id))));
-  const route = neon ? shortFireworksModelRef(shortId).toLowerCase() : hit?.shortId;
+  // A model the account serves under its own id keeps that route; a router
+  // built on it may be another serving mode.
+  const hit = exact ?? (enabled ? undefined : cache.find((e) => e?.baseModelId?.endsWith(`/${shortId}`)));
+  const route = neon
+    ? shortFireworksModelRef(shortId).toLowerCase()
+    : hit?.shortId ?? (enabled ? shortFireworksModelRef(shortId) : undefined);
   if (!route) return null;
   const label = hit?.displayName ?? resolveFireworksModelLabel(route) ?? route;
   const tier = /kimi|opus|fable|max/i.test(label) ? "opus"
@@ -732,14 +745,18 @@ export async function customModelEntry(home, shortId, { catalogIds, usedNames } 
   };
 }
 
-export async function loadDesktopLineup({ apiKey, signedCatalogPath, reservedNames }) {
+export async function loadDesktopLineup({ apiKey, signedCatalogPath, reservedNames, requestedModel = "" }) {
   await refreshSignedCatalog(signedCatalogPath);
   let entries = [];
+  let accountModelIds = [];
   let catalogError = null;
   try {
-    const { catalog, staleReason } = await loadServerlessCatalog({ apiKey });
+    // Neon is served outside the catalog: a cached miss for it is expected.
+    const checked = requestedModel && !isGemini4NeonModelId(requestedModel) ? [requestedModel] : [];
+    const { catalog, accountModelIds: loadedAccountModelIds = [], staleReason } = await loadServerlessCatalogFor(apiKey, checked);
     entries = catalog;
-    if (!entries.length && staleReason) {
+    accountModelIds = loadedAccountModelIds;
+    if (!entries.length && !accountModelIds.length && staleReason) {
       catalogError = new Error(`Couldn't fetch the Fireworks model catalog. ${staleReason}`);
     }
   } catch (error) {
@@ -752,6 +769,7 @@ export async function loadDesktopLineup({ apiKey, signedCatalogPath, reservedNam
     models: full?.models ?? curated.models,
     modelMap: full?.modelMap ?? curated.modelMap,
     entries,
+    accountModelIds,
     catalogError,
   };
 }
@@ -1385,28 +1403,59 @@ async function enableProfileLaneSteps(home, {
   // Full serverless line-up: auto plus one picker entry per -latest router
   // alias, paired with a unique signed-catalog id (tier-matched when the pool
   // allows) so every entry gets descriptions and an effort menu.
-  const { models, modelMap, entries: catalogEntries, catalogError } = await loadDesktopLineup({
+  const {
+    models,
+    modelMap,
+    entries: catalogEntries,
+    accountModelIds,
+    catalogError,
+  } = await loadDesktopLineup({
     apiKey: key.key,
     signedCatalogPath: path.join(dataDir, "catalog", "catalog.json"),
     reservedNames: customModels.map((m) => m.name),
+    requestedModel,
   });
   printBody("Setting up Fireworks for Claude Desktop…");
 
-  if (customModels.length !== storedCustomModels.length) {
+  // The shim trusts the cached account list for a saved model only while the
+  // cache belongs to the key it was saved with: re-stamp the ones this
+  // account still enables, so a key rotation doesn't hide them.
+  const accountKey = catalogKeyFingerprint(key.key);
+  let restamped = false;
+  for (const m of customModels) {
+    if (m.accountKey !== accountKey && accountModelIds.includes(m.shortId)) {
+      m.accountKey = accountKey;
+      restamped = true;
+    }
+  }
+  if (restamped || customModels.length !== storedCustomModels.length) {
     await writeManualModels(home, customModels);
   }
   const savedNeon = isGemini4NeonModelId(requestedModel)
     && customModels.some((m) => m.shortId === GEMINI_4_NEON_MODEL_ID);
   if (requestedModel && !savedNeon) {
-    const pair = await customModelEntry(home, requestedModel, { usedNames: models.map((m) => m.name) });
+    const pair = await customModelEntry(home, requestedModel, {
+      usedNames: models.map((m) => m.name),
+      accountModelIds,
+    });
     if (!pair) throw catalogError ?? new Error(modelNotAvailableMessage(requestedModel));
-    if (!customModels.some((m) => m.shortId === pair.shortId)) {
-      customModels.push({ shortId: pair.shortId, name: pair.entry.name, label: pair.entry.labelOverride, tier: pair.entry.anthropicFamilyTier });
+    const saved = customModels.find((m) => m.shortId === pair.shortId);
+    if (!saved) {
+      customModels.push({
+        shortId: pair.shortId,
+        name: pair.entry.name,
+        label: pair.entry.labelOverride,
+        tier: pair.entry.anthropicFamilyTier,
+        accountKey,
+      });
+      await writeManualModels(home, customModels);
+    } else if (saved.accountKey !== accountKey) {
+      saved.accountKey = accountKey;
       await writeManualModels(home, customModels);
     }
   }
 
-  const offeredCustomModels = customModels.filter((m) => isCustomModelOffered(m, catalogEntries));
+  const offeredCustomModels = customModels.filter((m) => isCustomModelOffered(m, catalogEntries, accountModelIds));
 
   // Names only (profile-state and the summary); syncProfileConnectors below
   // is what lands connectors and their OAuth clients in the profile.

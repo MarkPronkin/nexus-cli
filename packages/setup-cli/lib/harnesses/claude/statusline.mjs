@@ -389,7 +389,7 @@ export function claudeStatusLineModelLabel(modelId) {
 
 /**
  * The legend row a call's model id belongs to. List-priced spellings
- * (`astra`, `gpt-6`, `firerouter/astra`, `vendor/model[1m]`) name one
+ * (`alias`, `provider/model`, `vendor/model[1m]`) name one
  * rate-table row but distinct spec slugs, so without canonicalization one
  * model renders as two legend rows.
  * @param {string} modelId

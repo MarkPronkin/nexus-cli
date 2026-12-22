@@ -43,7 +43,7 @@ import {
   setServerlessCatalogSnapshot,
 } from "../../lib/fireworks/serverless-catalog-cache.mjs";
 
-import { mockServerlessModel, mockServerlessModelRows } from "../helpers.mjs";
+import { mockServerlessModel, mockServerlessModelRows, withTempHomeEnv } from "../helpers.mjs";
 
 describe("fireworks-models serverless catalog", () => {
   test("fetchServerlessCatalogRaw fetches the unfiltered flat serverless models API by default and honors useCases", async () => {
@@ -734,7 +734,7 @@ describe("fireworks-models serverless catalog", () => {
       const persisted = readCatalogCache()?.snapshot;
       assert.deepEqual(persisted?.entries, [autoCatalogEntry()], "the cached catalog holds only auto too");
       assert.equal(persisted.pricingById.size, 0);
-      assert.deepEqual(await loadRegisterableModels({ apiKey: "fw_test_key" }), { ids: ["auto"], available: true, served: true });
+      assert.deepEqual(await loadRegisterableModels({ apiKey: "fw_test_key" }), { ids: ["auto"], available: true, served: true, accountModelIds: ["auto"] });
     }));
     await withPlanTier("PRO", () => withEnvVar("NEXUS_TEST_PLAN_ALLOW_MODEL_CHOICE", "1", () => withSeededCatalogCache(fetchImpl, async () => {
       const loaded = await loadServerlessCatalog({ apiKey: "fw_test_key", refresh: true });
@@ -875,7 +875,7 @@ describe("fireworks-models serverless catalog", () => {
     const served = async () => ({ ok: true, json: async () => ({ object: "list", data: [autoRouterRow] }) });
     await withSeededCatalogCache(served, async () => {
       expireCatalogCache();
-      assert.deepEqual(await loadRegisterableModels({ apiKey: "fw_test_key" }), { ids: ["auto"], available: true, served: true });
+      assert.deepEqual(await loadRegisterableModels({ apiKey: "fw_test_key" }), { ids: ["auto"], available: true, served: true, accountModelIds: ["auto"] });
     });
     const vacant = async () => ({ ok: true, json: async () => ({ object: "list", data: [] }) });
     await withSeededCatalogCache(vacant, async () => {
@@ -1828,6 +1828,53 @@ describe("fireworks-models serverless catalog", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  test("loadServerlessCatalog keeps non-coding models in the account list without widening the coding picker", () => withTempHomeEnv("fc-catalog-account-ids-", async (home) => {
+    const previousFetch = globalThis.fetch;
+    const rows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        display_name: "Example Coding Model",
+        use_cases: ["coding"],
+        aliases: ["accounts/fireworks/routers/example-latest"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-general-model",
+        display_name: "Example General Model",
+        use_cases: ["chat"],
+        aliases: ["accounts/fireworks/routers/example-general-latest"],
+      }),
+    ];
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/serverless/models")) {
+        return { ok: true, json: async () => ({ object: "list", data: rows }) };
+      }
+      return { ok: true, json: async () => ({ tier: "PRO" }) };
+    };
+
+    setServerlessCatalogSnapshot(null);
+    try {
+      await withPlanTier("ENTERPRISE", async () => {
+        const loaded = await loadServerlessCatalog({ apiKey: "fw_test_key", refresh: true });
+        assert.deepEqual(loaded.catalog.map((entry) => entry.shortId), ["auto", "example-coding-model", "example-latest"]);
+        assert.ok(loaded.accountModelIds.includes("example-coding-model"));
+        assert.ok(loaded.accountModelIds.includes("example-latest"));
+        assert.ok(loaded.accountModelIds.includes("example-general-model"));
+        assert.ok(loaded.accountModelIds.includes("example-general-latest"));
+        const cached = readCatalogCache(home)?.snapshot?.accountModelIds ?? [];
+        assert.ok(cached.includes("example-general-model"));
+        // Automatic selection still reads only the coding picker entries.
+        const registerable = await loadRegisterableModels({ apiKey: "fw_test_key" });
+        const registerableShortIds = registerable.ids.map((id) => id.split("/").at(-1));
+        assert.deepEqual(registerableShortIds, ["auto", "example-latest"]);
+        assert.ok(!registerableShortIds.includes("example-general-model"));
+        assert.ok(!registerableShortIds.includes("example-general-latest"));
+      });
+    } finally {
+      globalThis.fetch = previousFetch;
+      setServerlessCatalogSnapshot(null);
+    }
+  }));
 
   test("loadServerlessCatalog retains last-known pricing for retired models across refreshes of the same key", async () => {
     const previousFetch = globalThis.fetch;

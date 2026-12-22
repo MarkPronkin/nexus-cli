@@ -218,10 +218,20 @@ export function servedStaticLineup(entries, reservedNames = []) {
  * the catalog drops is kept on disk and listed again once the account can
  * use it; its route stays mapped so a turn already pointed at it gets the
  * gateway's own answer instead of quietly going to another model.
+ * `catalogLoaded` says a catalog was read even when the lists passed in are
+ * empty (an account list withheld from this model), so it isn't listed.
  * @param {{ shortId?: string }} custom
  * @param {Array<{ shortId?: string }>} entries
+ * @param {string[]} [accountModelIds]
+ * @param {boolean} [catalogLoaded]
  */
-export function isCustomModelOffered(custom, entries) {
-  if (!entries?.length || isGemini4NeonModelId(custom?.shortId)) return true;
-  return entries.some((e) => e?.shortId === custom?.shortId);
+export function isCustomModelOffered(
+  custom,
+  entries,
+  accountModelIds = [],
+  catalogLoaded = Boolean(entries?.length || accountModelIds?.length),
+) {
+  if (!catalogLoaded || isGemini4NeonModelId(custom?.shortId)) return true;
+  return entries.some((e) => e?.shortId === custom?.shortId)
+    || accountModelIds.includes(custom?.shortId);
 }

@@ -13,7 +13,8 @@ import {
   FIREWORKS_OPENAI_BASE_URL,
 } from "../../fireworks/model-id.mjs";
 import { isFirerouterModelPattern } from "../../fireworks/model-specs.mjs";
-import { isModelInCatalog } from "../../fireworks/model-access.mjs";
+import { isModelEnabledOnAccount, isModelInCatalog } from "../../fireworks/model-access.mjs";
+import { loadServerlessCatalogFor } from "../../fireworks/model-servability.mjs";
 import { writeJson } from "../../io/json.mjs";
 import {
   isFireworksShapedKey,
@@ -48,9 +49,10 @@ import {
   withCodexConstantFields,
   withCodexSignInRows,
 } from "./catalog.mjs";
+import { readCodexPlanCoverage } from "./plan-coverage.mjs";
 import {
-  loadServerlessCatalog,
   preferLatestAliases,
+  prettyModelName,
 } from "../../fireworks/models.mjs";
 import {
   getServerlessCatalogSnapshot,
@@ -784,42 +786,88 @@ function parseManagedCodexCatalog({ existed, raw }) {
 
 function codexCatalogFetchWarning(error) {
   console.log(`Warning: could not generate model catalog: ${error.message}`);
-  console.log("Codex will use default model metadata. Re-run 'nexus codex on' to retry.");
+}
+
+function selectedCatalogEntry(snapshot, selectedRef) {
+  const hit = snapshot.entries.find((entry) => entry.shortId === selectedRef);
+  if (hit) {
+    return hit;
+  }
+  if (!selectedRef || !isModelEnabledOnAccount(selectedRef, [], snapshot.accountModelIds)) {
+    return null;
+  }
+  const id = (snapshot.accountModelIds ?? []).find((candidate) => candidate.includes("/")
+    && shortFireworksModelRef(candidate) === selectedRef) ?? selectedRef;
+  // The synthesized row carries no model kind: only a model the catalog lists
+  // with tool calling (never an embedding or image model) gets one.
+  if (snapshot.supportsToolsById?.get(id) !== true) {
+    return null;
+  }
+  return {
+    id,
+    shortId: selectedRef,
+    displayName: prettyModelName(selectedRef),
+    kind: "serverless",
+  };
 }
 
 /**
  * Single API fetch for Codex provider registration and metadata catalog.
+ * `selectedWithoutTools` is set when the account enables the requested model
+ * outside the coding picker but Codex can't list it (no listed tool calling).
  * @param {string} apiKey
- * @returns {Promise<{ pickerCatalog: import("../../fireworks/models.mjs").CatalogEntry[] | null, codexCatalog: { models: unknown[] } | null, snapshot: import("../../fireworks/serverless-catalog-cache.mjs").ServerlessCatalogSnapshot | null, catalogAvailable: boolean }>}
+ * @returns {Promise<{ pickerCatalog: import("../../fireworks/models.mjs").CatalogEntry[] | null, codexCatalog: { models: unknown[] } | null, snapshot: import("../../fireworks/serverless-catalog-cache.mjs").ServerlessCatalogSnapshot | null, catalogAvailable: boolean, catalogFetchFailed?: boolean, selectedWithoutTools?: boolean }>}
  */
-export async function loadCodexCatalogBundle(apiKey, { modelId = "" } = {}) {
+export async function loadCodexCatalogBundle(apiKey, { modelId = "", keepModelId = "" } = {}) {
   if (!apiKey) {
     return { pickerCatalog: null, codexCatalog: null, snapshot: null, catalogAvailable: false };
   }
 
   try {
-    const loaded = await loadServerlessCatalog({ apiKey });
+    // ChatGPT sign-in models are never in the Fireworks catalog: don't refetch for them.
+    const checked = modelId && !isCodexOpenaiModelSlug(shortFireworksModelRef(modelId)) ? [modelId] : [];
+    const loaded = await loadServerlessCatalogFor(apiKey, checked);
+    // A plain re-`on` keeps the row for the model already pinned.
+    const selectedRef = shortFireworksModelRef(modelId || keepModelId);
     const snapshot = getServerlessCatalogSnapshot();
     if (!snapshot) {
       throw new Error("Serverless catalog snapshot is unavailable.");
     }
     const entries = preferLatestAliases(loaded.catalog);
-    const selectedRef = shortFireworksModelRef(modelId);
-    const selected = snapshot.entries.find((entry) => entry.shortId === selectedRef);
+    const selected = selectedCatalogEntry(snapshot, selectedRef);
     if (selected && !entries.some((entry) => entry.id === selected.id)) {
       entries.push(selected);
     }
     const preferredSnapshot = { ...snapshot, entries };
+    const codexCatalog = buildCodexCatalogFromSnapshot(preferredSnapshot, loaded.rawModels);
+    const accountOnly = Boolean(modelId) && !isCodexOpenaiModelSlug(selectedRef)
+      && !isModelInCatalog(selectedRef, snapshot.entries)
+      && isModelEnabledOnAccount(selectedRef, [], snapshot.accountModelIds);
     return {
       pickerCatalog: entries,
-      codexCatalog: buildCodexCatalogFromSnapshot(preferredSnapshot, loaded.rawModels),
+      codexCatalog,
       snapshot,
       catalogAvailable: loaded.source !== "stale",
+      selectedWithoutTools: accountOnly && !codexCatalogContainsModel(codexCatalog, selectedRef),
     };
   } catch (error) {
     codexCatalogFetchWarning(error);
-    return { pickerCatalog: null, codexCatalog: null, snapshot: null, catalogAvailable: false };
+    return { pickerCatalog: null, codexCatalog: null, snapshot: null, catalogAvailable: false, catalogFetchFailed: true };
   }
+}
+
+export const CODEX_CATALOG_UNAVAILABLE_MESSAGE =
+  "Couldn't load the Fireworks model list, and there is no usable saved copy, so Codex would show no Fireworks models. "
+  + "Nothing was changed. Run the same command again in a moment.";
+
+// An automatic upgrade repairs the provider whatever the picker's state, and
+// `--model auto` is the documented way out of a picker Nexus can't read. A
+// malformed picker, or one with no named row (a blank name counts as none), is
+// no saved copy: keeping it would leave Codex with no Fireworks models.
+function assertCodexPickerAvailable({ catalogFetchFailed, preserveCustomCodexCatalog, managedModels = [], managedCatalogUnreadable }) {
+  if (!catalogFetchFailed || preserveCustomCodexCatalog || managedCatalogUnreadable
+    || managedModels.some((row) => typeof row?.slug === "string" && row.slug.trim())) return;
+  throw new Error(CODEX_CATALOG_UNAVAILABLE_MESSAGE);
 }
 
 /** The gateway provider's base_url for the active account's residency: what `on` writes. */
@@ -921,7 +969,7 @@ async function readCodexSelection({
   const unverifiedSelection = Boolean(modelId || currentGatewayModel)
     && isCodexSignInGptCandidate(storedModel)
     && !isCodexOpenaiModelSlug(storedModel)
-    && !isModelInCatalog(storedModel, catalogSnapshot?.entries)
+    && !isModelEnabledOnAccount(storedModel, catalogSnapshot?.entries, catalogSnapshot?.accountModelIds)
     && !savedFireworksModel;
   if (modelId && unverifiedSelection) {
     throw new Error(`Nexus couldn't verify current access to "${storedModel}". A saved Codex picker entry doesn't establish access. `
@@ -958,6 +1006,7 @@ export async function enableCodexFireworks({
   catalog = null,
   catalogSnapshot = null,
   catalogAvailable = false,
+  catalogFetchFailed = false,
   telemetryHeaders = buildFireconnectTelemetryHeaders("codex"),
   anthropicKey = "",
   ultrafast = null,
@@ -980,9 +1029,10 @@ export async function enableCodexFireworks({
   // selection while quitting, after the command resolved its default.
   if (preserveCustomCodexCatalog) modelId = "";
   const selectionOptions = { home, configPath, catalogAvailable, catalogSnapshot, modelId, recoveryTarget, preserveCustomCodexCatalog };
-  if (beforeWrite && modelId) {
+  const pickerCheck = { catalogFetchFailed: catalogFetchFailed && !catalog, preserveCustomCodexCatalog };
+  if (beforeWrite && (modelId || pickerCheck.catalogFetchFailed)) {
     const picker = catalogForBackup(home, configPath, catalogPath, readCodexBackup(backupPath, home) ?? {});
-    await readCodexSelection({ ...selectionOptions, catalogPath: picker });
+    assertCodexPickerAvailable({ ...pickerCheck, ...await readCodexSelection({ ...selectionOptions, catalogPath: picker }) });
   }
   await beforeWrite?.();
   // Option resolution may wait on the gateway. Capture the selection and
@@ -1002,6 +1052,7 @@ export async function enableCodexFireworks({
   if (optionsSource !== undefined && optionsSource !== originalRaw) {
     throw new Error("Codex settings changed during upgrade. Retry the upgrade.");
   }
+  assertCodexPickerAvailable({ ...pickerCheck, managedModels, managedCatalogUnreadable });
   catalogPath = isolate ? codexPrivateCatalogPath(configPath) : sourceCatalogPath;
   const catalogRef = preservedRef ?? codexCatalogRef(home, catalogPath);
   if (!preserveCustomCodexCatalog && resolveConfigOptions) {
@@ -1109,6 +1160,7 @@ export async function enableCodexFireworks({
       && (isFirerouterModelPattern(storedModel) || !isFirerouterModelPattern(row?.slug ?? "")),
   );
 
+  const planCoverage = readCodexPlanCoverage(path.dirname(configPath));
   let effectiveCatalogPath = "";
   let catalogWritten = false;
   let catalogModelsWritten = [];
@@ -1132,8 +1184,9 @@ export async function enableCodexFireworks({
     const nextCatalog = {
       ...(managedCatalog ?? catalog),
       models: withCodexConstantFields(withCodexAutoRows(withCodexSignInRows(
-        addCodexSelectedModel(models, catalog, storedModel),
+        addCodexSelectedModel(models, catalog, storedModel, planCoverage),
         keptManagedModels,
+        planCoverage,
       ))),
     };
     if ((managedCatalog || nextCatalog.models.length > 0)
@@ -1148,9 +1201,10 @@ export async function enableCodexFireworks({
     catalogModelsWritten = nextCatalog.models.map((entry) => entry.slug).filter(Boolean).map(codexModelRef);
   } else if (hasManagedCatalogFile || (unverifiedSelection && referencesManagedCatalog)) {
     const addSelection = modelId || (preserveCustomCodexCatalog && storedModel === CODEX_DEFAULT_MODEL);
-    const nextModels = withCodexConstantFields(withCodexAutoRows(withCodexSignInRows(addSelection
-      ? addCodexSelectedModel(keptManagedModels, null, storedModel)
-      : keptManagedModels)));
+    const signInBase = addSelection
+      ? addCodexSelectedModel(keptManagedModels, null, storedModel, planCoverage)
+      : keptManagedModels;
+    const nextModels = withCodexConstantFields(withCodexAutoRows(withCodexSignInRows(signInBase, signInBase, planCoverage)));
     const nextCatalog = {
       ...managedCatalog,
       models: nextModels,

@@ -120,6 +120,31 @@ describe("release notes", () => {
     assert.equal(releases[0].version, version);
   });
 
+  it("formats the v0.12.12 user-facing summary", async () => {
+    const releases = await readReleaseNotes();
+    const release = releases.find((candidate) => candidate.version === "0.12.12");
+    assert.ok(release);
+
+    const formatted = formatReleaseNotes(release);
+    assert.match(formatted, /What's new in Nexus CLI v0\.12\.12/);
+    assert.deepEqual(release, {
+      version: "0.12.12",
+      highlights: [
+        "Models: Explicit model flags such as `--model` and Claude Code's `--sonnet` now accept models enabled on your Fireworks account even if they aren't tagged for coding. Running `on` again keeps an eligible pin. Automatic picks and `nexus model list` still use the coding catalog. In Codex, a Fireworks model outside that catalog needs tool calling: without it, `nexus codex on --model` refuses the pin and the model doesn't appear in the picker.",
+        "Codex: In the `/model` picker, a GPT model missing from the ChatGPT plan model list Codex last saved now says \"Billed by Fireworks: your ChatGPT plan doesn't include this model.\" Other GPT rows, and rows Nexus can't check against that list, keep their usual description. Billing and routing are unchanged.",
+        "Codex: `nexus codex on` no longer reports success while leaving Codex with no Fireworks models when it can't load the Fireworks model list and has no usable saved copy. It stops with an error instead and leaves your Codex configuration unchanged, so you can run the same command again in a moment.",
+        "Claude Code: In Nexus Auto sessions, the dismissible `/rate good|bad` tip now appears only while Feedback Mode is on (`nexus feedback on`), and at most once a day, during one random hour between 9am and 6pm local time. Manual `/rate` still works anytime. In `nexus feedback --json`, `cadence.rateTipWindowStartHour`, `cadence.rateTipWindowEndHour`, `window.rateTipShownToday` and `window.rateTipWindowHour` (once today's hour is picked) replace `cadence.rateTipIntervalMinutes` and `window.rateTipRemainingMs`.",
+      ],
+      improvements: [
+        "Claude Code live usage meter: When a call's requested model and token counts arrive in separate records with the same request ID, the meter now links them, so Ultra-fast estimates track `nexus claude usage` more closely. Priced and unpriced calls for the same model stay in one row when a published rate is known.",
+      ],
+    });
+    assert.deepEqual(releaseNotesForRange(releases, "0.12.11", "0.12.12").map((entry) => entry.version), ["0.12.12"]);
+    assert.doesNotMatch(formatted, /<harness>/);
+    assert.doesNotMatch(formatted, /\u2014/);
+    assert.doesNotMatch(formatted, /shim|https?:\/\/|\$\.http/i);
+  });
+
   it("formats the v0.12.11 user-facing summary", async () => {
     const releases = await readReleaseNotes();
     const release = releases.find((candidate) => candidate.version === "0.12.11");

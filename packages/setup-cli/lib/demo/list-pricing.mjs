@@ -428,31 +428,8 @@ export function providerListPricing({ provider, modelId, speed = "standard", inp
     return toRateShape(DEFAULT_ANTHROPIC_RATE, ANTHROPIC_PRICING_URL, 0.2, true);
   }
   if (provider === "openai") {
-    const table = openAiRateTable();
-    const row = resolveTableRow(modelId, table, OPENAI_ALIASES);
-    const rate = row ? table[row.key] : null;
-    if (rate) {
-      const threshold = Number(rate.long?.threshold) > 0
-        ? rate.long.threshold
-        : OPENAI_LONG_CONTEXT_INPUT_TOKENS;
-      const useLong = rate.long
-        && Number.isFinite(inputTokens)
-        && inputTokens >= threshold;
-      if (useLong && rate.long.unpriced) {
-        return toRateShape(DEFAULT_OPENAI_RATE, OPENAI_PRICING_URL, 1.25, true);
-      }
-      const selected = useLong ? { ...rate, ...rate.long } : rate;
-      return toRateShape(
-        selected,
-        selected.source ?? OPENAI_PRICING_URL,
-        selected.cacheRead ?? selected.input * 0.5,
-        false,
-        useLong ? "long" : "standard",
-        row.copy,
-        row.key,
-      );
-    }
-    return toRateShape(DEFAULT_OPENAI_RATE, OPENAI_PRICING_URL, 1.25, true);
+    return resolveOpenAiRate(modelId, inputTokens)
+      ?? toRateShape(DEFAULT_OPENAI_RATE, OPENAI_PRICING_URL, 1.25, true);
   }
   if (provider === "google") {
     const table = googleRateTable();
@@ -483,6 +460,64 @@ export function providerListPricing({ provider, modelId, speed = "standard", inp
 }
 
 const isCleanRate = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+function parsePositiveThreshold(raw) {
+  const value = typeof raw === "number"
+    ? raw
+    : typeof raw === "string" && raw.trim() !== ""
+      ? Number(raw)
+      : Number.NaN;
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function resolveOpenAiRate(modelId, inputTokens = null, { fallbackToLong = false } = {}) {
+  const table = openAiRateTable();
+  const row = resolveTableRow(modelId, table, OPENAI_ALIASES);
+  const rate = row ? table[row.key] : null;
+  if (!rate || typeof rate !== "object") {
+    return null;
+  }
+  const long = rate.long && typeof rate.long === "object" ? rate.long : null;
+  const useLong = Boolean(
+    long
+    && Number.isFinite(inputTokens)
+    && inputTokens >= (parsePositiveThreshold(long.threshold) ?? OPENAI_LONG_CONTEXT_INPUT_TOKENS),
+  );
+  let selected = null;
+  let contextTier = "standard";
+  if (!useLong && hasCleanRates(rate)) {
+    selected = rate;
+  } else if ((useLong || fallbackToLong) && long && !long.unpriced) {
+    const merged = { ...rate, ...long };
+    if (hasCleanRates(merged)) {
+      selected = merged;
+      contextTier = "long";
+    }
+  }
+  if (!selected) {
+    return null;
+  }
+  return toRateShape(
+    selected,
+    selected.source ?? OPENAI_PRICING_URL,
+    selected.cacheRead ?? selected.input * 0.5,
+    false,
+    contextTier,
+    row.copy,
+    row.key,
+  );
+}
+
+export function providerListLabel({ provider, modelId }) {
+  if (provider === "openai") {
+    return resolveOpenAiRate(modelId, null, { fallbackToLong: true })?.label ?? null;
+  }
+  if (provider === "google") {
+    const rate = providerListPricing({ provider: "google", modelId });
+    return !rate.estimated && rate.tier !== "subscription" ? rate.label : null;
+  }
+  return null;
+}
 
 /** The cache file is read back from disk, so a row is checked before its rates reach arithmetic. */
 function hasCleanRates(rate) {

@@ -372,6 +372,10 @@ function isUltrafastShortId(shortId) {
   return Boolean(shortId?.endsWith?.("-ultrafast"));
 }
 
+export function isUltrafastPinShortId(shortId) {
+  return typeof shortId === "string" && /-ultrafast(?:-us)?(?:-latest)?$/i.test(shortId);
+}
+
 /**
  * Whether a catalog entry is an Ultra-fast router: the row's own serving mode,
  * or the `-ultrafast` slug when the entry carries no mode.

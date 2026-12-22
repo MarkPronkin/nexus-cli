@@ -275,9 +275,17 @@ export default defineHarnessProfile({
     if (exclusionReason) {
       throw new Error(exclusionReason);
     }
-    const { codexCatalog, snapshot, catalogAvailable } = await loadCodexCatalogBundle(effectiveKey, {
+    const keepModelId = modelId ? "" : await readCodexTomlIfExists(paths.configPath)
+      .then(({ doc }) => (codexProviderStatus(doc) === "fireworks" ? codexCurrentModelId(doc) ?? "" : ""))
+      .catch(() => "");
+    const { codexCatalog, snapshot, catalogAvailable, catalogFetchFailed, selectedWithoutTools } = await loadCodexCatalogBundle(effectiveKey, {
       modelId,
+      keepModelId,
     });
+    if (modelId && selectedWithoutTools) {
+      throw new Error(`Codex can't use "${shortFireworksModelRef(modelId)}": Fireworks doesn't list it with tool calling, which Codex needs. `
+        + "Run `nexus model list` to see the models you can use.");
+    }
     let keyInConfigNote = "";
     const globalConfig = ctx.home ? await readGlobalConfig(ctx.home).catch(() => null) : null;
     const rateHook = resolveCodexRateHookOptIn({
@@ -297,6 +305,7 @@ export default defineHarnessProfile({
       catalog: codexCatalog,
       catalogSnapshot: snapshot,
       catalogAvailable,
+      catalogFetchFailed,
       telemetryHeaders,
       recoveryTarget: codexModelSwitchTarget(ctx, CODEX_DEFAULT_MODEL),
       beforeWrite: () => ensureCodexStopped(ctx),

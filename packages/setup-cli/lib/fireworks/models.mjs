@@ -702,7 +702,7 @@ export function cachedCatalogFetchTimeoutMs() {
 }
 
 function hasUsableCatalogCache(cache) {
-  return Boolean(cache?.snapshot?.entries?.length);
+  return Boolean(cache?.snapshot?.entries?.length || cache?.snapshot?.accountModelIds?.length);
 }
 
 function modelUseCases(model) {
@@ -881,9 +881,10 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
   const hasUseCaseTags = models.some((model) => modelUseCases(model) !== null);
   const pickerModels = selectCodingPickerModels(models);
   const built = buildServerlessCatalogSnapshot(pickerModels);
+  const fullSnapshot = hasUseCaseTags ? buildServerlessCatalogSnapshot(models) : built;
   if (hasUseCaseTags) {
     // Price and record capabilities for every published serverless model without widening the coding picker.
-    mergeMissingPricing(built, buildServerlessCatalogSnapshot(models), { includeCapabilities: true });
+    mergeMissingPricing(built, fullSnapshot, { includeCapabilities: true });
   }
   const latestCached = readCatalogCache();
   const latestMatchesKeyAndGateway = Boolean(latestCached?.snapshot)
@@ -901,6 +902,8 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
   const thirdParty = boundThirdParty
     ?? (latestMatchesKeyAndGateway ? latestCached.snapshot.entries.filter(isThirdPartyCatalogEntry) : []);
   addThirdPartyEntries(built, thirdParty);
+  // Explicit flags may name a non-coding model; automatic selection stays on the coding picker.
+  built.accountModelIds = accountModelIdsFromEntries([...fullSnapshot.entries, ...built.entries]);
   if (autoOnly === null) {
     // A failed plan lookup must not cache the full catalog for a plan limited
     // to auto. Keep the cached catalog; without one, serve this fetch uncached
@@ -909,7 +912,13 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
       throw new PlanLookupError();
     }
     setServerlessCatalogSnapshot(built);
-    return { catalog: built.entries, rawModels: pickerModels, routersUnavailable: false, updatedAt: null };
+    return {
+      catalog: built.entries,
+      rawModels: pickerModels,
+      accountModelIds: built.accountModelIds,
+      routersUnavailable: false,
+      updatedAt: null,
+    };
   }
   // The plan tier rides along: usage pricing reads it (ultrafastPricedAtStandard).
   const snapshot = {
@@ -926,12 +935,19 @@ export async function fetchServerlessCatalog(apiKey, { cacheAvailable, gatewayUr
     // without them would refuse a valid pin until the cache expired, so the
     // next command asks again.
     setServerlessCatalogSnapshot(snapshot);
-    return { catalog: snapshot.entries, rawModels: pickerModels, routersUnavailable: false, updatedAt: null };
+    return {
+      catalog: snapshot.entries,
+      rawModels: pickerModels,
+      accountModelIds: snapshot.accountModelIds,
+      routersUnavailable: false,
+      updatedAt: null,
+    };
   }
   const updatedAt = cacheServerlessCatalogSnapshot(snapshot, { apiKey, gatewayUrl: resolvedGatewayUrl });
   return {
     catalog: snapshot.entries,
     rawModels: pickerModels,
+    accountModelIds: snapshot.accountModelIds,
     routersUnavailable: false,
     updatedAt,
   };
@@ -1006,6 +1022,18 @@ export async function warmServerlessPricingCache(apiKey, { reuseFreshCache = fal
   }
 }
 
+function accountModelIdsFromEntries(entries) {
+  const ids = new Set();
+  for (const entry of entries ?? []) {
+    for (const value of [entry?.id, entry?.shortId]) {
+      if (typeof value === "string" && value) {
+        ids.add(value);
+      }
+    }
+  }
+  return [...ids];
+}
+
 /**
  * The snapshot an account limited to the `auto` mix sees: only `auto`, even
  * when the gateway still lists other models, and with no per-model metadata.
@@ -1013,13 +1041,15 @@ export async function warmServerlessPricingCache(apiKey, { reuseFreshCache = fal
  */
 function autoOnlySnapshot(snapshot) {
   const autoEntries = snapshot.entries.filter(isAutoCatalogEntry);
+  const entries = autoEntries.length ? autoEntries : [autoCatalogEntry()];
   return {
-    entries: autoEntries.length ? autoEntries : [autoCatalogEntry()],
+    entries,
     pricingById: new Map(),
     inputModalitiesById: new Map(),
     routerBaseModelById: new Map(),
     contextLengthById: new Map(),
     supportsToolsById: new Map(),
+    accountModelIds: accountModelIdsFromEntries(entries),
   };
 }
 
@@ -1342,10 +1372,10 @@ function withCanonicalAutoRows(catalog) {
  * down to what it lists.
  */
 export async function loadRegisterableModels({ apiKey }) {
-  const { catalog, source } = await loadServerlessCatalog({ apiKey });
+  const { catalog, source, accountModelIds = [] } = await loadServerlessCatalog({ apiKey });
   const ids = registerableModelIds(catalog);
   const available = source !== "stale";
-  return { ids, available, served: available && ids.length > 0 };
+  return { ids, available, served: available && ids.length > 0, accountModelIds };
 }
 
 /**
@@ -1423,6 +1453,7 @@ export async function loadServerlessCatalog({ apiKey, refresh = false, bounded =
       apiKey: lazyKey ? "" : apiKey,
       catalog: catalogWithAutomaticAuto(cache.snapshot.entries),
       rawModels: [],
+      accountModelIds: cache.snapshot.accountModelIds ?? [],
       routersUnavailable: false,
       source: "cache",
       updatedAt: cache.cachedAt || null,
@@ -1447,7 +1478,7 @@ export async function loadServerlessCatalog({ apiKey, refresh = false, bounded =
     // awaited — the catalog path must not block on a slow/unreachable
     // models.dev. The fresh prices land on disk for the next read.
     void refreshListPriceCache({ force: refresh });
-    const { catalog, rawModels, routersUnavailable, updatedAt } = await fetchServerlessCatalog(resolvedKey, {
+    const { catalog, rawModels, accountModelIds, routersUnavailable, updatedAt } = await fetchServerlessCatalog(resolvedKey, {
       cacheAvailable: bounded || hasUsableCatalogCache(fallback),
       gatewayUrl,
     });
@@ -1455,6 +1486,7 @@ export async function loadServerlessCatalog({ apiKey, refresh = false, bounded =
       apiKey: resolvedKey,
       catalog: catalogWithAutomaticAuto(catalog),
       rawModels,
+      accountModelIds,
       routersUnavailable,
       source: "network",
       updatedAt,
@@ -1467,6 +1499,7 @@ export async function loadServerlessCatalog({ apiKey, refresh = false, bounded =
         apiKey: resolvedKey,
         catalog: catalogWithAutomaticAuto(fallback.snapshot.entries),
         rawModels: [],
+        accountModelIds: fallback.snapshot.accountModelIds ?? [],
         routersUnavailable: false,
         source: "stale",
         staleReason: reason,
@@ -1484,6 +1517,7 @@ export async function loadServerlessCatalog({ apiKey, refresh = false, bounded =
         apiKey: resolvedKey,
         catalog: [],
         rawModels: [],
+        accountModelIds: [],
         routersUnavailable: false,
         source: "stale",
         staleReason: `${reason} The cached copy was fetched with another key, so it isn't shown.`,

@@ -18,12 +18,17 @@ import {
   FEEDBACK_RATE_TIP_COMPACT,
   FEEDBACK_RATE_TIP_HEADLINE,
   FEEDBACK_RATED_FLASH_MS,
+  FEEDBACK_RENDER_CLOCK_TIMEOUT_MS,
   FEEDBACK_STATE_FILE,
+  FEEDBACK_STATE_LOCK_STALE_MS,
+  FEEDBACK_WATCH_INTERVAL_MS,
+  FEEDBACK_WATCH_MAX_MS,
   MAX_FEEDBACK_CONFIG_BYTES,
   RATE_COMMAND_MARKER,
   applyActiveFeedbackNudge,
   applyFeedbackRated,
   applyRateTipShown,
+  assignDailyRateTipWindow,
   bumpFeedbackGeneration,
   claimAndPersistFeedbackPrompt,
   evaluateActiveFeedbackNudge,
@@ -32,22 +37,29 @@ import {
   feedbackSessionEnded,
   formatFeedbackRatedNotice,
   formatFeedbackSubmitError,
+  localDayKeyFromMs,
   isCountableFeedbackTurn,
   isFeedbackBannerSuppressed,
   isModFsNotFoundError,
   isNexusRateCommandActive,
   isRatePromptText,
+  isRateTipPromptActive,
+  isWithinRateTipWindow,
+  msUntilRateTipWindowEnd,
   newFeedbackLifecycle,
   newFeedbackSession,
   normalizeFeedbackGatewayUrl,
   normalizeFeedbackState,
   persistModFeedbackRated,
   pickFeedbackTurnTarget,
+  readBoundedClockNow,
   readModFeedbackSettings,
   readModFeedbackState,
   recordAbovePromptRender,
   resetFeedbackSurveyCounter,
   resolveFeedbackModelIsAuto,
+  resolveVisibleFeedbackPrompt,
+  revertRateTipShown,
   shouldClearBannerOnPromptSubmit,
   showsFeedbackPrompt,
   submitFeedbackRating,
@@ -57,7 +69,9 @@ import { createFeedbackHooks } from "../../mods/ultrafast-fireworks/hooks/feedba
 import { fireworksKeyFromEnv } from "../../mods/ultrafast-fireworks/hooks/rewards.mjs";
 import { sessionModel } from "../../mods/ultrafast-fireworks/hooks/session.mjs";
 
-const NOW = Date.parse("2026-06-15T18:00:00Z");
+// 9:00 AM local time so random=() => 0 (which picks hour 9) is inside the 9am-10am window in any timezone.
+const NOW = new Date(2026, 5, 15, 9, 0, 0, 0).getTime();
+const NOW_DAY = localDayKeyFromMs(NOW);
 
 function makeDiskModFs() {
   let nextVersion = 1;
@@ -692,7 +706,7 @@ describe("the banner mod's feedback reminder helpers", () => {
     });
   });
 
-  it("evaluates turn targets, cooldown pacing, and hourly rate-tip windows", () => {
+  it("evaluates turn targets, cooldown pacing, and daily rate-tip windows", () => {
     assert.equal(pickFeedbackTurnTarget({ random: () => 0 }), 2);
     assert.equal(pickFeedbackTurnTarget({ random: () => 0.99 }), 5);
 
@@ -719,16 +733,37 @@ describe("the banner mod's feedback reminder helpers", () => {
     );
 
     assert.equal(
-      evaluateRateTip({ state, isAutoSession: true, completedTurns: 1, now: NOW }).shouldShow,
+      evaluateRateTip({ settings: { enabled: false, cooldownMinutes: 60 }, state, isAutoSession: true, completedTurns: 1, now: NOW }).reason,
+      "disabled",
+    );
+    assert.equal(
+      evaluateRateTip({ settings, state, isAutoSession: true, completedTurns: 1, now: NOW }).reason,
+      "outside-window",
+    );
+    const windowed = assignDailyRateTipWindow(state, { localDay: NOW_DAY, random: () => 0 }).state;
+    assert.equal(windowed.rateTipWindowHour, 9);
+    assert.equal(
+      evaluateRateTip({ settings, state: windowed, isAutoSession: true, completedTurns: 1, now: NOW }).shouldShow,
       true,
     );
-    const tipped = applyRateTipShown(state, { now: NOW });
     assert.equal(
-      evaluateRateTip({ state: tipped, isAutoSession: true, completedTurns: 2, now: NOW + 30 * 60_000 }).reason,
-      "interval",
+      evaluateRateTip({ settings, state: windowed, isAutoSession: true, completedTurns: 1, now: NOW + 60 * 60_000 }).reason,
+      "outside-window",
     );
     assert.equal(
-      evaluateRateTip({ state: tipped, isAutoSession: true, completedTurns: 1, now: NOW + 60 * 60_000 }).shouldShow,
+      evaluateRateTip({ settings, state: windowed, isAutoSession: true, completedTurns: 1, now: NOW - 60 * 60_000 }).reason,
+      "outside-window",
+    );
+    const tipped = applyRateTipShown(windowed, { now: NOW, localDay: NOW_DAY });
+    assert.equal(
+      evaluateRateTip({ settings, state: tipped, isAutoSession: true, completedTurns: 2, now: NOW + 30 * 60_000 }).reason,
+      "shown-today",
+    );
+    const nextDayNow = new Date(2026, 5, 16, 13, 0, 0, 0).getTime();
+    const nextDayWindowed = assignDailyRateTipWindow(tipped, { localDay: localDayKeyFromMs(nextDayNow), random: () => 0.5 }).state;
+    assert.equal(nextDayWindowed.rateTipWindowHour, 13);
+    assert.equal(
+      evaluateRateTip({ settings, state: nextDayWindowed, isAutoSession: true, completedTurns: 1, now: nextDayNow }).shouldShow,
       true,
     );
   });
@@ -793,14 +828,21 @@ describe("the banner mod's feedback reminder helpers", () => {
       assert.equal(engine.toasts.length, 0);
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
 
-      // Turn 1 (below minTurns=2) shows the hourly dismiss-only /rate tip once, persists lastRateTipAt,
-      // and leaves active nudge quota untouched.
+      // Below minTurns=2 so only the daily tip path can claim.
       await hooks.onTurnComplete(engine.host, { isError: false });
-      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-1", status: "tip" });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-1",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
       assert.equal(engine.toasts.length, 0);
       let persisted = await readFeedbackState(home);
       assert.equal(persisted.consecutiveIgnored, 0);
       assert.equal(persisted.lastRateTipAt, NOW);
+      assert.equal(persisted.lastRateTipDay, NOW_DAY);
+      assert.equal(persisted.rateTipWindowDay, NOW_DAY);
+      assert.equal(persisted.rateTipWindowHour, 9);
 
       // Submitting a normal prompt dismisses the tip banner.
       await hooks.onPromptSubmit(engine.host, { text: "next question" });
@@ -943,11 +985,15 @@ describe("the banner mod's feedback reminder helpers", () => {
       await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
       const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-hot" });
 
-      // First mount: turn 1 shows the hourly /rate tip; dismissing and reaching turn 2 publishes one remind prompt.
       const first = engine.createHooks({ random: () => 0 });
       await first.onSessionStart(engine.host, { waitForHint: true });
       await first.onTurnComplete(engine.host, { isError: false });
-      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-hot", status: "tip" });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-hot",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
       await first.onPromptSubmit(engine.host, { text: "continue" });
       await first.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-hot", status: "remind" });
@@ -962,27 +1008,296 @@ describe("the banner mod's feedback reminder helpers", () => {
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 1);
       assert.equal(engine.toasts.length, 0);
 
-      // Also verify feedback-off hourly /rate tip survives hot reload without re-tipping inside 60m.
       await writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
       await reloaded.onPromptSubmit(engine.host, { text: "dismiss active banner" });
       assert.equal(engine.getPrompt(), null);
 
-      engine.setSessionId("sess-tip");
-      engine.setNow(NOW + 60 * 60_000);
+      const nextDay9am = new Date(2026, 5, 16, 9, 0, 0, 0).getTime();
+      engine.setSessionId("sess-off-tip");
+      engine.setNow(nextDay9am);
       await reloaded.onTurnComplete(engine.host, { isError: false });
-      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-tip", status: "tip" });
+      assert.equal(engine.getPrompt(), null);
+      assert.equal((await readFeedbackState(home)).lastRateTipDay, NOW_DAY);
+
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      engine.setSessionId("sess-next-day-tip");
+      await reloaded.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-next-day-tip",
+        status: "tip",
+        tipWindowDay: localDayKeyFromMs(nextDay9am),
+        tipWindowHour: 9,
+      });
       const tippedAt = (await readFeedbackState(home)).lastRateTipAt;
-      assert.equal(tippedAt, NOW + 60 * 60_000);
+      assert.equal(tippedAt, nextDay9am);
+      assert.equal((await readFeedbackState(home)).lastRateTipDay, localDayKeyFromMs(nextDay9am));
 
       reloaded.stopTimers();
       const reloadedAgain = engine.createHooks({ random: () => 0 });
       await reloadedAgain.onPromptSubmit(engine.host, { text: "dismiss tip" });
       assert.equal(engine.getPrompt(), null);
-      engine.setNow(NOW + 90 * 60_000);
+      engine.setNow(nextDay9am + 30 * 60_000);
       await reloadedAgain.onTurnComplete(engine.host, { isError: false });
       assert.equal(engine.getPrompt(), null);
       assert.equal((await readFeedbackState(home)).lastRateTipAt, tippedAt);
       assert.equal(engine.toasts.length, 0);
+    });
+  });
+
+  it("assigns one stable random 1-hour window (9am-6pm) per local day, shows at most once per day, and stays off when feedback is disabled", async () => {
+    await withTempHome("mod-feedback-daily-window", async (home) => {
+      const offEngine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-default-off" });
+      const offHooks = offEngine.createHooks({ random: () => 0 });
+      await offHooks.onSessionStart(offEngine.host, { waitForHint: true });
+      assert.equal(offEngine.getHint(), "");
+      await offHooks.onTurnComplete(offEngine.host, { isError: false });
+      await offHooks.onTurnComplete(offEngine.host, { isError: false });
+      assert.equal(offEngine.getPrompt(), null);
+      const afterOff = await readFeedbackState(home);
+      assert.equal(afterOff.lastRateTipDay, "");
+      assert.equal(afterOff.rateTipWindowDay, "");
+      assert.equal(afterOff.rateTipWindowHour, null);
+      offHooks.stopTimers();
+
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-daily-1" });
+      const hooks = engine.createHooks({ random: () => 0.5 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      let persisted = await readFeedbackState(home);
+      assert.equal(persisted.rateTipWindowDay, NOW_DAY);
+      assert.equal(persisted.rateTipWindowHour, 13);
+      assert.equal(persisted.lastRateTipDay, "");
+
+      hooks.stopTimers();
+      const hooksBefore = engine.createHooks({ random: () => 0 });
+      engine.setSessionId("sess-daily-2");
+      engine.setNow(new Date(2026, 5, 15, 12, 59, 0, 0).getTime());
+      await hooksBefore.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      persisted = await readFeedbackState(home);
+      assert.equal(persisted.rateTipWindowHour, 13);
+      assert.equal(persisted.lastRateTipDay, "");
+
+      const at105pm = new Date(2026, 5, 15, 13, 5, 0, 0).getTime();
+      engine.setSessionId("sess-daily-3");
+      engine.setNow(at105pm);
+      await hooksBefore.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-daily-3",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 13,
+      });
+      persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, NOW_DAY);
+      assert.equal(persisted.lastRateTipAt, at105pm);
+
+      await hooksBefore.onPromptSubmit(engine.host, { text: "continue" });
+      engine.setSessionId("sess-daily-4");
+      engine.setNow(new Date(2026, 5, 15, 13, 30, 0, 0).getTime());
+      await hooksBefore.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+
+      engine.setSessionId("sess-daily-5");
+      engine.setNow(new Date(2026, 5, 16, 8, 30, 0, 0).getTime());
+      await hooksBefore.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+
+      engine.setSessionId("sess-daily-6");
+      engine.setNow(new Date(2026, 5, 16, 18, 0, 0, 0).getTime());
+      await hooksBefore.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      hooksBefore.stopTimers();
+    });
+  });
+
+  it("counts completed Auto turns while feedback mode is off so enabling mid-session preserves survey eligibility", async () => {
+    await withTempHome("mod-feedback-disabled-turns", async (home) => {
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-mid-enable" });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      assert.equal(engine.getHint(), "");
+
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(engine.getHint(), "");
+      assert.equal(hooks.state.feedback.autoTurns, 2);
+      assert.equal(hooks.state.feedback.turnsSinceSurvey, 2);
+      let persisted = await readFeedbackState(home);
+      assert.equal(persisted.consecutiveIgnored, 0);
+      assert.equal(persisted.lastRateTipAt, 0);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.equal(persisted.rateTipWindowDay, "");
+      assert.equal(persisted.rateTipWindowHour, null);
+
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-mid-enable", status: "remind" });
+      assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
+      persisted = await readFeedbackState(home);
+      assert.equal(persisted.consecutiveIgnored, 1);
+      assert.equal(persisted.sessions["sess-mid-enable"]?.nudgedAt, NOW);
+
+      await writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
+      engine.setSessionId("sess-off-switch");
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(engine.getHint(), "");
+      assert.equal(hooks.state.feedback.autoTurns, 1);
+      assert.equal(hooks.state.feedback.turnsSinceSurvey, 1);
+      assert.equal((await readFeedbackState(home)).consecutiveIgnored, 1);
+
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-off-switch", status: "remind" });
+      assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
+      assert.equal((await readFeedbackState(home)).consecutiveIgnored, 2);
+      hooks.stopTimers();
+    });
+  });
+
+  it("clears an open daily /rate tip banner and hint on idle opt-out without flashing rated", async () => {
+    await withTempHome("mod-feedback-tip-opt-out", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-tip-watch" });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
+
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-tip-watch",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
+
+      await recordClaudeSessionRated(home, { sessionId: "sess-tip-watch", grade: "good", now: NOW + 500 });
+      await engine.advanceTime(FEEDBACK_WATCH_INTERVAL_MS);
+      await hooks.state.watchPending;
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-tip-watch",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
+      assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
+
+      await writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
+      await engine.advanceTime(FEEDBACK_WATCH_INTERVAL_MS);
+      await hooks.state.watchPending;
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(engine.getHint(), "");
+      assert.equal(hooks.state.watch, null);
+      hooks.stopTimers();
+    });
+  });
+
+  it("treats pre-upgrade same-day lastRateTipAt as shown today and preserves tip history across revisited dates", async () => {
+    await withTempHome("mod-feedback-tip-upgrade-revisit", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const stateDir = path.join(home, ".nexus", "claude");
+      await mkdir(stateDir, { recursive: true });
+      await writeFile(
+        path.join(stateDir, "feedback-state.json"),
+        `${JSON.stringify({
+          ratedTimestamps: [],
+          consecutiveIgnored: 0,
+          backoffUntil: 0,
+          lastRateTipAt: NOW - 30_000,
+          sessions: {},
+        }, null, 2)}\n`,
+        "utf8",
+      );
+
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-upgrade" });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+
+      const day2At9am = new Date(2026, 5, 16, 9, 0, 0, 0).getTime();
+      engine.setSessionId("sess-day2");
+      engine.setNow(day2At9am);
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-day2",
+        status: "tip",
+        tipWindowDay: localDayKeyFromMs(day2At9am),
+        tipWindowHour: 9,
+      });
+      await hooks.onPromptSubmit(engine.host, { text: "continue" });
+
+      engine.setSessionId("sess-revisit-day1");
+      engine.setNow(NOW + 10 * 60_000);
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+
+      const persisted = await readFeedbackState(home);
+      assert.deepEqual(persisted.rateTipShownDays, [NOW_DAY, localDayKeyFromMs(day2At9am)]);
+      assert.deepEqual(persisted.rateTipWindows, [
+        { day: NOW_DAY, hour: 9 },
+        { day: localDayKeyFromMs(day2At9am), hour: 9 },
+      ]);
+      hooks.stopTimers();
+    });
+  });
+
+  it("suppresses first-time tip display when persistence crosses past the assigned day/hour window", async () => {
+    await withTempHome("mod-feedback-tip-window-race", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const day1ClaimMs = new Date(2026, 5, 15, 9, 59, 59, 950).getTime();
+      const day1AfterHourMs = new Date(2026, 5, 15, 10, 0, 0, 50).getTime();
+      const engine = createFakeFeedbackEngine({ home, now: day1ClaimMs, sessionId: "sess-hour-cross" });
+      let onStateRename = null;
+      const baseRename = engine.host.fs.rename;
+      engine.host.fs.rename = async (from, to) => {
+        const res = await baseRename(from, to);
+        if (to.endsWith(FEEDBACK_STATE_FILE) && onStateRename) {
+          const cb = onStateRename;
+          onStateRename = null;
+          cb();
+        }
+        return res;
+      };
+
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      onStateRename = () => engine.setNow(day1AfterHourMs);
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      assert.equal((await readFeedbackState(home)).lastRateTipDay, "");
+
+      const day2ClaimMs = new Date(2026, 5, 16, 9, 59, 59, 950).getTime();
+      const day3SameHourMs = new Date(2026, 5, 17, 9, 0, 5, 0).getTime();
+      engine.setSessionId("sess-day-cross");
+      engine.setNow(day2ClaimMs);
+      onStateRename = () => engine.setNow(day3SameHourMs);
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      assert.equal((await readFeedbackState(home)).rateTipShownDays.includes(localDayKeyFromMs(day2ClaimMs)), false);
+
+      const day4ClaimMs = new Date(2026, 5, 18, 9, 59, 59, 950).getTime();
+      const day4StillInWindowMs = new Date(2026, 5, 18, 9, 59, 59, 990).getTime();
+      engine.setSessionId("sess-still-in-window");
+      engine.setNow(day4ClaimMs);
+      onStateRename = () => engine.setNow(day4StillInWindowMs);
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-still-in-window",
+        status: "tip",
+        tipWindowDay: localDayKeyFromMs(day4ClaimMs),
+        tipWindowHour: 9,
+      });
+      assert.ok(hooks.state.watch);
+      hooks.stopTimers();
     });
   });
 
@@ -1032,20 +1347,24 @@ describe("the banner mod's feedback reminder helpers", () => {
       assert.equal(engine.$.fs.stat, undefined);
       const hooks = engine.createHooks({ random: () => 0 });
 
-      // Feedback disabled: hourly /rate tip still shows and persists without $.fs.stat.
       await hooks.onSessionStart(engine.host, { waitForHint: true });
       assert.equal(engine.getHint(), "");
       await hooks.onTurnComplete(engine.host, { isError: false });
-      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-no-stat", status: "tip" });
-      assert.equal((await readFeedbackState(home)).lastRateTipAt, NOW);
-      await hooks.onPromptSubmit(engine.host, { text: "dismiss tip" });
       assert.equal(engine.getPrompt(), null);
+      assert.equal((await readFeedbackState(home)).lastRateTipAt, 0);
 
-      // Feedback enabled: settings and state load without $.fs.stat, hint shows, and active nudge claims cleanly.
       await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
       await hooks.onSessionStart(engine.host, { waitForHint: true });
       assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
       await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-no-stat",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
+      assert.equal((await readFeedbackState(home)).lastRateTipDay, NOW_DAY);
+      await hooks.onPromptSubmit(engine.host, { text: "dismiss tip" });
       assert.equal(engine.getPrompt(), null);
       await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-no-stat", status: "remind" });
@@ -1075,7 +1394,12 @@ describe("the banner mod's feedback reminder helpers", () => {
       await hooks.onSessionStart(engine.host, { waitForHint: true });
       assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
       await hooks.onTurnComplete(engine.host, { isError: false });
-      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-min-fs", status: "tip" });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-min-fs",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
       await hooks.onPromptSubmit(engine.host, { text: "dismiss tip" });
       await hooks.onTurnComplete(engine.host, { isError: false });
       assert.deepEqual(engine.getPrompt(), { sessionId: "sess-min-fs", status: "remind" });
@@ -1139,7 +1463,12 @@ describe("the banner mod's feedback reminder helpers", () => {
       const hooks = engine.createHooks({ random: () => 0 });
       await hooks.onSessionStart(engine.host, { waitForHint: true });
       await hooks.onTurnComplete(engine.host, { isError: false });
-      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-no-rename-remove", status: "tip" });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-no-rename-remove",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
       assert.deepEqual((await readdir(stateDir)).filter((name) => name.includes(".tmp")), []);
       hooks.stopTimers();
 
@@ -1158,6 +1487,11 @@ describe("the banner mod's feedback reminder helpers", () => {
         consecutiveIgnored: 0,
         backoffUntil: 0,
         lastRateTipAt: 0,
+        lastRateTipDay: "",
+        rateTipShownDays: [],
+        rateTipWindowDay: "",
+        rateTipWindowHour: null,
+        rateTipWindows: [],
         sessions: {},
       };
       assert.deepEqual(await readModFeedbackState(engine.host.fs, statePath), emptyState);
@@ -1286,12 +1620,14 @@ describe("the banner mod's feedback reminder helpers", () => {
       assert.equal(recheckOutcome.persisted, false);
       assert.equal((await readFeedbackState(home)).consecutiveIgnored, 0);
 
-      // 2. Two concurrent sessions racing against the same hourly /rate tip interval only claim it once.
-      await writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
+      // 2. Below minTurns=2 so concurrent claims race on the daily tip lock.
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
       const s1 = newFeedbackSession(() => 0);
       s1.autoTurns = 1;
+      s1.turnsSinceSurvey = 1;
       const s2 = newFeedbackSession(() => 0);
       s2.autoTurns = 1;
+      s2.turnsSinceSurvey = 1;
       const l1 = newFeedbackLifecycle();
       const l2 = newFeedbackLifecycle();
       const [r1, r2] = await Promise.all([
@@ -1303,9 +1639,10 @@ describe("the banner mod's feedback reminder helpers", () => {
           lifecycle: l1,
           session: s1,
           checkStartedAt: NOW + 10_000,
-          settingsEnabledAtStart: false,
+          settingsEnabledAtStart: true,
           allowRateCommand: true,
           now: () => NOW + 10_000,
+          random: () => 0,
         }),
         claimAndPersistFeedbackPrompt({
           fs,
@@ -1315,9 +1652,10 @@ describe("the banner mod's feedback reminder helpers", () => {
           lifecycle: l2,
           session: s2,
           checkStartedAt: NOW + 10_000,
-          settingsEnabledAtStart: false,
+          settingsEnabledAtStart: true,
           allowRateCommand: true,
           now: () => NOW + 10_000,
+          random: () => 0,
         }),
       ]);
       const tipWinners = [r1, r2].filter((r) => r.kind === "tip" && r.persisted);
@@ -1333,6 +1671,9 @@ describe("the banner mod's feedback reminder helpers", () => {
           consecutiveIgnored: 2,
           backoffUntil: 0,
           lastRateTipAt: NOW + 10_000,
+          lastRateTipDay: NOW_DAY,
+          rateTipWindowDay: NOW_DAY,
+          rateTipWindowHour: 9,
           sessions: {},
         }, null, 2)}\n`,
         "utf8",
@@ -1661,9 +2002,10 @@ describe("the banner mod's feedback reminder helpers", () => {
         false,
       );
 
-      // When custom /rate overrides Nexus, hourly /rate tip is suppressed and error copy avoids /rate.
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
       const session = newFeedbackSession(() => 0);
-      session.autoTurns = 2;
+      session.autoTurns = 1;
+      session.turnsSinceSurvey = 1;
       const lifecycle = newFeedbackLifecycle();
       const tipOutcome = await claimAndPersistFeedbackPrompt({
         fs,
@@ -1673,9 +2015,10 @@ describe("the banner mod's feedback reminder helpers", () => {
         lifecycle,
         session,
         checkStartedAt: NOW,
-        settingsEnabledAtStart: false,
+        settingsEnabledAtStart: true,
         allowRateCommand: false,
         now: () => NOW,
+        random: () => 0,
       });
       assert.equal(tipOutcome.kind, "none");
       assert.equal(tipOutcome.persisted, false);
@@ -1992,9 +2335,31 @@ describe("the banner mod's feedback reminder helpers", () => {
         true,
       );
 
-      // Fresh HOME with feedback off claims and persists the hourly /rate tip.
+      const offSession = newFeedbackSession(() => 0);
+      offSession.autoTurns = 1;
+      offSession.turnsSinceSurvey = 1;
+      const offLifecycle = newFeedbackLifecycle();
+      const offTipOutcome = await claimAndPersistFeedbackPrompt({
+        fs: trackedFs,
+        home,
+        conversation: "sess-fresh-off",
+        generation: offLifecycle.generation,
+        lifecycle: offLifecycle,
+        session: offSession,
+        checkStartedAt: NOW,
+        settingsEnabledAtStart: false,
+        allowRateCommand: true,
+        now: () => NOW,
+        random: () => 0,
+      });
+      assert.equal(offTipOutcome.kind, "none");
+      assert.equal(offTipOutcome.persisted, false);
+      assert.equal((await readFeedbackState(home)).lastRateTipAt, 0);
+
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
       const tipSession = newFeedbackSession(() => 0);
       tipSession.autoTurns = 1;
+      tipSession.turnsSinceSurvey = 1;
       const tipLifecycle = newFeedbackLifecycle();
       const tipOutcome = await claimAndPersistFeedbackPrompt({
         fs: trackedFs,
@@ -2004,18 +2369,18 @@ describe("the banner mod's feedback reminder helpers", () => {
         lifecycle: tipLifecycle,
         session: tipSession,
         checkStartedAt: NOW,
-        settingsEnabledAtStart: false,
+        settingsEnabledAtStart: true,
         allowRateCommand: true,
         now: () => NOW,
+        random: () => 0,
       });
       assert.equal(tipOutcome.kind, "tip");
       assert.equal(tipOutcome.persisted, true);
-      assert.equal(removeCallCount, 1);
+      assert.equal(removeCallCount, 2);
       assert.equal(lockReadCountAfterRemove, 0);
       assert.equal((await readFeedbackState(home)).lastRateTipAt, NOW);
+      assert.equal((await readFeedbackState(home)).lastRateTipDay, NOW_DAY);
 
-      // Enabling feedback mode claims the survey and persists 1-keystroke rating cleanly.
-      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
       const surveySession = newFeedbackSession(() => 0);
       surveySession.autoTurns = 2;
       surveySession.turnsSinceSurvey = 2;
@@ -2031,6 +2396,7 @@ describe("the banner mod's feedback reminder helpers", () => {
         settingsEnabledAtStart: true,
         allowRateCommand: true,
         now: () => NOW + 1_000,
+        random: () => 0,
       });
       assert.equal(surveyOutcome.kind, "remind");
       assert.equal(surveyOutcome.persisted, true);
@@ -2114,8 +2480,724 @@ describe("the banner mod's feedback reminder helpers", () => {
       await legacyHooks.onSessionStart(unavailable.host, { waitForHint: true });
       assert.equal(unavailable.getHint(), FEEDBACK_PROMPT_HINT);
       await legacyHooks.onTurnComplete(unavailable.host, { isError: false });
-      assert.deepEqual(unavailable.getPrompt(), { sessionId: "sess-legacy", status: "tip" });
+      assert.deepEqual(unavailable.getPrompt(), {
+        sessionId: "sess-legacy",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
       legacyHooks.stopTimers();
+    });
+  });
+
+  it("clears an idle daily /rate tip when its assigned hour closes, independent of survey watch deadline", async () => {
+    await withTempHome("mod-feedback-tip-window-expiry", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const nearEndMs = new Date(2026, 5, 15, 9, 59, 0, 0).getTime();
+      const dayKey = localDayKeyFromMs(nearEndMs);
+      const engine = createFakeFeedbackEngine({ home, now: nearEndMs, sessionId: "sess-tip-expire" });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+
+      const tipPrompt = engine.getPrompt();
+      assert.deepEqual(tipPrompt, {
+        sessionId: "sess-tip-expire",
+        status: "tip",
+        tipWindowDay: dayKey,
+        tipWindowHour: 9,
+      });
+      assert.equal(isWithinRateTipWindow(nearEndMs, dayKey, 9), true);
+      assert.equal(isRateTipPromptActive(tipPrompt, nearEndMs), true);
+      assert.equal(isRateTipPromptActive(tipPrompt, nearEndMs + 60_000), false);
+      assert.equal(isRateTipPromptActive({ sessionId: "sess-tip-expire", status: "tip" }, nearEndMs), false);
+      assert.equal(msUntilRateTipWindowEnd(nearEndMs, dayKey, 9), 60_000);
+
+      await engine.advanceTime(59_000);
+      await hooks.state.watchPending;
+      await hooks.state.tipExpiryPending;
+      assert.deepEqual(engine.getPrompt(), tipPrompt);
+
+      await engine.advanceTime(1_000);
+      await hooks.state.watchPending;
+      await hooks.state.tipExpiryPending;
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      assert.equal(engine.getHint(), FEEDBACK_PROMPT_HINT);
+
+      engine.setSessionId("sess-survey-watch");
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-survey-watch", status: "remind" });
+      assert.ok(hooks.state.watch);
+      await engine.advanceTime(FEEDBACK_WATCH_MAX_MS);
+      await hooks.state.watchPending;
+      await engine.advanceTime(FEEDBACK_WATCH_INTERVAL_MS);
+      await hooks.state.watchPending;
+      assert.equal(hooks.state.watch, null);
+      assert.deepEqual(engine.getPrompt(), { sessionId: "sess-survey-watch", status: "remind" });
+      hooks.stopTimers();
+    });
+  });
+
+  it("clears an idle daily /rate tip on opt-out even after the 10-minute survey watch deadline", async () => {
+    await withTempHome("mod-feedback-tip-late-opt-out", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-tip-late-off" });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-tip-late-off",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
+
+      await engine.advanceTime(FEEDBACK_WATCH_MAX_MS + 60_000);
+      await hooks.state.watchPending;
+      assert.deepEqual(engine.getPrompt(), {
+        sessionId: "sess-tip-late-off",
+        status: "tip",
+        tipWindowDay: NOW_DAY,
+        tipWindowHour: 9,
+      });
+      assert.ok(hooks.state.watch);
+
+      await writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
+      await engine.advanceTime(FEEDBACK_WATCH_INTERVAL_MS);
+      await hooks.state.watchPending;
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(engine.getHint(), "");
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      hooks.stopTimers();
+    });
+  });
+
+  it("aborts and reverts tip state when opt-out races with state write or hour ends during writePrompt", async () => {
+    await withTempHome("mod-feedback-tip-optout-and-write-race", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-optout-race" });
+      let onStateRename = null;
+      const baseRename = engine.host.fs.rename;
+      engine.host.fs.rename = async (from, to) => {
+        const res = await baseRename(from, to);
+        if (to.endsWith(FEEDBACK_STATE_FILE) && onStateRename) {
+          const cb = onStateRename;
+          onStateRename = null;
+          await cb();
+        }
+        return res;
+      };
+
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      onStateRename = () => writeGlobalConfig(home, { feedback: { enabled: false, cooldownMinutes: 60 } });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(engine.getHint(), "");
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      let persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.equal(persisted.lastRateTipAt, 0);
+      assert.deepEqual(persisted.rateTipShownDays, []);
+
+      // Re-enable in the same home: today stays eligible only because the opted-out claim was reverted.
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const nearEndMs = new Date(2026, 5, 15, 9, 59, 59, 950).getTime();
+      const afterEndMs = new Date(2026, 5, 15, 10, 0, 0, 50).getTime();
+      engine.setSessionId("sess-write-prompt-cross");
+      engine.setNow(nearEndMs);
+      const baseWritePrompt = engine.host.writePrompt;
+      let crossOnWrite = true;
+      engine.host.writePrompt = async (value) => {
+        const res = await baseWritePrompt(value);
+        if (crossOnWrite && value?.status === "tip") {
+          crossOnWrite = false;
+          engine.setNow(afterEndMs);
+        }
+        return res;
+      };
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.equal(persisted.lastRateTipAt, 0);
+      assert.deepEqual(persisted.rateTipShownDays, []);
+      hooks.stopTimers();
+    });
+  });
+
+  it("reports windowWriteFailed instead of treating an unpersisted daily window assignment as saved", async () => {
+    await withTempHome("mod-feedback-window-write-fail", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const baseFs = makeDiskModFs();
+      const failingFs = {
+        ...baseFs,
+        async rename() {
+          throw new Error("EACCES");
+        },
+      };
+      const session = newFeedbackSession(() => 0);
+      session.autoTurns = 1;
+      session.turnsSinceSurvey = 1;
+      const lifecycle = newFeedbackLifecycle();
+      // random=() => 0.5 assigns hour 13 while NOW is hour 9, taking the window-only write branch.
+      const outcome = await claimAndPersistFeedbackPrompt({
+        fs: failingFs,
+        home,
+        conversation: "sess-window-fail",
+        generation: lifecycle.generation,
+        lifecycle,
+        session,
+        checkStartedAt: NOW,
+        settingsEnabledAtStart: true,
+        allowRateCommand: true,
+        now: () => NOW,
+        random: () => 0.5,
+      });
+      assert.equal(outcome.kind, "none");
+      assert.equal(outcome.persisted, false);
+      assert.equal(outcome.windowAssigned, false);
+      assert.equal(outcome.windowWriteFailed, true);
+      const persisted = await readFeedbackState(home);
+      assert.equal(persisted.rateTipWindowDay, "");
+      assert.equal(persisted.rateTipWindowHour, null);
+
+      const okOutcome = await claimAndPersistFeedbackPrompt({
+        fs: baseFs,
+        home,
+        conversation: "sess-window-ok",
+        generation: lifecycle.generation,
+        lifecycle,
+        session,
+        checkStartedAt: NOW,
+        settingsEnabledAtStart: true,
+        allowRateCommand: true,
+        now: () => NOW,
+        random: () => 0.5,
+      });
+      assert.equal(okOutcome.kind, "none");
+      assert.equal(okOutcome.persisted, false);
+      assert.equal(okOutcome.windowAssigned, true);
+      assert.equal(okOutcome.windowWriteFailed, false);
+      const persistedAfter = await readFeedbackState(home);
+      assert.equal(persistedAfter.rateTipWindowDay, NOW_DAY);
+      assert.equal(persistedAfter.rateTipWindowHour, 13);
+    });
+  });
+
+  it("preserves concurrent ratings saved during stalled tip publication and selectively reverts only the matching tip claim", async () => {
+    await withTempHome("mod-feedback-tip-rollback-preserves-rating", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const nearEndMs = new Date(2026, 5, 15, 9, 59, 59, 0).getTime();
+      const stalledMs = nearEndMs + FEEDBACK_STATE_LOCK_STALE_MS + 1_000;
+      const dayKey = localDayKeyFromMs(nearEndMs);
+
+      const engine = createFakeFeedbackEngine({ home, now: nearEndMs, sessionId: "sess-stalled-tip" });
+      let tipClaimed = false;
+      const baseRename = engine.host.fs.rename;
+      engine.host.fs.rename = async (from, to) => {
+        const res = await baseRename(from, to);
+        if (to.endsWith(FEEDBACK_STATE_FILE)) tipClaimed = true;
+        return res;
+      };
+      let simulatedStall = false;
+      const baseClockNow = engine.host.clock.now;
+      engine.host.clock.now = async () => {
+        if (tipClaimed && !simulatedStall) {
+          simulatedStall = true;
+          engine.setNow(stalledMs);
+          const rated = await persistModFeedbackRated({
+            fs: engine.host.fs,
+            home,
+            sessionId: "sess-concurrent-rate",
+            grade: "good",
+            now: stalledMs,
+            clock: () => stalledMs,
+          });
+          assert.equal(rated, true);
+        }
+        return baseClockNow();
+      };
+
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+      await hooks.onTurnComplete(engine.host, { isError: false });
+
+      assert.equal(simulatedStall, true);
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+
+      const persisted = await readFeedbackState(home);
+      assert.deepEqual(persisted.ratedTimestamps, [stalledMs]);
+      assert.equal(persisted.sessions["sess-concurrent-rate"]?.grade, "good");
+      assert.equal(persisted.sessions["sess-concurrent-rate"]?.ratedAt, stalledMs);
+      assert.equal(persisted.consecutiveIgnored, 0);
+      assert.equal(persisted.backoffUntil, 0);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.equal(persisted.lastRateTipAt, 0);
+      assert.deepEqual(persisted.rateTipShownDays, []);
+      assert.equal(persisted.rateTipWindowDay, dayKey);
+      assert.equal(persisted.rateTipWindowHour, 9);
+      await assert.rejects(() => lstat(feedbackStateLockPath(home)), { code: "ENOENT" });
+      hooks.stopTimers();
+
+      const nextDay = "2026-06-16";
+      const nextDayAt = stalledMs + 24 * 60 * 60 * 1000;
+      const multiDay = revertRateTipShown(
+        {
+          ratedTimestamps: [stalledMs],
+          lastRateTipAt: nextDayAt,
+          lastRateTipDay: nextDay,
+          rateTipShownDays: [dayKey, nextDay],
+        },
+        { dayKey, claimedAt: nearEndMs, prevLastRateTipAt: 0, prevRateTipShownDays: [] },
+      );
+      assert.equal(multiDay.changed, true);
+      assert.deepEqual(multiDay.state.rateTipShownDays, [nextDay]);
+      assert.equal(multiDay.state.lastRateTipDay, nextDay);
+      assert.equal(multiDay.state.lastRateTipAt, nextDayAt);
+
+      const replacedSameDay = revertRateTipShown(
+        {
+          lastRateTipAt: nearEndMs + 500,
+          lastRateTipDay: dayKey,
+          rateTipShownDays: [dayKey],
+        },
+        { dayKey, claimedAt: nearEndMs, prevLastRateTipAt: 0, prevRateTipShownDays: [] },
+      );
+      assert.equal(replacedSameDay.changed, false);
+      assert.deepEqual(replacedSameDay.state.rateTipShownDays, [dayKey]);
+    });
+  });
+
+  it("retries transient tip revert failures, reports persistent revert failures, and reverts when publishTip throws", async () => {
+    await withTempHome("mod-feedback-tip-revert-retry-and-throw", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const baseFs = makeDiskModFs();
+      const settings = { enabled: true, cooldownMinutes: 60 };
+
+      let renameCalls = 0;
+      let failedFirstRevert = false;
+      const flakyRevertFs = {
+        ...baseFs,
+        async rename(from, to) {
+          if (to.endsWith(FEEDBACK_STATE_FILE)) {
+            renameCalls += 1;
+            if (renameCalls === 2 && !failedFirstRevert) {
+              failedFirstRevert = true;
+              throw new Error("EBUSY");
+            }
+          }
+          return baseFs.rename(from, to);
+        },
+      };
+
+      const session1 = newFeedbackSession(() => 0);
+      session1.autoTurns = 1;
+      session1.turnsSinceSurvey = 1;
+      const lifecycle1 = newFeedbackLifecycle();
+      const retriedOutcome = await claimAndPersistFeedbackPrompt({
+        fs: flakyRevertFs,
+        home,
+        conversation: "sess-revert-retry",
+        generation: lifecycle1.generation,
+        lifecycle: lifecycle1,
+        session: session1,
+        checkStartedAt: NOW,
+        settingsEnabledAtStart: true,
+        allowRateCommand: true,
+        publishTip: async () => ({ published: false, settingsEnabled: true, now: NOW }),
+        now: () => NOW,
+        random: () => 0,
+      });
+      assert.equal(failedFirstRevert, true);
+      assert.equal(retriedOutcome.kind, "none");
+      assert.equal(retriedOutcome.persisted, false);
+      assert.equal(retriedOutcome.published, false);
+      assert.equal(retriedOutcome.tipReverted, true);
+      const afterRetry = await readFeedbackState(home);
+      assert.equal(afterRetry.lastRateTipDay, "");
+      assert.equal(afterRetry.lastRateTipAt, 0);
+      assert.deepEqual(afterRetry.rateTipShownDays, []);
+      assert.equal(
+        evaluateRateTip({
+          settings,
+          state: afterRetry,
+          isAutoSession: true,
+          completedTurns: 1,
+          now: NOW,
+          localDay: NOW_DAY,
+          localHour: 9,
+        }).reason,
+        "eligible",
+      );
+
+      const session2 = newFeedbackSession(() => 0);
+      session2.autoTurns = 1;
+      session2.turnsSinceSurvey = 1;
+      const lifecycle2 = newFeedbackLifecycle();
+      const throwOutcome = await claimAndPersistFeedbackPrompt({
+        fs: baseFs,
+        home,
+        conversation: "sess-publish-throw",
+        generation: lifecycle2.generation,
+        lifecycle: lifecycle2,
+        session: session2,
+        checkStartedAt: NOW,
+        settingsEnabledAtStart: true,
+        allowRateCommand: true,
+        publishTip: async () => {
+          throw new Error("prompt atom unavailable");
+        },
+        now: () => NOW,
+        random: () => 0,
+      });
+      assert.equal(throwOutcome.kind, "none");
+      assert.equal(throwOutcome.persisted, false);
+      assert.equal(throwOutcome.published, false);
+      assert.equal(throwOutcome.tipReverted, true);
+      const afterThrow = await readFeedbackState(home);
+      assert.equal(afterThrow.lastRateTipDay, "");
+      assert.equal(afterThrow.lastRateTipAt, 0);
+      assert.deepEqual(afterThrow.rateTipShownDays, []);
+      assert.equal(
+        evaluateRateTip({
+          settings,
+          state: afterThrow,
+          isAutoSession: true,
+          completedTurns: 1,
+          now: NOW,
+          localDay: NOW_DAY,
+          localHour: 9,
+        }).reason,
+        "eligible",
+      );
+
+      let stateRenames = 0;
+      const persistentFailFs = {
+        ...baseFs,
+        async rename(from, to) {
+          if (to.endsWith(FEEDBACK_STATE_FILE)) {
+            stateRenames += 1;
+            if (stateRenames >= 2) throw new Error("EACCES");
+          }
+          return baseFs.rename(from, to);
+        },
+      };
+      const session3 = newFeedbackSession(() => 0);
+      session3.autoTurns = 1;
+      session3.turnsSinceSurvey = 1;
+      const lifecycle3 = newFeedbackLifecycle();
+      const failedOutcome = await claimAndPersistFeedbackPrompt({
+        fs: persistentFailFs,
+        home,
+        conversation: "sess-revert-fail",
+        generation: lifecycle3.generation,
+        lifecycle: lifecycle3,
+        session: session3,
+        checkStartedAt: NOW,
+        settingsEnabledAtStart: true,
+        allowRateCommand: true,
+        publishTip: async () => ({ published: false, settingsEnabled: true, now: NOW }),
+        now: () => NOW,
+        random: () => 0,
+      });
+      assert.equal(stateRenames, 3);
+      assert.equal(failedOutcome.kind, "none");
+      assert.equal(failedOutcome.published, false);
+      assert.equal(failedOutcome.tipReverted, false);
+    });
+  });
+
+  it("does not leave an orphaned tip when /clear completes during publishTip readPrompt or writePrompt", async () => {
+    await withTempHome("mod-feedback-tip-clear-race", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-before-clear" });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+
+      let tipClaimWritten = false;
+      const baseRename = engine.host.fs.rename;
+      engine.host.fs.rename = async (from, to) => {
+        const res = await baseRename(from, to);
+        if (to.endsWith(FEEDBACK_STATE_FILE)) tipClaimWritten = true;
+        return res;
+      };
+
+      const writtenPrompts = [];
+      const baseWritePrompt = engine.host.writePrompt;
+      engine.host.writePrompt = async (value) => {
+        writtenPrompts.push(value);
+        return baseWritePrompt(value);
+      };
+
+      let clearedDuringReadPrompt = false;
+      const baseReadPrompt = engine.host.readPrompt;
+      engine.host.readPrompt = async () => {
+        const val = await baseReadPrompt();
+        if (tipClaimWritten && !clearedDuringReadPrompt) {
+          clearedDuringReadPrompt = true;
+          engine.setSessionId("sess-after-clear-1");
+          await hooks.onSessionEnd(engine.host, { reason: "clear" });
+        }
+        return val;
+      };
+
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(clearedDuringReadPrompt, true);
+      assert.equal(writtenPrompts.some((p) => p?.status === "tip"), false);
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      let persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.deepEqual(persisted.rateTipShownDays, []);
+
+      engine.host.readPrompt = baseReadPrompt;
+      let clearedDuringWritePrompt = false;
+      engine.host.writePrompt = async (value) => {
+        if (value?.status === "tip" && !clearedDuringWritePrompt) {
+          clearedDuringWritePrompt = true;
+          engine.setSessionId("sess-after-clear-2");
+          await hooks.onSessionEnd(engine.host, { reason: "clear" });
+        }
+        return baseWritePrompt(value);
+      };
+
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(clearedDuringWritePrompt, true);
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.deepEqual(persisted.rateTipShownDays, []);
+      hooks.stopTimers();
+    });
+  });
+
+  it("bounds AbovePrompt clock waits so a stalled $.clock.now() never blocks native surveys or prompt rendering", async () => {
+    const tipPrompt = {
+      sessionId: "sess-clock-bound",
+      status: "tip",
+      tipWindowDay: NOW_DAY,
+      tipWindowHour: 9,
+    };
+    const remindPrompt = { sessionId: "sess-clock-bound", status: "remind" };
+
+    let clockCalls = 0;
+    const stalledClock = () => {
+      clockCalls += 1;
+      return new Promise(() => {});
+    };
+
+    const surveyRes = await resolveVisibleFeedbackPrompt(tipPrompt, {
+      hasSurvey: true,
+      isWorking: false,
+      bannerShowing: false,
+      bannerNow: 0,
+      clockNow: stalledClock,
+    });
+    assert.equal(surveyRes, null);
+    assert.equal(clockCalls, 0);
+
+    const workingRes = await resolveVisibleFeedbackPrompt(tipPrompt, {
+      hasSurvey: false,
+      isWorking: true,
+      bannerShowing: false,
+      bannerNow: 0,
+      clockNow: stalledClock,
+    });
+    assert.equal(workingRes, null);
+    assert.equal(clockCalls, 0);
+
+    const remindRes = await resolveVisibleFeedbackPrompt(remindPrompt, {
+      hasSurvey: false,
+      isWorking: false,
+      bannerShowing: false,
+      bannerNow: 0,
+      clockNow: stalledClock,
+    });
+    assert.deepEqual(remindRes, remindPrompt);
+    assert.equal(clockCalls, 0);
+
+    const scheduled = [];
+    const fakeAfter = (ms, fn) => {
+      const entry = { ms, fn, cancelled: false };
+      scheduled.push(entry);
+      return {
+        cancel() {
+          entry.cancelled = true;
+        },
+      };
+    };
+
+    let stalledSettled = false;
+    const stalledPromise = resolveVisibleFeedbackPrompt(tipPrompt, {
+      hasSurvey: false,
+      isWorking: false,
+      bannerShowing: false,
+      bannerNow: 0,
+      clockNow: stalledClock,
+      after: fakeAfter,
+    }).then((val) => {
+      stalledSettled = true;
+      return val;
+    });
+    assert.equal(clockCalls, 1);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].ms, FEEDBACK_RENDER_CLOCK_TIMEOUT_MS);
+    assert.equal(stalledSettled, false);
+    scheduled[0].fn();
+    assert.equal(await stalledPromise, null);
+    assert.equal(scheduled[0].cancelled, true);
+
+    scheduled.length = 0;
+    const activeRes = await resolveVisibleFeedbackPrompt(tipPrompt, {
+      hasSurvey: false,
+      isWorking: false,
+      bannerShowing: false,
+      bannerNow: 0,
+      clockNow: async () => NOW,
+      after: fakeAfter,
+    });
+    assert.deepEqual(activeRes, tipPrompt);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].cancelled, true);
+
+    scheduled.length = 0;
+    const expiredRes = await resolveVisibleFeedbackPrompt(tipPrompt, {
+      hasSurvey: false,
+      isWorking: false,
+      bannerShowing: false,
+      bannerNow: 0,
+      clockNow: async () => NOW + 60 * 60_000,
+      after: fakeAfter,
+    });
+    assert.equal(expiredRes, null);
+    assert.equal(scheduled[0].cancelled, true);
+
+    const bannerReuseRes = await resolveVisibleFeedbackPrompt(tipPrompt, {
+      hasSurvey: false,
+      isWorking: false,
+      bannerShowing: false,
+      bannerNow: NOW,
+      clockNow: stalledClock,
+      after: fakeAfter,
+    });
+    assert.deepEqual(bannerReuseRes, tipPrompt);
+    assert.equal(clockCalls, 1);
+
+    assert.equal(
+      await readBoundedClockNow(async () => {
+        throw new Error("clock failed");
+      }, { after: fakeAfter }),
+      null,
+    );
+    assert.equal(
+      await readBoundedClockNow(stalledClock, {
+        after: () => {
+          throw new Error("after unavailable");
+        },
+      }),
+      null,
+    );
+  });
+
+  it("reverts tip claim and cleans up prompt without orphaned watchers when publishTip clock reads reject", async () => {
+    await withTempHome("mod-feedback-tip-clock-reject", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const engine = createFakeFeedbackEngine({ home, now: NOW, sessionId: "sess-clock-pre-write" });
+      const hooks = engine.createHooks({ random: () => 0 });
+      await hooks.onSessionStart(engine.host, { waitForHint: true });
+
+      let tipClaimWritten = false;
+      const baseRename = engine.host.fs.rename;
+      engine.host.fs.rename = async (from, to) => {
+        const res = await baseRename(from, to);
+        if (to.endsWith(FEEDBACK_STATE_FILE)) tipClaimWritten = true;
+        return res;
+      };
+
+      const writtenPrompts = [];
+      const baseWritePrompt = engine.host.writePrompt;
+      let tipPromptWritten = false;
+      engine.host.writePrompt = async (value) => {
+        writtenPrompts.push(value);
+        const res = await baseWritePrompt(value);
+        if (value?.status === "tip") tipPromptWritten = true;
+        return res;
+      };
+
+      const baseClockNow = engine.host.clock.now;
+      let failMode = "pre-write";
+      let preWriteRejections = 0;
+      let postWriteRejections = 0;
+      engine.host.clock.now = async () => {
+        if (failMode === "pre-write" && tipClaimWritten) {
+          preWriteRejections += 1;
+          throw new Error("clock pre-write unavailable");
+        }
+        if (failMode === "post-write" && tipPromptWritten) {
+          postWriteRejections += 1;
+          throw new Error("clock post-write unavailable");
+        }
+        return baseClockNow();
+      };
+
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.ok(preWriteRejections >= 1);
+      assert.equal(writtenPrompts.some((p) => p?.status === "tip"), false);
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      let persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.equal(persisted.lastRateTipAt, 0);
+      assert.deepEqual(persisted.rateTipShownDays, []);
+      await assert.rejects(() => lstat(feedbackStateLockPath(home)), { code: "ENOENT" });
+
+      failMode = "post-write";
+      tipClaimWritten = false;
+      tipPromptWritten = false;
+      writtenPrompts.length = 0;
+      engine.setSessionId("sess-clock-post-write");
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.ok(postWriteRejections >= 1);
+      assert.equal(writtenPrompts.some((p) => p?.status === "tip"), true);
+      assert.equal(engine.getPrompt(), null);
+      assert.equal(hooks.state.watch, null);
+      assert.equal(hooks.state.tipExpiry, null);
+      assert.equal(hooks.state.lifecycle.activePromptId, 0);
+      persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, "");
+      assert.equal(persisted.lastRateTipAt, 0);
+      assert.deepEqual(persisted.rateTipShownDays, []);
+      await assert.rejects(() => lstat(feedbackStateLockPath(home)), { code: "ENOENT" });
+
+      failMode = "none";
+      engine.setSessionId("sess-clock-recovered");
+      await hooks.onTurnComplete(engine.host, { isError: false });
+      assert.equal(engine.getPrompt()?.status, "tip");
+      assert.notEqual(hooks.state.tipExpiry, null);
+      persisted = await readFeedbackState(home);
+      assert.equal(persisted.lastRateTipDay, NOW_DAY);
+      assert.deepEqual(persisted.rateTipShownDays, [NOW_DAY]);
+      hooks.stopTimers();
     });
   });
 });

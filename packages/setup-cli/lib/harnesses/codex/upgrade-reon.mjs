@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import path from "node:path";
 import { runHarnessCommand } from "../../cli/commands/harness.mjs";
 import { parseCli } from "../../cli/parse-args.mjs";
 import { isEnabledFireworksHarness, readGlobalConfig } from "../../config/global-config.mjs";
@@ -29,6 +30,7 @@ import {
   readCodexTomlIfExists,
 } from "./core.mjs";
 import { codexUltrafastInstall } from "./ultrafast.mjs";
+import { readCodexPlanCoverage } from "./plan-coverage.mjs";
 import { keyExportArgv } from "../../cli/path.mjs";
 import { exportFireworksApiKey } from "../../keys/export-key.mjs";
 import { gatewayKeyExportStatus, installedCodexVersions, planCodexKeyExport } from "./key-export-plan.mjs";
@@ -209,7 +211,7 @@ async function codexReonReason(home) {
   if (models.some(isStaleCodexAutoLadder)) {
     return CODEX_AUTO_EFFORT_NOTE;
   }
-  if (hasStaleCodexBundledMetadata(models)) {
+  if (hasStaleCodexBundledMetadata(models, readCodexPlanCoverage(path.dirname(configPath)))) {
     return CODEX_BUNDLED_METADATA_NOTE;
   }
   return models.some(isStaleCodexOpenaiFallbackLadder) ? CODEX_GPT_EFFORT_NOTE : "";

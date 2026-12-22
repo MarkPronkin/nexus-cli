@@ -34,6 +34,7 @@ import { assertRequestedModelsServable } from "../../fireworks/model-servability
 import {
   MODEL_ACCESS_POLICY_HINT,
   blockedConfiguredModels,
+  isModelEnabledOnAccount,
   isModelInCatalog,
   offerModelAccessSwitch,
   pickReplacementModel,
@@ -44,6 +45,7 @@ import {
   isClaudeModelAlias,
   isClaudeNativeModel,
   isGemini4NeonModelId,
+  isRetiredModelId,
   normalizeModelId,
   shortFireworksModelRef,
 } from "../../fireworks/model-id.mjs";
@@ -794,13 +796,13 @@ function claudeRegisteredPickerModels(settings) {
  * terminal, ask whether to switch them to an allowed model. Slots set by
  * this run's flags were already checked. Returns the mapping to write, with
  * the switched slots replaced only on a yes. Never throws.
- * @param {{ ctx: object, mapping: Record<string, string>, slotOverrides: Record<string, string>, catalog: Array<object>, entries: Array<object> }} args
+ * @param {{ ctx: object, mapping: Record<string, string>, slotOverrides: Record<string, string>, catalog: Array<object>, entries: Array<object>, accountModelIds?: string[] }} args
  */
-async function offerAllowedClaudeSlots({ ctx, mapping, slotOverrides, catalog, entries }) {
+async function offerAllowedClaudeSlots({ ctx, mapping, slotOverrides, catalog, entries, accountModelIds = [] }) {
   const configured = CLAUDE_TIER_SLOTS
     .filter((slot) => !slotOverrides[slot] && mapping[slot] && !isClaudeNativeModel(mapping[slot]))
     .map((slot) => ({ slot, model: mapping[slot] }));
-  const blocked = blockedConfiguredModels(configured, catalog);
+  const blocked = blockedConfiguredModels(configured, catalog, { accountModelIds });
   if (!blocked.length) {
     return mapping;
   }
@@ -833,15 +835,16 @@ async function offerAllowedClaudeSlots({ ctx, mapping, slotOverrides, catalog, e
  * @param {Record<string, any>} before settings before `on`
  * @param {Record<string, any> | undefined} after settings `on` wrote
  * @param {Array<object>} catalog
+ * @param {string[]} [accountModelIds]
  * @returns {string}
  */
-function blockedDefaultReplacedNote(before, after, catalog) {
+function blockedDefaultReplacedNote(before, after, catalog, accountModelIds = []) {
   const previous = typeof before?.model === "string" ? before.model.trim() : "";
   const next = typeof after?.model === "string" ? after.model : "";
   if (!previous || !next || shortFireworksModelRef(previous) === shortFireworksModelRef(next)) {
     return "";
   }
-  const [blocked] = blockedConfiguredModels([{ slot: "main", model: previous }], catalog);
+  const [blocked] = blockedConfiguredModels([{ slot: "main", model: previous }], catalog, { accountModelIds });
   if (!blocked) {
     return "";
   }
@@ -911,13 +914,19 @@ export default defineHarnessProfile({
       profiles: snapshot.profiles,
       activeMapping: snapshot.intent.mapping,
     });
-    const { catalog: servedCatalog, entries: servedEntries } = await servedCatalogForOn(fireworksKey);
+    const {
+      catalog: servedCatalog,
+      entries: servedEntries,
+      accountModelIds: servedAccountModelIds,
+    } = await servedCatalogForOn(fireworksKey);
     const plan = resolveClaudeActivationPlan({
       ctx,
       snapshot,
       activeMappingIsCurrent,
-      // Without this account's catalog the migration runs as before.
-      isServed: (modelId) => !servedCatalog.length || isModelInCatalog(modelId, servedCatalog),
+      // Without this account's catalog the migration runs as before. A
+      // migration is an automatic pick, so it only targets coding models.
+      isServed: (modelId) => (!servedCatalog.length && !servedAccountModelIds.length)
+        || isModelInCatalog(modelId, servedCatalog),
     });
     const mapping = await offerAllowedClaudeSlots({
       ctx,
@@ -925,8 +934,13 @@ export default defineHarnessProfile({
       slotOverrides,
       catalog: servedCatalog,
       entries: servedEntries,
+      accountModelIds: servedAccountModelIds,
     });
-    const { ids, served: catalogServed } = await loadRegisterableModels({ apiKey: fireworksKey });
+    const {
+      ids,
+      served: catalogServed,
+      accountModelIds: registerableAccountModelIds,
+    } = await loadRegisterableModels({ apiKey: fireworksKey });
     const registerablePickerIds = ids
       .map((id) => shortFireworksModelRef(id))
       .filter(Boolean);
@@ -935,6 +949,16 @@ export default defineHarnessProfile({
       if (shortId && !registerablePickerIds.includes(shortId)) {
         registerablePickerIds.unshift(shortId);
       }
+    }
+    // An earlier `--model` may have picked a model the coding picker omits;
+    // keep its row while the account still has it.
+    const savedDefault = typeof snapshot.settings.model === "string"
+      ? shortFireworksModelRef(snapshot.settings.model)
+      : "";
+    if (!extraPickerModel && savedDefault && !registerablePickerIds.includes(savedDefault)
+      && !isRetiredModelId(savedDefault)
+      && isModelEnabledOnAccount(savedDefault, [], registerableAccountModelIds)) {
+      registerablePickerIds.push(savedDefault);
     }
     const bareFirerouter = claudeBareFirerouterRequested(extraPickerModel)
       || mappingUsesBareFirerouter(mapping);
@@ -1063,7 +1087,12 @@ export default defineHarnessProfile({
     if (keyHelperNote) {
       footnotes.push(() => printNote(keyHelperNote));
     }
-    const replacedDefault = blockedDefaultReplacedNote(snapshot.settings, enabledSettings, servedCatalog);
+    const replacedDefault = blockedDefaultReplacedNote(
+      snapshot.settings,
+      enabledSettings,
+      servedCatalog,
+      servedAccountModelIds,
+    );
     if (replacedDefault) {
       footnotes.push(() => printNote(replacedDefault));
     }

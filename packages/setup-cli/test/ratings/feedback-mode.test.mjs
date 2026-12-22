@@ -10,7 +10,9 @@ import {
   DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK,
   DEFAULT_FEEDBACK_MAX_TURNS,
   DEFAULT_FEEDBACK_MIN_TURNS,
-  DEFAULT_RATE_TIP_INTERVAL_MINUTES,
+  DEFAULT_RATE_TIP_WINDOW_END_HOUR,
+  DEFAULT_RATE_TIP_WINDOW_START_HOUR,
+  FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS,
   FEEDBACK_MAX_RETAINED_SESSIONS,
   FEEDBACK_PROMPT_HINT,
   FEEDBACK_RATE_TIP_COMPACT,
@@ -21,13 +23,21 @@ import {
   applyActiveFeedbackNudge,
   applyRateTipShown,
   applySessionRated,
+  assignDailyRateTipWindow,
   evaluateActiveFeedbackNudge,
   evaluateRateTip,
+  formatRateTipHour,
+  formatRateTipWindowLabel,
   isFeedbackSilencedByEnv,
+  isValidLocalDayKey,
+  isValidRateTipWindowHour,
+  localDayKeyFromMs,
+  localHourFromMs,
   normalizeFeedbackSettings,
   normalizeFeedbackState,
   parseFeedbackCooldownMinutes,
   pickFeedbackTurnTarget,
+  pickRateTipWindowHour,
   pruneFeedbackSessions,
   resolveFeedbackCooldownMinutes,
   summarizeFeedbackActivity,
@@ -338,65 +348,339 @@ describe("feedback-mode active survey state machine", () => {
   });
 });
 
-describe("hourly dismiss-only /rate tip", () => {
-  it("fires once per hour on all Nexus Auto sessions unless silenced or non-Auto", () => {
+describe("daily dismiss-only /rate tip", () => {
+  const onSettings = { enabled: true, cooldownMinutes: 60 };
+  const offSettings = { enabled: false, cooldownMinutes: 60 };
+  const day1 = "2026-06-15";
+  const day2 = "2026-06-16";
+
+  it("picks a uniform random 1-hour window in [9, 17] and validates local day/hour keys", () => {
+    assert.equal(DEFAULT_RATE_TIP_WINDOW_START_HOUR, 9);
+    assert.equal(DEFAULT_RATE_TIP_WINDOW_END_HOUR, 18);
+    assert.equal(pickRateTipWindowHour({ random: () => 0 }), 9);
+    assert.equal(pickRateTipWindowHour({ random: () => 0.5 }), 13);
+    assert.equal(pickRateTipWindowHour({ random: () => 0.999999 }), 17);
+    assert.equal(pickRateTipWindowHour({ random: () => 1 }), 17);
+    assert.equal(pickRateTipWindowHour({ random: () => -0.5 }), 9);
+    assert.equal(isValidLocalDayKey("2026-06-15"), true);
+    assert.equal(isValidLocalDayKey("2026-6-15"), false);
+    assert.equal(isValidLocalDayKey(""), false);
+    assert.equal(isValidLocalDayKey("2026-04-16\n"), false);
+    assert.equal(isValidLocalDayKey("2026-04-16\r\n"), false);
+    assert.equal(isValidLocalDayKey("2026-04-16\r"), false);
+    assert.equal(isValidLocalDayKey("2026-04-16\u2028"), false);
+    assert.equal(isValidRateTipWindowHour(8), false);
+    assert.equal(isValidRateTipWindowHour(9), true);
+    assert.equal(isValidRateTipWindowHour(17), true);
+    assert.equal(isValidRateTipWindowHour(18), false);
+    const localSample = new Date(2026, 5, 15, 14, 30, 0, 0).getTime();
+    assert.equal(localDayKeyFromMs(localSample), "2026-06-15");
+    assert.equal(localHourFromMs(localSample), 14);
+  });
+
+  it("requires feedback mode on and fires at most once per day during the day's randomly assigned 1-hour window (9am-6pm)", () => {
     const empty = normalizeFeedbackState(null);
+    const assigned = assignDailyRateTipWindow(empty, { localDay: day1, random: () => 0.5 });
+    assert.equal(assigned.changed, true);
+    assert.equal(assigned.state.rateTipWindowDay, day1);
+    assert.equal(assigned.state.rateTipWindowHour, 13);
+
+    // Assigning again on the same day keeps the already-picked hour stable.
+    const reassigned = assignDailyRateTipWindow(assigned.state, { localDay: day1, random: () => 0 });
+    assert.equal(reassigned.changed, false);
+    assert.equal(reassigned.state.rateTipWindowHour, 13);
+
+    // Feedback off (explicit or default/omitted) always disables the daily tip.
     assert.equal(
-      evaluateRateTip({ state: empty, isAutoSession: false, completedTurns: 1, now: BASE_NOW }).reason,
+      evaluateRateTip({
+        settings: offSettings,
+        state: assigned.state,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 13,
+      }).reason,
+      "disabled",
+    );
+    assert.equal(
+      evaluateRateTip({
+        state: assigned.state,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 13,
+      }).reason,
+      "disabled",
+    );
+
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: assigned.state,
+        isAutoSession: false,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 13,
+      }).reason,
       "not-auto",
     );
     assert.equal(
-      evaluateRateTip({ state: empty, isAutoSession: true, completedTurns: 0, now: BASE_NOW }).reason,
+      evaluateRateTip({
+        settings: onSettings,
+        state: assigned.state,
+        isAutoSession: true,
+        completedTurns: 0,
+        localDay: day1,
+        localHour: 13,
+      }).reason,
       "below-min-turns",
     );
     assert.equal(
       evaluateRateTip({
-        state: empty,
+        settings: onSettings,
+        state: assigned.state,
         isAutoSession: true,
         completedTurns: 1,
-        now: BASE_NOW,
+        localDay: day1,
+        localHour: 13,
         env: { NEXUS_RATE_REMINDER: "0" },
       }).reason,
       "silenced",
     );
     assert.equal(
       evaluateRateTip({
-        state: empty,
+        settings: onSettings,
+        state: assigned.state,
         isAutoSession: true,
         completedTurns: 1,
-        now: BASE_NOW,
+        localDay: day1,
+        localHour: 13,
         env: { NEXUS_RATINGS: "0" },
       }).reason,
       "silenced",
     );
 
+    // Outside 9am-6pm, unassigned, or wrong hour of the day never shows.
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: empty,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 13,
+      }).reason,
+      "outside-window",
+    );
+    for (const wrongHour of [0, 8, 9, 12, 14, 17, 18, 23]) {
+      assert.equal(
+        evaluateRateTip({
+          settings: onSettings,
+          state: assigned.state,
+          isAutoSession: true,
+          completedTurns: 1,
+          localDay: day1,
+          localHour: wrongHour,
+        }).reason,
+        "outside-window",
+        `hour=${wrongHour}`,
+      );
+    }
+
+    // Eligible inside the assigned 1-hour window.
     assert.deepEqual(
-      evaluateRateTip({ state: empty, isAutoSession: true, completedTurns: 1, now: BASE_NOW }),
+      evaluateRateTip({
+        settings: onSettings,
+        state: assigned.state,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 13,
+      }),
       { shouldShow: true, reason: "eligible", remainingMs: 0 },
     );
 
-    const shown = applyRateTipShown(empty, { now: BASE_NOW });
+    // Once shown today, never shows again on the same local day.
+    const shown = applyRateTipShown(assigned.state, { now: BASE_NOW, localDay: day1 });
     assert.equal(shown.lastRateTipAt, BASE_NOW);
-
-    const duringInterval = evaluateRateTip({
-      state: shown,
-      isAutoSession: true,
-      completedTurns: 2,
-      now: BASE_NOW + 25 * 60_000,
-    });
-    assert.equal(duringInterval.shouldShow, false);
-    assert.equal(duringInterval.reason, "interval");
-    assert.equal(duringInterval.remainingMs, (DEFAULT_RATE_TIP_INTERVAL_MINUTES - 25) * 60_000);
-
-    assert.equal(
+    assert.equal(shown.lastRateTipDay, day1);
+    assert.deepEqual(
       evaluateRateTip({
+        settings: onSettings,
         state: shown,
         isAutoSession: true,
+        completedTurns: 2,
+        localDay: day1,
+        localHour: 13,
+      }),
+      { shouldShow: false, reason: "shown-today", remainingMs: 0 },
+    );
+
+    // Next local day gets a fresh random window and becomes eligible during that hour.
+    const nextDay = assignDailyRateTipWindow(shown, { localDay: day2, random: () => 0 });
+    assert.equal(nextDay.changed, true);
+    assert.equal(nextDay.state.rateTipWindowDay, day2);
+    assert.equal(nextDay.state.rateTipWindowHour, 9);
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: nextDay.state,
+        isAutoSession: true,
         completedTurns: 1,
-        now: BASE_NOW + DEFAULT_RATE_TIP_INTERVAL_MINUTES * 60_000,
+        localDay: day2,
+        localHour: 13,
+      }).reason,
+      "outside-window",
+    );
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: nextDay.state,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day2,
+        localHour: 9,
       }).shouldShow,
       true,
     );
+  });
+
+  it("backfills lastRateTipDay from legacy lastRateTipAt on upgrade", () => {
+    const todayAt10 = new Date(2026, 5, 15, 10, 0, 0, 0).getTime();
+    const yesterdayAt10 = new Date(2026, 5, 14, 10, 0, 0, 0).getTime();
+    const todayKey = localDayKeyFromMs(todayAt10);
+    const yesterdayKey = localDayKeyFromMs(yesterdayAt10);
+
+    const legacySameDay = normalizeFeedbackState({
+      lastRateTipAt: todayAt10,
+      rateTipWindowDay: todayKey,
+      rateTipWindowHour: 13,
+    });
+    assert.equal(legacySameDay.lastRateTipDay, todayKey);
+    assert.deepEqual(legacySameDay.rateTipShownDays, [todayKey]);
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: { lastRateTipAt: todayAt10, rateTipWindowDay: todayKey, rateTipWindowHour: 13 },
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: todayKey,
+        localHour: 13,
+      }).reason,
+      "shown-today",
+    );
+    assert.equal(
+      summarizeFeedbackActivity(
+        { lastRateTipAt: todayAt10 },
+        { settings: onSettings, now: todayAt10 + 60_000, localDay: todayKey },
+      ).rateTipShownToday,
+      true,
+    );
+
+    const legacyPrevDay = normalizeFeedbackState({
+      lastRateTipAt: yesterdayAt10,
+      rateTipWindowDay: todayKey,
+      rateTipWindowHour: 13,
+    });
+    assert.equal(legacyPrevDay.lastRateTipDay, yesterdayKey);
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: legacyPrevDay,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: todayKey,
+        localHour: 13,
+      }).shouldShow,
+      true,
+    );
+    assert.equal(
+      summarizeFeedbackActivity(
+        { lastRateTipAt: yesterdayAt10 },
+        { settings: onSettings, now: todayAt10, localDay: todayKey },
+      ).rateTipShownToday,
+      false,
+    );
+  });
+
+  it("preserves recent tip days and assigned windows when revisiting an earlier date and bounds history", () => {
+    let state = normalizeFeedbackState(null);
+    state = assignDailyRateTipWindow(state, { localDay: day1, windowHour: 13 }).state;
+    state = applyRateTipShown(state, { now: BASE_NOW, localDay: day1 });
+    state = assignDailyRateTipWindow(state, { localDay: day2, windowHour: 9 }).state;
+    state = applyRateTipShown(state, { now: BASE_NOW + 86_400_000, localDay: day2 });
+
+    const revisitAssign = assignDailyRateTipWindow(state, { localDay: day1, windowHour: 17 });
+    assert.equal(revisitAssign.changed, false);
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: revisitAssign.state,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 13,
+      }).reason,
+      "shown-today",
+    );
+    const revisitSummary = summarizeFeedbackActivity(revisitAssign.state, {
+      settings: onSettings,
+      now: BASE_NOW,
+      localDay: day1,
+    });
+    assert.equal(revisitSummary.rateTipShownToday, true);
+    assert.equal(revisitSummary.rateTipWindowHour, 13);
+
+    let unshownState = normalizeFeedbackState(null);
+    unshownState = assignDailyRateTipWindow(unshownState, { localDay: day1, windowHour: 15 }).state;
+    unshownState = assignDailyRateTipWindow(unshownState, { localDay: day2, windowHour: 10 }).state;
+    const revisitUnshown = assignDailyRateTipWindow(unshownState, { localDay: day1, windowHour: 11 });
+    assert.equal(revisitUnshown.changed, false);
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: revisitUnshown.state,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 11,
+      }).reason,
+      "outside-window",
+    );
+    assert.equal(
+      evaluateRateTip({
+        settings: onSettings,
+        state: revisitUnshown.state,
+        isAutoSession: true,
+        completedTurns: 1,
+        localDay: day1,
+        localHour: 15,
+      }).shouldShow,
+      true,
+    );
+
+    let bounded = normalizeFeedbackState(null);
+    for (let i = 1; i <= FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS + 3; i += 1) {
+      const dayKey = `2026-06-${String(i).padStart(2, "0")}`;
+      bounded = assignDailyRateTipWindow(bounded, { localDay: dayKey, windowHour: 9 + (i % 9) }).state;
+      bounded = applyRateTipShown(bounded, { now: BASE_NOW + i * 86_400_000, localDay: dayKey });
+    }
+    assert.equal(bounded.rateTipShownDays.length, FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+    assert.equal(bounded.rateTipWindows.length, FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+    assert.equal(bounded.rateTipShownDays[0], "2026-06-04");
+    assert.equal(bounded.rateTipWindows[0].day, "2026-06-04");
+  });
+
+  it("formats rate-tip hours and window labels from bounds constants", () => {
+    assert.equal(formatRateTipHour(0), "12am");
+    assert.equal(formatRateTipHour(9), "9am");
+    assert.equal(formatRateTipHour(12), "12pm");
+    assert.equal(formatRateTipHour(13), "1pm");
+    assert.equal(formatRateTipHour(18), "6pm");
+    assert.equal(formatRateTipHour(23), "11pm");
+    assert.equal(formatRateTipWindowLabel(), "9am-6pm");
+    assert.equal(formatRateTipWindowLabel(13, 14), "1pm-2pm");
+    assert.equal(formatRateTipWindowLabel(9, 18, { separator: " and " }), "9am and 6pm");
   });
 });
 
@@ -410,16 +694,19 @@ describe("feedback-mode prompt hint, tip copy, and summary", () => {
   });
 
   it("summarizes rolling window activity cleanly for status output", () => {
+    const localNow = new Date(2026, 5, 15, 14, 0, 0, 0).getTime();
+    const todayKey = localDayKeyFromMs(localNow);
     let state = normalizeFeedbackState(null);
-    state = applySessionRated(state, { sessionId: "s1", grade: "good", now: BASE_NOW });
-    state = applySessionRated(state, { sessionId: "s1", grade: "bad", now: BASE_NOW + 5 * 60_000 });
-    state = applySessionRated(state, { sessionId: "s2", grade: "good", now: BASE_NOW + 8 * 60_000 });
-    state = applySessionRated(state, { sessionId: "s2", grade: "good", now: BASE_NOW + 10 * 60_000 });
-    state = applyRateTipShown(state, { now: BASE_NOW + 10 * 60_000 });
+    state = assignDailyRateTipWindow(state, { localDay: todayKey, random: () => 0.5 }).state;
+    state = applySessionRated(state, { sessionId: "s1", grade: "good", now: localNow });
+    state = applySessionRated(state, { sessionId: "s1", grade: "bad", now: localNow + 5 * 60_000 });
+    state = applySessionRated(state, { sessionId: "s2", grade: "good", now: localNow + 8 * 60_000 });
+    state = applySessionRated(state, { sessionId: "s2", grade: "good", now: localNow + 10 * 60_000 });
+    state = applyRateTipShown(state, { now: localNow + 10 * 60_000, localDay: todayKey });
 
     const summary = summarizeFeedbackActivity(state, {
       settings: { enabled: true, cooldownMinutes: 60 },
-      now: BASE_NOW + 15 * 60_000,
+      now: localNow + 15 * 60_000,
       env: { NEXUS_FEEDBACK_COOLDOWN_MIN: "30" },
     });
     assert.equal(summary.enabled, true);
@@ -429,7 +716,10 @@ describe("feedback-mode prompt hint, tip copy, and summary", () => {
     assert.equal(summary.answeredInWindow, 4);
     assert.equal(summary.cooldownRemainingMs, 15 * 60_000);
     assert.equal(summary.backoffActive, false);
-    assert.equal(summary.rateTipRemainingMs, 55 * 60_000);
+    assert.equal(summary.rateTipShownToday, true);
+    assert.equal(summary.rateTipWindowHour, 13);
+    assert.equal(summary.rateTipWindowStartHour, DEFAULT_RATE_TIP_WINDOW_START_HOUR);
+    assert.equal(summary.rateTipWindowEndHour, DEFAULT_RATE_TIP_WINDOW_END_HOUR);
   });
 });
 

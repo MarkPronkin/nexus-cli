@@ -6,9 +6,11 @@ import { describe, it } from "node:test";
 
 import { runUsageMeter } from "../../../../lib/harnesses/claude/usage/meter.mjs";
 import { setServerlessCatalogSnapshot } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
+import { clearListPriceCache } from "../../../../lib/pricing/list-price-cache.mjs";
 import { hasControlChars, sanitize, sanitizeSingleLine } from "../../../../lib/ui/sanitize.mjs";
 
 setServerlessCatalogSnapshot(null);
+clearListPriceCache();
 
 const ESC = String.fromCharCode(27);
 const BEL = String.fromCharCode(7);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 
@@ -14,9 +14,26 @@ import {
 import {
   DEFAULT_FEEDBACK_COOLDOWN_MINUTES,
   FEEDBACK_MODE_SUMMARY,
+  localDayKeyFromMs,
 } from "../../lib/ratings/feedback-mode.mjs";
-import { recordClaudeSessionRated } from "../../lib/ratings/feedback-store.mjs";
+import { feedbackStatePath, recordClaudeSessionRated } from "../../lib/ratings/feedback-store.mjs";
 import { runFireconnect, withTempHome } from "../helpers.mjs";
+
+async function captureFeedbackCommand(home, subcommand, { now, env = { HOME: home }, json = false } = {}) {
+  const lines = [];
+  const origLog = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    await runFeedbackCommand({ home, json }, subcommand, { env, now });
+  } finally {
+    console.log = origLog;
+  }
+  return lines.join("\n");
+}
+
+function captureFeedbackStatus(home, options = {}) {
+  return captureFeedbackCommand(home, "status", options);
+}
 
 describe("nexus feedback argument parsing", () => {
   it("parses feedback subcommands and --cooldown forms", () => {
@@ -62,7 +79,7 @@ describe("nexus feedback (CLI)", () => {
       assert.ok(res.stdout.includes(FEEDBACK_MODE_SUMMARY));
       assert.match(res.stdout, /Status:\s+off/);
       assert.match(res.stdout, /Cooldown window:\s+60 minutes/);
-      assert.match(res.stdout, /Hourly \/rate tip:/);
+      assert.match(res.stdout, /Daily \/rate tip:.*once\/day.*random 1h window \(9am-6pm local\) while feedback mode is on/);
       assert.match(res.stdout, /nexus feedback on/);
       assert.doesNotMatch(res.stdout, /—/);
 
@@ -76,7 +93,12 @@ describe("nexus feedback (CLI)", () => {
       assert.equal(parsed.cadence.minTurns, 2);
       assert.equal(parsed.cadence.maxTurns, 5);
       assert.equal(parsed.cadence.answersPerWindow, 4);
-      assert.equal(parsed.cadence.rateTipIntervalMinutes, 60);
+      assert.equal(parsed.cadence.rateTipWindowStartHour, 9);
+      assert.equal(parsed.cadence.rateTipWindowEndHour, 18);
+      assert.equal("rateTipIntervalMinutes" in parsed.cadence, false);
+      assert.equal(parsed.window.rateTipShownToday, false);
+      assert.equal("rateTipWindowHour" in parsed.window, false);
+      assert.equal("rateTipRemainingMs" in parsed.window, false);
     });
   });
 
@@ -108,6 +130,7 @@ describe("nexus feedback (CLI)", () => {
       const offRes = await runFireconnect(["feedback", "off"], { HOME: home });
       assert.equal(offRes.code, 0, offRes.stderr);
       assert.match(offRes.stdout, /Feedback mode disabled/);
+      assert.match(offRes.stdout, /Rating surveys and daily \/rate tips are off/);
       cfg = await readGlobalConfig(home);
       assert.deepEqual(cfg.feedback, { enabled: false, cooldownMinutes: 90 });
 
@@ -141,6 +164,88 @@ describe("nexus feedback (CLI)", () => {
       assert.equal(payload.silencedByEnv, true);
       assert.equal(payload.window.answered, 4);
       assert.ok(payload.window.cooldownRemainingMs > 0);
+    });
+  });
+
+  it("renders daily /rate tip window and shown-today state in enabled status and --json", async () => {
+    await withTempHome("feedback-status-rate-tip", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+      const stateFile = feedbackStatePath(home);
+      const fixedNow = new Date(2026, 5, 15, 12, 0, 0, 0).getTime();
+      const fixedDayKey = localDayKeyFromMs(fixedNow);
+
+      const unassigned = await runFireconnect(["feedback", "status"], { HOME: home });
+      assert.equal(unassigned.code, 0, unassigned.stderr);
+      assert.match(unassigned.stdout, /Activity:.*rate tip window not yet assigned/);
+      assert.doesNotMatch(unassigned.stdout, /—/);
+
+      const unassignedJson = JSON.parse(await captureFeedbackStatus(home, { now: fixedNow, json: true }));
+      assert.equal(unassignedJson.cadence.rateTipWindowStartHour, 9);
+      assert.equal(unassignedJson.cadence.rateTipWindowEndHour, 18);
+      assert.equal("rateTipIntervalMinutes" in unassignedJson.cadence, false);
+      assert.equal(unassignedJson.window.rateTipShownToday, false);
+      assert.equal("rateTipWindowHour" in unassignedJson.window, false);
+      assert.equal("rateTipRemainingMs" in unassignedJson.window, false);
+
+      await mkdir(path.dirname(stateFile), { recursive: true });
+      await writeFile(
+        stateFile,
+        `${JSON.stringify({
+          ratedTimestamps: [],
+          consecutiveIgnored: 0,
+          backoffUntil: 0,
+          lastRateTipAt: 0,
+          lastRateTipDay: "",
+          rateTipWindowDay: fixedDayKey,
+          rateTipWindowHour: 13,
+          sessions: {},
+        }, null, 2)}\n`,
+        "utf8",
+      );
+      const assignedNotShown = await captureFeedbackStatus(home, { now: fixedNow });
+      assert.match(assignedNotShown, /Activity:.*rate tip window 1pm-2pm(?!\s*\(shown today\))/);
+      const assignedNotShownJson = JSON.parse(await captureFeedbackStatus(home, { now: fixedNow, json: true }));
+      assert.equal(assignedNotShownJson.window.rateTipWindowHour, 13);
+      assert.equal(assignedNotShownJson.window.rateTipShownToday, false);
+      assert.equal("rateTipIntervalMinutes" in assignedNotShownJson.cadence, false);
+      assert.equal("rateTipRemainingMs" in assignedNotShownJson.window, false);
+
+      await writeFile(
+        stateFile,
+        `${JSON.stringify({
+          ratedTimestamps: [],
+          consecutiveIgnored: 0,
+          backoffUntil: 0,
+          lastRateTipAt: fixedNow,
+          lastRateTipDay: fixedDayKey,
+          rateTipWindowDay: fixedDayKey,
+          rateTipWindowHour: 13,
+          sessions: {},
+        }, null, 2)}\n`,
+        "utf8",
+      );
+      const assignedShown = await captureFeedbackStatus(home, { now: fixedNow });
+      assert.match(assignedShown, /Activity:.*rate tip window 1pm-2pm \(shown today\)/);
+      const assignedShownJson = JSON.parse(await captureFeedbackStatus(home, { now: fixedNow, json: true }));
+      assert.equal(assignedShownJson.window.rateTipWindowHour, 13);
+      assert.equal(assignedShownJson.window.rateTipShownToday, true);
+
+      await writeFile(
+        stateFile,
+        `${JSON.stringify({
+          ratedTimestamps: [],
+          consecutiveIgnored: 0,
+          backoffUntil: 0,
+          lastRateTipAt: fixedNow,
+          sessions: {},
+        }, null, 2)}\n`,
+        "utf8",
+      );
+      const shownWithoutWindow = await captureFeedbackStatus(home, { now: fixedNow });
+      assert.match(shownWithoutWindow, /Activity:.*rate tip shown today/);
+      const shownWithoutWindowJson = JSON.parse(await captureFeedbackStatus(home, { now: fixedNow, json: true }));
+      assert.equal("rateTipWindowHour" in shownWithoutWindowJson.window, false);
+      assert.equal(shownWithoutWindowJson.window.rateTipShownToday, true);
     });
   });
 
@@ -216,6 +321,56 @@ describe("nexus feedback (CLI)", () => {
       assert.deepEqual(cfg.auto.providers, ["fireworks"]);
       assert.equal(cfg.ssoAccountId, "acme");
       assert.equal(cfg.harnesses.claude?.enabled, true);
+    });
+  });
+
+  it("reports disabled manual /rate in off and status output when NEXUS_RATINGS=0 and preserves default copy otherwise", async () => {
+    await withTempHome("feedback-off-ratings-env", async (home) => {
+      await writeGlobalConfig(home, { feedback: { enabled: true, cooldownMinutes: 60 } });
+
+      const offDisabled = await runFireconnect(["feedback", "off"], {
+        HOME: home,
+        NEXUS_RATINGS: "0",
+      });
+      assert.equal(offDisabled.code, 0, offDisabled.stderr);
+      assert.match(offDisabled.stdout, /Feedback mode disabled/);
+      assert.match(
+        offDisabled.stdout,
+        /Rating surveys and daily \/rate tips are off\. Manual \/rate is disabled while NEXUS_RATINGS=0\./,
+      );
+      assert.doesNotMatch(offDisabled.stdout, /Manual \/rate still works/);
+
+      const statusDisabled = await runFireconnect(["feedback", "status"], {
+        HOME: home,
+        NEXUS_RATINGS: "0",
+      });
+      assert.equal(statusDisabled.code, 0, statusDisabled.stderr);
+      assert.match(statusDisabled.stdout, /Manual \/rate is disabled while NEXUS_RATINGS=0\./);
+      assert.doesNotMatch(statusDisabled.stdout, /Manual \/rate always works/);
+
+      const offUnset = await captureFeedbackCommand(home, "off", { env: { HOME: home } });
+      assert.match(offUnset, /Feedback mode is already off/);
+      assert.match(
+        offUnset,
+        /Rating surveys and daily \/rate tips are off\. Manual \/rate still works anytime\./,
+      );
+      assert.doesNotMatch(offUnset, /Manual \/rate is disabled/);
+
+      const statusUnset = await captureFeedbackStatus(home, { env: { HOME: home } });
+      assert.match(statusUnset, /Manual \/rate always works even while feedback mode is off\./);
+      assert.doesNotMatch(statusUnset, /Manual \/rate is disabled/);
+
+      const offReminderSilenced = await captureFeedbackCommand(home, "off", {
+        env: { HOME: home, NEXUS_RATE_REMINDER: "0" },
+      });
+      assert.match(
+        offReminderSilenced,
+        /Rating surveys and daily \/rate tips are off\. Manual \/rate still works anytime\./,
+      );
+      const statusReminderSilenced = await captureFeedbackStatus(home, {
+        env: { HOME: home, NEXUS_RATE_REMINDER: "0" },
+      });
+      assert.match(statusReminderSilenced, /Manual \/rate always works even while feedback mode is off\./);
     });
   });
 });

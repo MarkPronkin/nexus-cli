@@ -271,9 +271,10 @@ async function offerAllowedModelForBlockedSelection(profile, ctx, apiKey) {
     if (!configured.length) {
       return "";
     }
-    const { catalog, entries, snapshot, rawModels } = await servedCatalogForOn(apiKey);
+    const { catalog, entries, snapshot, rawModels, accountModelIds } = await servedCatalogForOn(apiKey);
     const blocked = blockedConfiguredModels(configured, catalog, {
       servedOutsideCatalog: profile.servedOutsideCatalog,
+      accountModelIds,
     });
     if (!blocked.length) {
       return "";
@@ -304,20 +305,20 @@ async function offerAllowedModelForBlockedSelection(profile, ctx, apiKey) {
  * copy. Bounded by the cached-catalog budget; never throws. The one rule for
  * every harness's `on`.
  * @param {string} apiKey
- * @returns {Promise<{ catalog: import("../fireworks/models.mjs").CatalogEntry[], entries: import("../fireworks/models.mjs").CatalogEntry[], snapshot: import("../fireworks/serverless-catalog-cache.mjs").ServerlessCatalogSnapshot | null, rawModels: Array<object> }>}
+ * @returns {Promise<{ catalog: import("../fireworks/models.mjs").CatalogEntry[], entries: import("../fireworks/models.mjs").CatalogEntry[], snapshot: import("../fireworks/serverless-catalog-cache.mjs").ServerlessCatalogSnapshot | null, rawModels: Array<object>, accountModelIds: string[] }>}
  */
 export async function servedCatalogForOn(apiKey) {
-  const none = { catalog: [], entries: [], snapshot: null, rawModels: [] };
+  const none = { catalog: [], entries: [], snapshot: null, rawModels: [], accountModelIds: [] };
   if (!apiKey || !hasCachedCatalog()) {
     return none;
   }
   try {
-    const { catalog, rawModels, source } = await loadServerlessCatalog({ apiKey, bounded: true });
+    const { catalog, rawModels, source, accountModelIds = [] } = await loadServerlessCatalog({ apiKey, bounded: true });
     if (source === "stale") {
       return none;
     }
     const snapshot = getServerlessCatalogSnapshot();
-    return { catalog, rawModels, snapshot, entries: snapshot?.entries ?? [] };
+    return { catalog, rawModels, snapshot, entries: snapshot?.entries ?? [], accountModelIds };
   } catch {
     return none;
   }

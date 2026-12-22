@@ -7,7 +7,7 @@ import path from "node:path";
 
 /** @typedef {{ slug: string, label: string, input: number, cachedInput: number, output: number, tier: string, source: string }} ServerlessPricing */
 
-/** @typedef {{ entries: import("./models.mjs").CatalogEntry[], pricingById: Map<string, ServerlessPricing>, inputModalitiesById: Map<string, string[]>, routerBaseModelById: Map<string, string>, contextLengthById: Map<string, number>, supportsToolsById: Map<string, boolean>, planTier?: string, planState?: string, limitedToAuto?: boolean }} ServerlessCatalogSnapshot */
+/** @typedef {{ entries: import("./models.mjs").CatalogEntry[], pricingById: Map<string, ServerlessPricing>, inputModalitiesById: Map<string, string[]>, routerBaseModelById: Map<string, string>, contextLengthById: Map<string, number>, supportsToolsById: Map<string, boolean>, accountModelIds?: string[], planTier?: string, planState?: string, limitedToAuto?: boolean }} ServerlessCatalogSnapshot */
 
 /** @type {ServerlessCatalogSnapshot | null} */
 let activeSnapshot = null;
@@ -69,6 +69,9 @@ function serializeSnapshot(snapshot) {
     routerBaseModelById: pairs(snapshot.routerBaseModelById),
     contextLengthById: pairs(snapshot.contextLengthById),
     supportsToolsById: pairs(snapshot.supportsToolsById),
+    ...(Array.isArray(snapshot.accountModelIds) && snapshot.accountModelIds.length
+      ? { accountModelIds: snapshot.accountModelIds }
+      : {}),
     ...(snapshot.planTier ? { planTier: snapshot.planTier, planState: snapshot.planState ?? "" } : {}),
     ...(snapshot.limitedToAuto ? { limitedToAuto: true } : {}),
   };
@@ -85,6 +88,9 @@ function deserializeSnapshot(value) {
     routerBaseModelById: toMap(value.routerBaseModelById),
     contextLengthById: toMap(value.contextLengthById),
     supportsToolsById: toMap(value.supportsToolsById),
+    accountModelIds: Array.isArray(value.accountModelIds)
+      ? value.accountModelIds.filter((id) => typeof id === "string" && id)
+      : [],
     planTier: typeof value.planTier === "string" ? value.planTier : "",
     planState: typeof value.planState === "string" ? value.planState : "",
     limitedToAuto: value.limitedToAuto === true,
@@ -358,15 +364,20 @@ export function lookupCatalogEntryById(modelId) {
   return snapshot.entries.find((entry) => entry.id === normalized) ?? null;
 }
 
-/** Whether a model reference is present in the cached serverless catalog. */
+/**
+ * Whether a model reference is present in the cached serverless catalog or in
+ * the account's full enabled-model list.
+ */
 export function isCachedServerlessModelRef(modelRef) {
   const snapshot = getServerlessCatalogSnapshot();
   if (!snapshot || typeof modelRef !== "string" || !modelRef.trim()) {
     return false;
   }
   const bare = modelRef.trim().replace(/\[1m\]$/i, "");
+  const accountModelIds = Array.isArray(snapshot.accountModelIds) ? snapshot.accountModelIds : [];
   if (bare.startsWith("accounts/fireworks/")) {
-    return snapshot.entries.some((entry) => entry?.id === bare);
+    return snapshot.entries.some((entry) => entry?.id === bare) || accountModelIds.includes(bare);
   }
-  return snapshot.entries.some((entry) => entry?.shortId === bare);
+  return snapshot.entries.some((entry) => entry?.shortId === bare)
+    || (!bare.includes("/") && accountModelIds.includes(bare));
 }

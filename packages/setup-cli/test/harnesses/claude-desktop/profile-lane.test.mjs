@@ -21,7 +21,7 @@ import { migrateClaudeDesktopEgressOnUpgrade } from "../../../lib/harnesses/clau
 import { CAN_SYMLINK, IS_WINDOWS, seedKeychainConfig, withoutEnvFireworksKey, withTempHomeEnv } from "../../helpers.mjs";
 import { isHarnessEnabled } from "../../../lib/config/global-config.mjs";
 import { GEMINI_4_NEON_MODEL_ID } from "../../../lib/fireworks/model-id.mjs";
-import { scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
+import { catalogKeyFingerprint, scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { listRoutedHarnessIds } from "../../../lib/harness/registry.mjs";
 import { HARNESS } from "../../../lib/harness/id.mjs";
 
@@ -1290,6 +1290,134 @@ test("Desktop reports a missing signed catalog when it cannot assign a Neon pick
   assert.ok(signedCatalogFetch.mock.calls.some(({ arguments: [url] }) => String(url).startsWith("https://downloads.claude.ai/")));
 }));
 
+test("customModelEntry admits an explicit model enabled on the account outside the coding catalog", DESKTOP_FLOW, () => withTempDesktopHome("desktop-custom-noncoding-", async (home) => {
+  const dir = path.join(home, ".nexus", "claude-desktop", "catalog");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-sonnet-4-8" }] }] } },
+  }));
+  const pair = await customModelEntry(home, "example-general-model", {
+    accountModelIds: ["example-general-model"],
+  });
+  assert.equal(pair.shortId, "example-general-model");
+  assert.equal(await customModelEntry(home, "example-blocked-model", {
+    accountModelIds: ["example-general-model"],
+  }), null);
+}));
+
+test("customModelEntry reads the cached account list only when none was loaded", DESKTOP_FLOW, () => withTempDesktopHome("desktop-custom-noncoding-disk-", async (home) => {
+  const dir = path.join(home, ".nexus", "claude-desktop", "catalog");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-sonnet-4-8" }] }] } },
+  }));
+  await writeFile(path.join(home, ".nexus", "catalog-cache.json"), JSON.stringify({
+    snapshot: {
+      entries: [{ id: "accounts/fireworks/routers/glm-latest", shortId: "glm-latest" }],
+      accountModelIds: ["glm-latest", "example-general-model"],
+    },
+  }));
+  const pair = await customModelEntry(home, "example-general-model");
+  assert.equal(pair?.shortId, "example-general-model");
+  // An empty loaded list (another account's cache withheld) doesn't fall back to disk.
+  assert.equal(await customModelEntry(home, "example-general-model", { accountModelIds: [] }), null);
+}));
+
+test("customModelEntry keeps an account-enabled model's own route over a router built on it", DESKTOP_FLOW, () => withTempDesktopHome("desktop-custom-serving-mode-", async (home) => {
+  const dir = path.join(home, ".nexus", "claude-desktop", "catalog");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-sonnet-4-8" }] }] } },
+  }));
+  await writeFile(path.join(home, ".nexus", "catalog-cache.json"), JSON.stringify({
+    snapshot: {
+      entries: [{
+        id: "accounts/fireworks/routers/example-fast-latest",
+        shortId: "example-fast-latest",
+        baseModelId: "accounts/fireworks/models/example-model",
+      }],
+    },
+  }));
+  const direct = await customModelEntry(home, "example-model", { accountModelIds: ["example-model"] });
+  assert.equal(direct?.shortId, "example-model");
+  const routed = await customModelEntry(home, "example-model", { accountModelIds: [] });
+  assert.equal(routed?.shortId, "example-fast-latest");
+}));
+
+test("the shim lists an account-only custom model only from its own account's cache", DESKTOP_FLOW, () => withTempDesktopHome("desktop-shim-account-key-", async (home) => {
+  const root = path.join(home, ".nexus");
+  const catalogDir = path.join(root, "claude-desktop", "catalog");
+  const modelsCachePath = path.join(root, "catalog-cache.json");
+  await mkdir(catalogDir, { recursive: true });
+  await writeFile(path.join(catalogDir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-opus-4-8" }, { id: "claude-sonnet-4-8" }] }] } },
+  }));
+  await writeFile(path.join(root, "claude-desktop", "manual-models.json"), JSON.stringify([
+    { shortId: "example-general-model", name: "claude-sonnet-4-8", tier: "sonnet", accountKey: "example-key-a" },
+  ]));
+  const writeCache = (keyFingerprint) => writeFile(modelsCachePath, JSON.stringify({
+    keyFingerprint,
+    snapshot: {
+      entries: [{ id: "accounts/fireworks/routers/example-latest", shortId: "example-latest" }],
+      accountModelIds: ["example-latest", "example-general-model"],
+    },
+  }));
+  await writeCache("example-key-a");
+  const own = await createLineupLoader({ modelsCachePath, catalogDir, fallback: () => null })();
+  assert.deepEqual(own.customs.map((m) => m.shortId), ["example-general-model"]);
+  await writeCache("example-key-b");
+  const other = await createLineupLoader({ modelsCachePath, catalogDir, fallback: () => null })();
+  assert.deepEqual(other.customs, []);
+  // Another account's catalog with no coding rows still counts as loaded, even
+  // when its account list names the saved model.
+  await writeFile(modelsCachePath, JSON.stringify({
+    keyFingerprint: "example-key-b",
+    snapshot: { entries: [], accountModelIds: ["example-general-model"] },
+  }));
+  const otherChatOnly = await createLineupLoader({ modelsCachePath, catalogDir, fallback: () => null })();
+  assert.deepEqual(otherChatOnly.customs, []);
+  // The model's own account no longer enabling it hides it too.
+  await writeFile(modelsCachePath, JSON.stringify({
+    keyFingerprint: "example-key-a",
+    snapshot: { entries: [], accountModelIds: ["example-other-model"] },
+  }));
+  const ownChatOnly = await createLineupLoader({ modelsCachePath, catalogDir, fallback: () => null })();
+  assert.deepEqual(ownChatOnly.customs, []);
+}));
+
+test("a plain Desktop on re-stamps a saved model the current account enables", DESKTOP_FLOW, (t) => withTempDesktopHome("desktop-restamp-", async (home) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  const apiKey = "fw_test_cataloged_key_12345";
+  await seedKeychainConfig(home, apiKey);
+  const root = path.join(home, ".nexus");
+  const catalogDir = path.join(root, "claude-desktop", "catalog");
+  await mkdir(catalogDir, { recursive: true });
+  await writeFile(path.join(catalogDir, "catalog.json"), JSON.stringify({
+    surfaces: { chat: { model_selector_config: [{ models: [{ id: "claude-opus-4-8" }, { id: "claude-sonnet-4-8" }] }] } },
+  }));
+  const cache = {
+    cachedAt: Date.now(),
+    keyFingerprint: catalogKeyFingerprint(apiKey),
+    snapshot: {
+      entries: [{ id: "accounts/fireworks/routers/glm-latest", shortId: "glm-latest" }],
+      accountModelIds: ["glm-latest", "example-general-model"],
+    },
+  };
+  const scopedCachePath = scopedCacheFilePath("catalog-cache.json");
+  await mkdir(path.dirname(scopedCachePath), { recursive: true });
+  await writeFile(scopedCachePath, JSON.stringify(cache));
+  await writeFile(path.join(root, "catalog-cache.json"), JSON.stringify(cache));
+  const manualPath = path.join(root, "claude-desktop", "manual-models.json");
+  await writeFile(manualPath, JSON.stringify([
+    { shortId: "example-general-model", name: "claude-sonnet-4-8", tier: "sonnet", accountKey: "example-old-key" },
+    { shortId: "example-gone-model", name: "claude-opus-4-8", tier: "opus", accountKey: "example-old-key" },
+  ]));
+  await withoutEnvFireworksKey(() => enableProfileLane(home, { allowSystemChanges: false, log: () => {} }));
+  const saved = JSON.parse(await readFile(manualPath, "utf8"));
+  assert.equal(saved.find((m) => m.shortId === "example-general-model").accountKey, catalogKeyFingerprint(apiKey));
+  assert.equal(saved.find((m) => m.shortId === "example-gone-model").accountKey, "example-old-key");
+}));
+
 test("Desktop reports an unavailable signed catalog when the cached selector is not an array", DESKTOP_FLOW, () => withTempDesktopHome("desktop-malformed-selector-", async (home) => {
   const dir = path.join(home, ".nexus", "claude-desktop", "catalog");
   await mkdir(dir, { recursive: true });
@@ -1387,6 +1515,7 @@ test("Desktop stores a qualified Neon pin with a bare route even when the cache 
   const [pin] = JSON.parse(await readFile(path.join(root, "claude-desktop", "manual-models.json"), "utf8"));
   const state = JSON.parse(await readFile(shimStatePath(home), "utf8"));
   assert.equal(pin.shortId, "gemini-4-neon");
+  assert.equal(pin.accountKey, catalogKeyFingerprint("fw_test_cataloged_key_12345"));
   assert.equal(state.modelMap.models[pin.name], "gemini-4-neon");
 }));
 
