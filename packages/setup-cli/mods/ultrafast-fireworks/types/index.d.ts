@@ -15,6 +15,8 @@ export type FeedbackPrompt = {
   status: 'remind' | 'tip' | 'submitting' | 'rated' | 'error'
   grade?: '' | 'good' | 'bad'
   message?: string
+  tipWindowDay?: string
+  tipWindowHour?: number
 }
 
 declare module 'claude-code' {

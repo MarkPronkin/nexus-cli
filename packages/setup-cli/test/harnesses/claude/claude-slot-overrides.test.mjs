@@ -44,11 +44,15 @@ const CATALOG_ROWS = [
 ];
 
 /** Persist the catalog to `home`'s scoped cache so a spawned CLI child reads it. */
-function seedCatalogFor(home) {
+function seedCatalogFor(home, { accountModelIds = [], rows = CATALOG_ROWS } = {}) {
   const prevHome = process.env.HOME;
   process.env.HOME = home;
   try {
-    cacheServerlessCatalogSnapshot(buildServerlessCatalogSnapshot(CATALOG_ROWS));
+    const snapshot = buildServerlessCatalogSnapshot(rows);
+    if (accountModelIds.length) {
+      snapshot.accountModelIds = accountModelIds;
+    }
+    cacheServerlessCatalogSnapshot(snapshot);
   } finally {
     process.env.HOME = prevHome;
     setServerlessCatalogSnapshot(null);
@@ -185,6 +189,98 @@ describe("Claude tier-slot overrides", () => {
     const result = await (await runFireconnect(["login", "--api-key", FIREWORKS_KEY], cliEnv(home)), await runFireconnect(["claude", "on", "--sonnet", "foo/bar"], cliEnv(home)));
     assert.notEqual(result.code, 0);
     assert.match(result.stderr, /isn't in this account's model list/);
+  });
+
+  it("accepts an explicit slot model enabled on the account without the coding useCase", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-claude-slots-noncoding-"));
+    seedCatalogFor(home, { accountModelIds: ["example-general-model"] });
+    const env = cliEnv(home);
+    const result = await (await runFireconnect(["login", "--api-key", FIREWORKS_KEY], env), await runFireconnect([
+        "claude", "on",
+        "--haiku", "example-general-model"], env));
+    assert.equal(result.code, 0, result.stderr);
+    const settings = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
+    assert.match(settings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, /example-general-model/);
+    // Automatic picker selection stays on coding-tagged models.
+    const picker = settings.modelPicker?.options?.map((row) => row.model) ?? [];
+    assert.ok(!picker.some((model) => model.includes("example-general-model")), picker.join(", "));
+
+    // A plain re-on keeps the explicit pin without calling it blocked.
+    const reon = await runFireconnect(["claude", "on"], env);
+    assert.equal(reon.code, 0, reon.stderr);
+    assert.doesNotMatch(reon.stderr, /isn't available to this account/);
+    const kept = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
+    assert.match(kept.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, /example-general-model/);
+  });
+
+  it("accepts an explicit --model enabled on the account without the coding useCase", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-claude-model-noncoding-"));
+    seedCatalogFor(home, { accountModelIds: ["example-general-model"] });
+    const env = cliEnv(home);
+    const result = await (await runFireconnect(["login", "--api-key", FIREWORKS_KEY], env), await runFireconnect([
+        "claude", "on",
+        "--model", "example-general-model"], env));
+    assert.equal(result.code, 0, result.stderr);
+    const settings = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
+    assert.equal(settings.model, "example-general-model");
+    const picker = settings.modelPicker?.options?.map((row) => row.model) ?? [];
+    assert.ok(picker.includes("example-general-model"), picker.join(", "));
+
+    // A plain re-on keeps the pinned default and its /model row.
+    const reon = await runFireconnect(["claude", "on"], env);
+    assert.equal(reon.code, 0, reon.stderr);
+    const kept = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
+    assert.equal(kept.model, "example-general-model");
+    const keptPicker = kept.modelPicker?.options?.map((row) => row.model) ?? [];
+    assert.ok(keptPicker.includes("example-general-model"), keptPicker.join(", "));
+  });
+
+  it("doesn't migrate a legacy pin to an alias outside the coding picker", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-claude-slots-legacy-noncoding-"));
+    const env = cliEnv(home);
+    const login = await runFireconnect(["login", "--api-key", FIREWORKS_KEY], env);
+    assert.equal(login.code, 0, login.stderr);
+    seedCatalogFor(home, {
+      rows: [mockServerlessModel({
+        name: "accounts/fireworks/models/deepseek-v4-flash",
+        displayName: "DeepSeek V4 Flash",
+      })],
+      accountModelIds: ["deepseek-v4-flash", "deepseek-flash-latest"],
+    });
+    const first = await runFireconnect(["claude", "on", "--sonnet", "deepseek-v4-flash"], env);
+    assert.equal(first.code, 0, first.stderr);
+    const reon = await runFireconnect(["claude", "on"], env);
+    assert.equal(reon.code, 0, reon.stderr);
+    const settings = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
+    assert.match(settings.env.ANTHROPIC_DEFAULT_SONNET_MODEL, /deepseek-v4-flash/);
+  });
+
+  it("keeps a saved pin when the coding catalog is empty but the account has the model", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-claude-slots-account-only-"));
+    const env = cliEnv(home);
+    const login = await runFireconnect(["login", "--api-key", FIREWORKS_KEY], env);
+    assert.equal(login.code, 0, login.stderr);
+    seedCatalogFor(home, { rows: [], accountModelIds: ["deepseek-v4-flash"] });
+    const first = await runFireconnect([
+        "claude", "on",
+        "--sonnet", "deepseek-v4-flash"], env);
+    assert.equal(first.code, 0, first.stderr);
+    const reon = await runFireconnect(["claude", "on"], env);
+    assert.equal(reon.code, 0, reon.stderr);
+    const settings = JSON.parse(await readFile(userSettingsPath(home), "utf8"));
+    assert.match(settings.env.ANTHROPIC_DEFAULT_SONNET_MODEL, /deepseek-v4-flash/);
+    assert.doesNotMatch(settings.env.ANTHROPIC_DEFAULT_SONNET_MODEL, /deepseek-flash-latest/);
+  });
+
+  it("still rejects an explicit slot model the account does not have", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-claude-slots-blocked-"));
+    seedCatalogFor(home, { accountModelIds: ["example-general-model"] });
+    const env = cliEnv(home);
+    const result = await (await runFireconnect(["login", "--api-key", FIREWORKS_KEY], env), await runFireconnect([
+        "claude", "on",
+        "--haiku", "example-blocked-model"], env));
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /Model "example-blocked-model" isn't in this account's model list/);
   });
 
   it("rejects a slot set to a FireRouter route", async () => {

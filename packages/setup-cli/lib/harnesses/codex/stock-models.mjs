@@ -30,6 +30,8 @@ const MACOS_ADMIN_GID = 80;
 
 /** @type {CodexCatalogRow[] | null | undefined} undefined until first read */
 let snapshot;
+/** @type {string | undefined} undefined until first read */
+let snapshotVersion;
 
 let skippedUntrusted = 0;
 let readRows = false;
@@ -428,7 +430,17 @@ const VERSION_TIMEOUT_MS = 3_000;
  * @param {unknown} text
  */
 export function codexVersionCore(text) {
-  return /(\d+\.\d+\.\d+)/.exec(String(text ?? ""))?.[1] ?? "";
+  // Capped: the input can come from a file, and the unanchored match rescans long digit runs.
+  return /(\d+\.\d+\.\d+)/.exec(String(text ?? "").slice(0, 256))?.[1] ?? "";
+}
+
+/**
+ * The `x.y.z` with any prerelease tag (`codex-cli 0.169.0-alpha.11.1` reads as
+ * `0.169.0-alpha.11.1`), or "" when there is none.
+ * @param {unknown} text
+ */
+export function codexVersionFull(text) {
+  return /(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/.exec(String(text ?? "").slice(0, 256))?.[1] ?? "";
 }
 
 /** `bin --version`, or "" when it fails or takes too long. Never rejects. */
@@ -531,7 +543,28 @@ export async function pickCodexProbeCommand(cli, app, { version, log = debug } =
   return useApp ? app : cli;
 }
 
+/**
+ * `promise`, or `fallback` once `ms` passes; the loser is left to settle unfollowed.
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {number} ms
+ * @param {T} fallback
+ */
+function withinMs(promise, ms, fallback) {
+  if (!(ms > 0)) return Promise.resolve(fallback);
+  let timer;
+  const expired = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms, fallback);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => fallback), expired]).finally(() => clearTimeout(timer));
+}
+
 /** One line on stderr with NEXUS_DEBUG=1, as elsewhere in Nexus; silent otherwise. Never throws. */
+export function codexDebug(message) {
+  debug(message);
+}
+
 function debug(message) {
   try {
     if (process.env.NEXUS_DEBUG === "1") {
@@ -594,7 +627,7 @@ export async function readStockCatalog(options) {
   return (await readStockCatalogResult(options))?.rows ?? [];
 }
 
-/** @returns {Promise<{ rows: CodexCatalogRow[], executable: string } | null>} */
+/** @returns {Promise<{ rows: CodexCatalogRow[], executable: string, version?: string } | null>} */
 export async function readStockCatalogResult({
   run = runDebugModels,
   version = readCodexVersion,
@@ -649,7 +682,9 @@ export async function readStockCatalogResult({
       if (!rows) continue;
       if (rows.length) {
         readRows = true;
-        return { rows, executable: bin };
+        const version = codexVersionFull(await withinMs(versionOnce(bin), deadline - now(), ""));
+        if (!version) debug("codex model probe: bundled list read, codex version unreadable; GPT plan coverage stays unknown");
+        return { rows, executable: bin, version };
       }
       empty ??= { rows, executable: bin };
     }
@@ -672,11 +707,19 @@ export function cachedCodexStockModels() {
       const cached = JSON.parse(readFileSync(cachePath(), "utf8"));
       const rows = cached?.bundled === true ? parseCodexCatalogModels(cached) : [];
       snapshot = rows.length ? rows : null;
+      snapshotVersion = snapshot ? codexVersionFull(cached?.codexVersion) : "";
     } catch {
       snapshot = null;
+      snapshotVersion = "";
     }
   }
   return snapshot;
+}
+
+/** The Codex version `cachedCodexStockModels()` came from, or "" when unknown. */
+export function cachedCodexStockVersion() {
+  cachedCodexStockModels();
+  return snapshotVersion ?? "";
 }
 
 /**
@@ -694,10 +737,15 @@ export async function refreshCodexStockModels({ home, resolverOptions } = {}) {
     return false;
   }
   let rows = [];
+  let version = "";
   try {
-    rows = process.env.NEXUS_TEST === "1"
-      ? parseCodexCatalogModels(JSON.parse(process.env.NEXUS_TEST_CODEX_MODELS || "null"))
-      : await readStockCatalog({ home, resolverOptions });
+    if (process.env.NEXUS_TEST === "1") {
+      rows = parseCodexCatalogModels(JSON.parse(process.env.NEXUS_TEST_CODEX_MODELS || "null"));
+    } else {
+      const result = await readStockCatalogResult({ home, resolverOptions });
+      rows = result?.rows ?? [];
+      version = result?.version ?? "";
+    }
   } catch {
     return false;
   }
@@ -705,21 +753,24 @@ export async function refreshCodexStockModels({ home, resolverOptions } = {}) {
     return false;
   }
   try {
-    writeBundledCodexStockCache(rows);
+    writeBundledCodexStockCache(rows, version);
   } catch {
     // The in-memory rows still serve this process.
   }
   snapshot = rows;
+  snapshotVersion = version;
   return true;
 }
 
-export function writeBundledCodexStockCache(rows) {
+export function writeBundledCodexStockCache(rows, codexVersion = "") {
   const file = cachePath();
   ensureCacheParent(file);
-  writeFileAtomicSync(file, `${JSON.stringify({ cachedAt: Date.now(), bundled: true, models: rows })}\n`, { mode: 0o600 });
+  const doc = { cachedAt: Date.now(), bundled: true, ...(codexVersion ? { codexVersion } : {}), models: rows };
+  writeFileAtomicSync(file, `${JSON.stringify(doc)}\n`, { mode: 0o600 });
 }
 
 /** Set (or with null, clear) the in-memory rows without touching disk. Tests only. */
-export function setCodexStockModelsForTests(rows) {
+export function setCodexStockModelsForTests(rows, codexVersion = "") {
   snapshot = rows;
+  snapshotVersion = codexVersion;
 }

@@ -73,7 +73,10 @@ export type FeedbackHooksController = {
     submitting: boolean
     account: { fingerprint?: string; accountId?: string }
     watch: Timer | null
+    watchPending: Promise<void> | null
     clear: Timer | null
+    tipExpiry: Timer | null
+    tipExpiryPending: Promise<void> | null
     pendingTimer: Timer | null
     pendingCommit: Promise<void> | null
     watchStartedAt: number

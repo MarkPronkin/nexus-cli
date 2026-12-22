@@ -100,13 +100,9 @@ export function renderBadges(turn, colorOf) {
   return [parts.join("+"), raw.length];
 }
 
-/**
- * One turn row: status, number, model badges, token columns, cost, prompt.
- *
- * @param {object} turn
- * @param {{ width: number, tick: number, colorOf: (key: string) => string }} ctx
- */
-export function renderTurnRow(turn, { width, tick, colorOf }) {
+const CORRECTED_PREFIX = "(corrected) ";
+
+function turnRowParts(turn, { tick, colorOf }) {
   const glyph = turn.finished ? `${GREEN}✓${R}` : `${ACCENT}${SPIN[tick % SPIN.length]}${R}`;
   const [badges, blen] = renderBadges(turn, colorOf);
   const t = turn.tally;
@@ -114,12 +110,48 @@ export function renderTurnRow(turn, { width, tick, colorOf }) {
   const pad = " ".repeat(Math.max(0, MODEL_COL - blen));
   const prefix = `  ${glyph} ${D}${String(turn.no).padStart(2)}${R} `
     + `${badges}${pad}${D}${tokenCells(t)}${R} ${GOLD}${money(t.cost)}${R}${star} `;
+  return { glyph, badges, prefix, cost: money(t.cost).trim() };
+}
+
+function appendPrompt(prefix, turn, width) {
   // In a pane too narrow even for the fixed columns, drop the prompt text and
   // clip the prefix: a truncated row beats a wrapped one.
   const avail = width - vislen(prefix) - 1;
   if (avail < 1) return clipAnsi(prefix, width);
   const text = turn.prompt.length <= avail ? turn.prompt : `${turn.prompt.slice(0, avail - 1)}…`;
   return prefix + (turn.finished ? R : GHOST) + text + R;
+}
+
+/**
+ * One turn row: status, number, model badges, token columns, cost, prompt.
+ *
+ * @param {object} turn
+ * @param {{ width: number, tick: number, colorOf: (key: string) => string }} ctx
+ */
+export function renderTurnRow(turn, ctx) {
+  return appendPrompt(turnRowParts(turn, ctx).prefix, turn, ctx.width);
+}
+
+export function renderCorrectedTurnRow(turn, ctx) {
+  const { width } = ctx;
+  const { glyph, badges, prefix, cost } = turnRowParts(turn, ctx);
+  const innerWidth = width - CORRECTED_PREFIX.length;
+  const trimmed = prefix.trimEnd();
+  if (innerWidth >= vislen(trimmed)) {
+    return `${CORRECTED_PREFIX}${innerWidth - vislen(prefix) > 1 ? appendPrompt(prefix, turn, innerWidth) : trimmed}`;
+  }
+  const lead = `${CORRECTED_PREFIX}${glyph} ${D}${String(turn.no).padStart(2)}${R} `;
+  const dollar = `${GOLD}${cost}${R}${turn.hasUnpriced ? `${RED}*${R}` : ""}`;
+  const tokens = `${D}${tokenCells(turn.tally).trim().replace(/\s+/g, " ")}${R}`;
+  const id = `${D}#${turn.no}${R}`;
+  const rows = [
+    `${lead}${badges} ${tokens} ${dollar}`, `${lead}${badges} ${dollar}`, `${lead}${tokens} ${dollar}`,
+    `${lead}${dollar}`, `${CORRECTED_PREFIX}${id} ${dollar}`, `(corr) ${id} ${dollar}`, `(c) ${id} ${dollar}`,
+    `${CORRECTED_PREFIX}${dollar}`, `(corr) ${dollar}`, `(c) ${dollar}`, dollar,
+  ];
+  const i = rows.findIndex((row) => vislen(row) <= width);
+  if (i < 0) return clipAnsi(dollar, width);
+  return i < 3 && width - vislen(rows[i]) > 3 ? appendPrompt(`${rows[i]}  `, turn, width) : rows[i];
 }
 
 /**

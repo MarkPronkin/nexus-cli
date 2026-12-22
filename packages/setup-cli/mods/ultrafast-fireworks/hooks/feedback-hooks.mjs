@@ -15,7 +15,9 @@ import {
   isFeedbackBannerSuppressed,
   isFeedbackSilencedByEnv,
   isNexusRateCommandActive,
+  isWithinRateTipWindow,
   markFsRenameSupported,
+  msUntilRateTipWindowEnd,
   newFeedbackLifecycle,
   newFeedbackSession,
   persistModFeedbackRated,
@@ -67,7 +69,10 @@ export function createFeedbackHooks({
     submitting: false,
     account: {},
     watch: null,
+    watchPending: null,
     clear: null,
+    tipExpiry: null,
+    tipExpiryPending: null,
     pendingTimer: null,
     pendingCommit: null,
     watchStartedAt: 0,
@@ -103,8 +108,12 @@ export function createFeedbackHooks({
   function stopTimers() {
     state.watch?.cancel()
     state.watch = null
+    state.watchPending = null
     state.clear?.cancel()
     state.clear = null
+    state.tipExpiry?.cancel()
+    state.tipExpiry = null
+    state.tipExpiryPending = null
     state.pendingTimer?.cancel()
     state.pendingTimer = null
     state.watchStartedAt = 0
@@ -118,6 +127,34 @@ export function createFeedbackHooks({
       if (await host.readPrompt()) {
         await host.writePrompt(null)
       }
+    } catch {}
+  }
+
+  async function clearActiveTip(host, expectedSessionId, generation) {
+    if (state.lifecycle.generation !== generation) return
+    try {
+      const active = await host.readPrompt()
+      if (state.lifecycle.generation !== generation) return
+      if (active?.status !== 'tip' || active.sessionId !== expectedSessionId) return
+      stopTimers()
+      state.lifecycle.activePromptId = 0
+      state.lifecycle.renderedPromptId = 0
+      await host.writePrompt(null)
+    } catch {}
+  }
+
+  async function clearOrphanedTip(host, expectedPrompt) {
+    try {
+      const active = await host.readPrompt()
+      if (
+        active?.status !== 'tip'
+        || active.sessionId !== expectedPrompt.sessionId
+        || active.tipWindowDay !== expectedPrompt.tipWindowDay
+        || active.tipWindowHour !== expectedPrompt.tipWindowHour
+      ) {
+        return
+      }
+      await host.writePrompt(null)
     } catch {}
   }
 
@@ -187,34 +224,107 @@ export function createFeedbackHooks({
     } catch {}
   }
 
-  function watchRated(host, home, sessionId, startedAt, generation) {
+  function watchPrompt(
+    host,
+    home,
+    sessionId,
+    startedAt,
+    generation,
+    { watchRatings = true, tipWindow = null } = {},
+  ) {
     stopTimers()
     state.watchStartedAt = startedAt
-    state.watch = host.clock.every(FEEDBACK_WATCH_INTERVAL_MS, () => {
-      void (async () => {
+    const isTip = Boolean(tipWindow)
+    if (isTip) {
+      const scheduleTipExpiry = (currentNow) => {
+        if (state.lifecycle.generation !== generation) return
+        const remainingMs = msUntilRateTipWindowEnd(currentNow, tipWindow.day, tipWindow.hour)
+        if (remainingMs <= 0) {
+          void clearActiveTip(host, sessionId, generation)
+          return
+        }
+        state.tipExpiry?.cancel()
+        let expiryTimer
+        let expiryTask
+        expiryTimer = host.clock.after(remainingMs, () => {
+          if (state.tipExpiry !== expiryTimer || state.lifecycle.generation !== generation) return
+          state.tipExpiry = null
+          expiryTask = (async () => {
+            try {
+              const now = await host.clock.now()
+              if (state.lifecycle.generation !== generation) return
+              if (!isWithinRateTipWindow(now, tipWindow.day, tipWindow.hour)) {
+                await clearActiveTip(host, sessionId, generation)
+                return
+              }
+              scheduleTipExpiry(now)
+            } catch {
+              await clearActiveTip(host, sessionId, generation)
+            }
+          })().finally(() => {
+            if (state.tipExpiryPending === expiryTask) state.tipExpiryPending = null
+          })
+          state.tipExpiryPending = expiryTask
+        })
+        state.tipExpiry = expiryTimer
+      }
+      scheduleTipExpiry(startedAt)
+    }
+
+    let timer
+    timer = host.clock.every(FEEDBACK_WATCH_INTERVAL_MS, () => {
+      if (state.watch !== timer || state.watchPending) return
+      const tick = (async () => {
         try {
-          if (state.lifecycle.generation !== generation) {
-            stopTimers()
+          if (state.lifecycle.generation !== generation || state.watch !== timer) {
+            timer.cancel()
             return
           }
           const now = await host.clock.now()
-          if (now - state.watchStartedAt >= FEEDBACK_WATCH_MAX_MS) {
+          if (state.lifecycle.generation !== generation || state.watch !== timer) {
+            timer.cancel()
+            return
+          }
+          if (isTip) {
+            if (!isWithinRateTipWindow(now, tipWindow.day, tipWindow.hour)) {
+              await clearActiveTip(host, sessionId, generation)
+              return
+            }
+          } else if (now - state.watchStartedAt >= FEEDBACK_WATCH_MAX_MS) {
             stopTimers()
             return
           }
           const cfg = await readModFeedbackSettings(host.fs, `${home}/${FEEDBACK_CONFIG_FILE}`)
-          if (state.lifecycle.generation !== generation) {
-            stopTimers()
+          if (state.lifecycle.generation !== generation || state.watch !== timer) {
+            timer.cancel()
             return
           }
           if (!cfg.enabled) {
-            await clearBanner(host)
-            await setHint(host, '')
+            if (isTip) {
+              await clearActiveTip(host, sessionId, generation)
+            } else {
+              await clearBanner(host)
+            }
+            if (state.lifecycle.generation === generation) {
+              await setHint(host, '')
+            }
             return
           }
+          if (isTip) {
+            const afterCfgNow = await host.clock.now()
+            if (state.lifecycle.generation !== generation || state.watch !== timer) {
+              timer.cancel()
+              return
+            }
+            if (!isWithinRateTipWindow(afterCfgNow, tipWindow.day, tipWindow.hour)) {
+              await clearActiveTip(host, sessionId, generation)
+              return
+            }
+          }
+          if (!watchRatings) return
           const feedbackState = await readModFeedbackState(host.fs, `${home}/${FEEDBACK_STATE_FILE}`)
-          if (state.lifecycle.generation !== generation) {
-            stopTimers()
+          if (state.lifecycle.generation !== generation || state.watch !== timer) {
+            timer.cancel()
             return
           }
           const entry = feedbackState.sessions[sessionId]
@@ -229,8 +339,12 @@ export function createFeedbackHooks({
             })
           }
         } catch {}
-      })()
+      })().finally(() => {
+        if (state.watchPending === tick) state.watchPending = null
+      })
+      state.watchPending = tick
     })
+    state.watch = timer
   }
 
   async function handleAction(host, sessionId, action) {
@@ -352,6 +466,88 @@ export function createFeedbackHooks({
       settingsEnabledAtStart: pending.settingsEnabledAtStart,
       allowRateCommand: pending.allowRateCommand,
       readSessionId: () => readSessionId(host),
+      publishTip: async (tipClaim, { isEnabled }) => {
+        if (state.lifecycle.generation !== pending.generation) {
+          return { published: false, settingsEnabled: tipClaim.settingsEnabled, now: tipClaim.now }
+        }
+        const liveId = await readSessionId(host)
+        if (!liveId || liveId !== pending.conversation || state.lifecycle.generation !== pending.generation) {
+          return { published: false, settingsEnabled: tipClaim.settingsEnabled, now: tipClaim.now }
+        }
+        const stillEnabled = await isEnabled()
+        if (state.lifecycle.generation !== pending.generation) {
+          return { published: false, settingsEnabled: stillEnabled, now: tipClaim.now }
+        }
+        if (!stillEnabled) {
+          return { published: false, settingsEnabled: false, now: tipClaim.now }
+        }
+        const preWriteNow = await host.clock.now()
+        if (
+          state.lifecycle.generation !== pending.generation
+          || !isWithinRateTipWindow(preWriteNow, tipClaim.tipWindowDay, tipClaim.tipWindowHour)
+        ) {
+          return { published: false, settingsEnabled: true, now: preWriteNow }
+        }
+        try {
+          const currentStatus = (await host.readPrompt())?.status
+          if (currentStatus === 'remind' || currentStatus === 'tip') {
+            return { published: false, settingsEnabled: true, now: preWriteNow }
+          }
+        } catch {}
+
+        if (state.lifecycle.generation !== pending.generation) {
+          return { published: false, settingsEnabled: true, now: preWriteNow }
+        }
+
+        const prompt = {
+          sessionId: pending.conversation,
+          status: 'tip',
+          tipWindowDay: tipClaim.tipWindowDay,
+          tipWindowHour: tipClaim.tipWindowHour,
+        }
+        const prevActivePromptId = state.lifecycle.activePromptId
+        const prevRenderedPromptId = state.lifecycle.renderedPromptId
+        state.lifecycle.activePromptId += 1
+        state.lifecycle.renderedPromptId = 0
+        try {
+          await host.writePrompt(prompt)
+        } catch {
+          if (state.lifecycle.generation === pending.generation) {
+            state.lifecycle.activePromptId = prevActivePromptId
+            state.lifecycle.renderedPromptId = prevRenderedPromptId
+          }
+          return { published: false, settingsEnabled: true, now: preWriteNow }
+        }
+
+        let postWriteEnabled = true
+        let postWriteNow = preWriteNow
+        let postWriteOk = false
+        try {
+          if (state.lifecycle.generation === pending.generation) {
+            postWriteEnabled = await isEnabled()
+            if (state.lifecycle.generation === pending.generation && postWriteEnabled) {
+              postWriteNow = await host.clock.now()
+              postWriteOk = state.lifecycle.generation === pending.generation
+                && isWithinRateTipWindow(postWriteNow, tipClaim.tipWindowDay, tipClaim.tipWindowHour)
+            }
+          }
+        } catch {
+          postWriteOk = false
+        }
+        if (!postWriteOk) {
+          if (state.lifecycle.generation === pending.generation) {
+            await clearActiveTip(host, pending.conversation, pending.generation)
+            if (state.lifecycle.generation === pending.generation) {
+              state.lifecycle.activePromptId = prevActivePromptId
+              state.lifecycle.renderedPromptId = prevRenderedPromptId
+            }
+          } else {
+            await clearOrphanedTip(host, prompt)
+          }
+          return { published: false, settingsEnabled: postWriteEnabled, now: postWriteNow }
+        }
+        return { published: true, settingsEnabled: true, now: postWriteNow }
+      },
       now: () => host.clock.now(),
       clock: () => host.clock.now(),
       sleep: ms => sleepWithClock(host, ms),
@@ -363,6 +559,16 @@ export function createFeedbackHooks({
     }
     if (!outcome.persisted || outcome.kind === 'none') return
 
+    if (outcome.kind === 'tip') {
+      if (state.lifecycle.generation === pending.generation) {
+        watchPrompt(host, pending.home, pending.conversation, outcome.now, pending.generation, {
+          watchRatings: false,
+          tipWindow: { day: outcome.tipWindowDay, hour: outcome.tipWindowHour },
+        })
+      }
+      return
+    }
+
     const liveSessionId = await readSessionId(host)
     if (!liveSessionId || liveSessionId !== pending.conversation) return
     if (state.lifecycle.generation !== pending.generation) return
@@ -372,7 +578,9 @@ export function createFeedbackHooks({
     const prompt = { sessionId: pending.conversation, status: outcome.kind }
     await host.writePrompt(prompt)
     if (outcome.kind === 'remind' && state.lifecycle.generation === pending.generation) {
-      watchRated(host, pending.home, pending.conversation, outcome.now, pending.generation)
+      watchPrompt(host, pending.home, pending.conversation, outcome.now, pending.generation, {
+        watchRatings: true,
+      })
     }
   }
 
@@ -424,14 +632,26 @@ export function createFeedbackHooks({
       await setHint(host, settings.enabled && allowRateCommand ? FEEDBACK_PROMPT_HINT : '')
 
       const conversation = await readSessionId(host)
-      if (state.lifecycle.generation !== generation || !conversation) return
-      if (feedbackConversationSeen(state.feedback, conversation, random)) {
-        generation = bumpFeedbackGeneration(state.lifecycle)
-        await clearBanner(host)
+      if (state.lifecycle.generation !== generation) return
+      let cleared = false
+      if (conversation) {
+        if (feedbackConversationSeen(state.feedback, conversation, random)) {
+          generation = bumpFeedbackGeneration(state.lifecycle)
+          await clearBanner(host)
+          cleared = true
+          if (state.lifecycle.generation !== generation) return
+        }
+
+        state.feedback.autoTurns += 1
+        state.feedback.turnsSinceSurvey += 1
       }
 
-      state.feedback.autoTurns += 1
-      state.feedback.turnsSinceSurvey += 1
+      if (!settings.enabled) {
+        state.lifecycle.pendingNudge = null
+        if (!cleared) await clearBanner(host)
+        return
+      }
+      if (!conversation) return
 
       try {
         const currentStatus = (await host.readPrompt())?.status

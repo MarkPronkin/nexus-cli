@@ -16,6 +16,7 @@ import {
   FEEDBACK_RATE_TIP_HEADLINE,
   formatFeedbackRatedNotice,
   formatFeedbackSubmitError,
+  resolveVisibleFeedbackPrompt,
 } from './feedback.mjs'
 import { createFeedbackHooks } from './feedback-hooks.mjs'
 import type { FeedbackHost } from './feedback-hooks.mjs'
@@ -510,11 +511,19 @@ export const register: Register = on => {
           now: bannerNow,
         })
       }
+      const visiblePrompt = await resolveVisibleFeedbackPrompt(prompt, {
+        hasSurvey,
+        isWorking,
+        bannerShowing: Boolean(frame),
+        bannerNow,
+        clockNow: () => $.clock.now(),
+        after: (ms, fn) => $.clock.after(ms, fn),
+      })
       const { customRateOverride } = feedback.onAbovePromptRender(feedbackHost($), {
         hasSurvey,
         isWorking,
         bannerShowing: Boolean(frame),
-        promptStatus: prompt?.status ?? null,
+        promptStatus: visiblePrompt?.status ?? null,
       })
       if (hasSurvey) return next(e)
       if (frame) {
@@ -548,9 +557,9 @@ export const register: Register = on => {
           </Box>
         )
       }
-      if (!prompt || e.props.isWorking) return next(e)
+      if (!visiblePrompt || e.props.isWorking) return next(e)
       const { Box, Text, Button } = $.ui.resolve(e)
-      if (prompt.status === 'submitting') {
+      if (visiblePrompt.status === 'submitting') {
         return (
           <Box flexDirection="column">
             <Text wrap="truncate-end" color={COLORS.dim ?? undefined}>
@@ -559,27 +568,27 @@ export const register: Register = on => {
           </Box>
         )
       }
-      if (prompt.status === 'rated') {
+      if (visiblePrompt.status === 'rated') {
         return (
           <Box flexDirection="column">
             <Text wrap="truncate-end" color="#34d399" bold>
-              {`  ${formatFeedbackRatedNotice(prompt.grade)}`}
+              {`  ${formatFeedbackRatedNotice(visiblePrompt.grade)}`}
             </Text>
           </Box>
         )
       }
-      if (prompt.status === 'error') {
+      if (visiblePrompt.status === 'error') {
         return (
           <Box flexDirection="column">
             <Text wrap="truncate-end" color={COLORS.amber ?? undefined}>
-              {`  ${prompt.message || formatFeedbackSubmitError(null, { allowRateCommand: !customRateOverride })}`}
+              {`  ${visiblePrompt.message || formatFeedbackSubmitError(null, { allowRateCommand: !customRateOverride })}`}
             </Text>
           </Box>
         )
       }
       const press = (action: 'good' | 'bad' | 'dismiss') => () =>
-        feedback.handleAction(feedbackHost($), prompt.sessionId, action)
-      if (prompt.status === 'tip') {
+        feedback.handleAction(feedbackHost($), visiblePrompt.sessionId, action)
+      if (visiblePrompt.status === 'tip') {
         if (e.props.maxRows < 2) {
           return (
             <Box flexDirection="row" columnGap={2} paddingLeft={2}>

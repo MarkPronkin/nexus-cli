@@ -201,6 +201,8 @@ test("a saved custom model is listed only while the catalog serves it", async ()
   const custom = { shortId: "blocked-model", name: "claude-example-custom" };
   assert.equal(isCustomModelOffered(custom, [{ shortId: "example-model" }]), false);
   assert.equal(isCustomModelOffered(custom, [{ shortId: "blocked-model" }]), true);
+  // Enabled on the account but filtered out of the coding picker: still listed.
+  assert.equal(isCustomModelOffered(custom, [{ shortId: "example-model" }], ["blocked-model"]), true);
   // No catalog to go by: keep listing it.
   assert.equal(isCustomModelOffered(custom, []), true);
 });

@@ -27,7 +27,11 @@ import {
   setUseOpenAiKey,
 } from "../../../lib/harnesses/cursor/core.mjs";
 import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
-import { isCachedServerlessModelRef, setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
+import {
+  cacheServerlessCatalogSnapshot,
+  isCachedServerlessModelRef,
+  setServerlessCatalogSnapshot,
+} from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
   mockServerlessModel, mockServerlessModelRows,
   runCli,
@@ -621,6 +625,30 @@ describe("cursor harness integration", () => {
       assert.equal(status.code, 0, `stderr: ${status.stderr}`);
       assert.equal(status.json.provider, "fireworks");
       assert.ok(status.json.registeredModels.includes("nexus/auto"));
+    });
+  });
+
+  itIfSqlite("a plain re-on keeps an explicit non-coding model the account has", async () => {
+    await withTempHomeEnv("cursor-noncoding-reon-", async (home) => {
+      const dbPath = path.join(home, "state.vscdb");
+      writeCursorDb(dbPath, baseBlob());
+      const login = await runCli(["login", "--api-key", "fw_test_key_12345"], { home });
+      assert.equal(login.code, 0, `stderr: ${login.stderr}`);
+      // After login, which expires the cache for a new key: the re-on must see a fresh catalog.
+      const snapshot = buildServerlessCatalogSnapshot(SERVABLE_CATALOG_ROWS);
+      snapshot.accountModelIds = ["example-general-model"];
+      cacheServerlessCatalogSnapshot(snapshot);
+      setServerlessCatalogSnapshot(null);
+      const first = await runCli(["cursor", "on", "--db-path", dbPath, "--force", "--model", "example-general-model"], { home });
+      assert.equal(first.code, 0, `stderr: ${first.stderr}`);
+      assert.equal(readBlob(dbPath).aiSettings.modelConfig.composer.modelName, "example-general-model");
+
+      const reon = await runCli(["cursor", "on", "--db-path", dbPath, "--force"], { home });
+      assert.equal(reon.code, 0, `stderr: ${reon.stderr}`);
+      assert.doesNotMatch(`${reon.stdout}${reon.stderr}`, /isn't on Fireworks/);
+      const after = readBlob(dbPath);
+      assert.equal(after.aiSettings.modelConfig.composer.modelName, "example-general-model");
+      assert.ok(after.aiSettings.userAddedModels.includes("example-general-model"));
     });
   });
 

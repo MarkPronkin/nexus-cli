@@ -19,6 +19,8 @@ import { readGlobalConfig, writeGlobalConfig } from "../../../lib/config/global-
 import { writeJson } from "../../../lib/io/json.mjs";
 import { clearListPriceCache, setListPriceCacheRates } from "../../../lib/pricing/list-price-cache.mjs";
 import { parseToml } from "../../../lib/harnesses/codex/toml.mjs";
+import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
+import { cacheServerlessCatalogSnapshot, setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
   FIRECONNECT_REFERER,
   FW_CODEX_KEY,
@@ -561,6 +563,60 @@ describe("codex harness integration", () => {
     assert.equal(table.http_headers["x-fireworks-api-key"], "fw_test_key_12345");
     const catalog = JSON.parse(await readFile(path.join(path.dirname(configPath), "fireworks-model-catalog.json"), "utf8"));
     assert.ok(!catalog.models.some((row) => row.slug === "firerouter"));
+  });
+
+  it("on --model accepts an account-enabled gpt-* model and refuses one without tool calling", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "fc-codex-gpt-account-"));
+    const env = { HOME: home, FIREWORKS_API_KEY: "", NEXUS_CODEX_MODEL_PROBE: "0" };
+    const login = await runFireconnect(["login", "--api-key", "fw_test_key_12345"], env);
+    assert.equal(login.code, 0, login.stderr);
+    const prevHome = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const snapshot = buildServerlessCatalogSnapshot([
+        mockServerlessModel({ name: "accounts/fireworks/models/example-model", displayName: "Example" }),
+      ]);
+      snapshot.accountModelIds = [
+        "example-model",
+        "accounts/fireworks/models/gpt-example-fireworks",
+        "gpt-example-fireworks",
+        "accounts/fireworks/models/example-no-tools",
+        "example-no-tools",
+      ];
+      snapshot.supportsToolsById.set("accounts/fireworks/models/gpt-example-fireworks", true);
+      snapshot.supportsToolsById.set("accounts/fireworks/models/example-no-tools", false);
+      cacheServerlessCatalogSnapshot(snapshot);
+    } finally {
+      process.env.HOME = prevHome;
+      setServerlessCatalogSnapshot(null);
+    }
+
+    const on = await runFireconnect(["codex", "on", "--model", "gpt-example-fireworks"], env);
+    assert.equal(on.code, 0, on.stderr);
+    const doc = parseToml(await readFile(codexConfigPath(home), "utf8"));
+    assert.equal(doc.root.model, "gpt-example-fireworks");
+    const catalog = JSON.parse(await readFile(codexCatalogPath(home), "utf8"));
+    assert.ok(catalog.models.some((row) => row.slug === "gpt-example-fireworks"));
+
+    // A plain re-on rebuilding a missing picker keeps the pinned model's row.
+    await unlink(codexCatalogPath(home));
+    const reon = await runFireconnect(["codex", "on"], env);
+    assert.equal(reon.code, 0, reon.stderr);
+    const rebuilt = JSON.parse(await readFile(codexCatalogPath(home), "utf8"));
+    assert.ok(rebuilt.models.some((row) => row.slug === "gpt-example-fireworks"));
+    const reonDoc = parseToml(await readFile(codexConfigPath(home), "utf8"));
+    assert.equal(reonDoc.root.model, "gpt-example-fireworks");
+    assert.ok(reonDoc.root.model_catalog_json, "the config still points at the picker");
+
+    const absent = await runFireconnect(["codex", "on", "--model", "gpt-example-absent"], env);
+    assert.notEqual(absent.code, 0);
+    assert.match(absent.stderr, /Nexus couldn't verify current access to "gpt-example-absent"/);
+
+    const noTools = await runFireconnect(["codex", "on", "--model", "example-no-tools"], env);
+    assert.notEqual(noTools.code, 0);
+    assert.match(noTools.stderr, /Codex can't use "example-no-tools": Fireworks doesn't list it with tool calling/);
+    const kept = parseToml(await readFile(codexConfigPath(home), "utf8"));
+    assert.equal(kept.root.model, "gpt-example-fireworks");
   });
 
   it("on --model with a GPT picker id skips the serverless catalog and turns Codex's sign-in on", async () => {

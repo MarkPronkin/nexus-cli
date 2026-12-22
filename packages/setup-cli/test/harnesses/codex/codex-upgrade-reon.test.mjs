@@ -30,7 +30,7 @@ import {
   reapplyCodexOnUpgrade,
 } from "../../../lib/harnesses/codex/upgrade-reon.mjs";
 import { parseToml } from "../../../lib/harnesses/codex/toml.mjs";
-import { buildCodexCatalogEntry, buildCodexOpenaiCatalogEntry, codexOpenaiModelIds, withCodexSignInRows } from "../../../lib/harnesses/codex/catalog.mjs";
+import { CODEX_GPT_FIREWORKS_BILLED_NOTE, buildCodexCatalogEntry, buildCodexOpenaiCatalogEntry, codexOpenaiModelIds, withCodexSignInRows } from "../../../lib/harnesses/codex/catalog.mjs";
 import { setCodexStockModelsForTests } from "../../../lib/harnesses/codex/stock-models.mjs";
 import { migrateCodexCatalogConstantsOnUpgrade } from "../../../lib/harnesses/codex/upgrade-migrations.mjs";
 import { buildServerlessCatalogSnapshot } from "../../../lib/fireworks/models.mjs";
@@ -1341,6 +1341,44 @@ describe("reapplyCodexOnUpgrade", () => {
       } finally {
         setCodexStockModelsForTests(undefined);
         setServerlessCatalogSnapshot(null);
+      }
+    }));
+  });
+
+  it("labels a GPT row the Codex account list lacks, from codex on and on upgrade", async () => {
+    await withTempHome("codex-plan-coverage-wiring-", async (home) => inHome(home, async () => {
+      const row = (slug) => ({
+        slug,
+        description: `${slug} from stock Codex.`,
+        base_instructions: "Bundled model.",
+        context_window: 100_000,
+        supported_reasoning_levels: [{ effort: "medium", description: "Medium effort" }],
+        default_reasoning_level: "medium",
+      });
+      setCodexStockModelsForTests([row("gpt-9-sol"), row("gpt-9-astra")], "9.2.0");
+      try {
+        await seedLegacyCodex(home);
+        const configPath = codexConfigPath(home);
+        const accountList = path.join(path.dirname(configPath), "models_cache.json");
+        await writeFile(accountList, JSON.stringify({ client_version: "9.2.0", models: [{ slug: "gpt-9-sol" }] }));
+        const catalogPath = codexCatalogPath(home);
+        await enableCodexFireworks({
+          configPath, catalogPath, dataDir: codexDataDir(home), apiKey: KEY, modelId: "auto", catalog: { models: [] },
+        });
+        const described = async () => Object.fromEntries(JSON.parse(await readFile(catalogPath, "utf8")).models
+          .filter((model) => model.slug.startsWith("gpt-9-")).map((model) => [model.slug, model.description]));
+        assert.deepEqual(await described(), {
+          "gpt-9-sol": "gpt-9-sol from stock Codex.",
+          "gpt-9-astra": `${CODEX_GPT_FIREWORKS_BILLED_NOTE} gpt-9-astra from stock Codex.`,
+        });
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+
+        await writeFile(accountList, JSON.stringify({ client_version: "9.2.0", models: [{ slug: "gpt-9-sol" }, { slug: "gpt-9-astra" }] }));
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), [CODEX_BUNDLED_METADATA_NOTE]);
+        assert.equal((await described())["gpt-9-astra"], "gpt-9-astra from stock Codex.");
+        assert.deepEqual(await reapplyCodexOnUpgrade(home), []);
+      } finally {
+        setCodexStockModelsForTests(undefined);
       }
     }));
   });

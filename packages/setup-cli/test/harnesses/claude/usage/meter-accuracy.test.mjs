@@ -23,6 +23,7 @@ import {
 } from "../../../../lib/harnesses/claude/usage/format.mjs";
 import { clearListPriceCache, setListPriceCacheRates } from "../../../../lib/pricing/list-price-cache.mjs";
 import { badgeName, labelFor } from "../../../../lib/harnesses/claude/usage/meter-model.mjs";
+import { renderCorrectedTurnRow } from "../../../../lib/harnesses/claude/usage/meter-render.mjs";
 import {
   COST_COL,
   MODEL_COL,
@@ -32,6 +33,9 @@ import {
   getServerlessCatalogSnapshot,
   setServerlessCatalogSnapshot,
 } from "../../../../lib/fireworks/serverless-catalog-cache.mjs";
+
+setServerlessCatalogSnapshot(null);
+clearListPriceCache();
 
 /** Render `entries` (raw JSONL records) through the meter and return the frame. */
 async function render(entries, { columns = 130, readPeers, agentLabel = "Main" } = {}) {
@@ -658,6 +662,188 @@ describe("unpriced calls of a priced model", () => {
       ]);
       assert.doesNotMatch(healed, /TOTAL COST\s+n\/a/);
       assert.doesNotMatch(healed, /unpriced \(excluded\)/);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("keeps one footer row when an unpriced call precedes a priced call of the same model", async () => {
+    setListPriceCacheRates({
+      google: {
+        "example-google-model": {
+          label: "Example Google Model",
+          input: 3,
+          output: 15,
+          cacheRead: 0.15,
+          cacheWrite5m: 3,
+          cacheWrite1h: 3,
+          source: "https://models.dev",
+          long: { unpriced: true, threshold: 200_000 },
+        },
+      },
+      openai: {
+        "example-openai-model": {
+          label: "Example OpenAI Model",
+          input: 2,
+          output: 10,
+          cacheRead: 0.2,
+          cacheWrite5m: 2.5,
+          cacheWrite1h: 2.5,
+          source: "https://models.dev",
+          long: { unpriced: true, threshold: 272_000 },
+        },
+      },
+    });
+    try {
+      const google = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 300_000, output_tokens: 100 }, "example-google-model"),
+        assistant("msg_2", { input_tokens: 1_000, output_tokens: 100 }, "example-google-model"),
+      ]);
+      assert.match(google, /TOTAL COST\s+n\/a/);
+      assert.match(google, /unpriced \(excluded\):[^\n]*example-google-model/);
+      assert.equal(google.match(/^\s*●\s+Example Google Model\b/gm)?.length, 1);
+      assert.doesNotMatch(google, /^\s*●\s+example-google-model\b/m);
+      assert.doesNotMatch(google, /examp\+Examp/i);
+
+      const aliased = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 300_000, output_tokens: 100 }, "vendor/example-google-model"),
+        assistant("msg_2", { input_tokens: 1_000, output_tokens: 100 }, "example-google-model"),
+      ]);
+      assert.equal(aliased.match(/^\s*●\s+/gm)?.length, 1);
+      assert.equal(aliased.match(/^\s*●\s+Example Google Model\b/gm)?.length, 1);
+      assert.doesNotMatch(aliased, /^\s*●\s+vendor\/example-google/m);
+
+      const openai = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 300_000, output_tokens: 100 }, "example-openai-model"),
+        assistant("msg_2", { input_tokens: 1_000, output_tokens: 100 }, "example-openai-model"),
+      ]);
+      assert.match(openai, /TOTAL COST\s+n\/a/);
+      assert.match(openai, /unpriced \(excluded\):[^\n]*example-openai-model/);
+      assert.equal(openai.match(/^\s*●\s+Example OpenAI Model\b/gm)?.length, 1);
+      assert.doesNotMatch(openai, /^\s*●\s+example-openai-model\b/m);
+      assert.doesNotMatch(openai, /examp\+Examp/i);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("keeps unpriced OpenAI short and long-context calls in totals when the cached short rate is damaged", async () => {
+    setListPriceCacheRates({
+      openai: {
+        "example-openai-model": {
+          label: "Example OpenAI Model",
+          input: { valueOf: 1, toString: 1 },
+          output: 10,
+          source: "https://models.dev",
+          long: { unpriced: true, threshold: 272_000 },
+        },
+      },
+    });
+    try {
+      const frame = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 300_000, output_tokens: 100 }, "example-openai-model"),
+      ]);
+      assert.match(frame, /TOTAL COST\s+n\/a/);
+      assert.match(frame, /unpriced \(excluded\):[^\n]*example-openai-model/);
+      assert.match(frame, /^\s*●\s+example-openai-model\b.*300\.0k/m);
+      assert.match(frame, /\$0\*/);
+
+      const shortFrame = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_2", { input_tokens: 1_000, output_tokens: 100 }, "example-openai-model"),
+      ]);
+      assert.match(shortFrame, /TOTAL COST\s+n\/a/);
+      assert.match(shortFrame, /unpriced \(excluded\):[^\n]*example-openai-model/);
+      assert.match(shortFrame, /^\s*●\s+example-openai-model\b.*1\.0k/m);
+      assert.match(shortFrame, /\$0\*/);
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("honors numeric OpenAI threshold strings and falls back to 272K for invalid thresholds", async () => {
+    try {
+      setListPriceCacheRates({
+        openai: {
+          "example-openai-model": {
+            label: "Example OpenAI Model",
+            input: 2,
+            output: 10,
+            source: "https://models.dev",
+            long: { unpriced: true, threshold: "200000" },
+          },
+        },
+      });
+      const stringThreshold = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 250_000, output_tokens: 100 }, "example-openai-model"),
+      ]);
+      assert.match(stringThreshold, /TOTAL COST\s+n\/a/);
+      assert.match(stringThreshold, /unpriced \(excluded\):[^\n]*example-openai-model/);
+      assert.match(stringThreshold, /\$0\*/);
+
+      for (const badThreshold of [{ valueOf: 1, toString: 1 }, "not-a-number", "   ", true]) {
+        setListPriceCacheRates({
+          openai: {
+            "example-openai-model": {
+              label: "Example OpenAI Model",
+              input: 2,
+              output: 10,
+              source: "https://models.dev",
+              long: { unpriced: true, threshold: badThreshold },
+            },
+          },
+        });
+        const belowDefault = await render([
+          { type: "user", message: { content: "go" } },
+          assistant("msg_1", { input_tokens: 250_000, output_tokens: 100 }, "example-openai-model"),
+        ]);
+        assert.doesNotMatch(belowDefault, /TOTAL COST\s+n\/a/);
+        assert.doesNotMatch(belowDefault, /unpriced \(excluded\):/);
+        assert.match(belowDefault, /\$0\.5010/);
+
+        const aboveDefault = await render([
+          { type: "user", message: { content: "go" } },
+          assistant("msg_2", { input_tokens: 300_000, output_tokens: 100 }, "example-openai-model"),
+        ]);
+        assert.match(aboveDefault, /TOTAL COST\s+n\/a/);
+        assert.match(aboveDefault, /unpriced \(excluded\):[^\n]*example-openai-model/);
+        assert.match(aboveDefault, /\$0\*/);
+      }
+    } finally {
+      clearListPriceCache();
+    }
+  });
+
+  it("keeps one footer bucket when an unpriced damaged-short OpenAI call precedes a priced long call", async () => {
+    setListPriceCacheRates({
+      openai: {
+        "example-openai-model": {
+          label: "Example OpenAI Model",
+          input: { valueOf: 1, toString: 1 },
+          output: 10,
+          source: "https://models.dev",
+          long: { input: 4, output: 20, threshold: 200_000 },
+        },
+      },
+    });
+    try {
+      const frame = await render([
+        { type: "user", message: { content: "go" } },
+        assistant("msg_1", { input_tokens: 1_000, output_tokens: 100 }, "example-openai-model"),
+        assistant("msg_2", { input_tokens: 250_000, output_tokens: 100 }, "example-openai-model"),
+      ]);
+      assert.match(frame, /TOTAL COST\s+n\/a/);
+      assert.match(frame, /unpriced \(excluded\):[^\n]*example-openai-model/);
+      assert.match(frame, /\$1\.0020\*/);
+      assert.equal(frame.match(/^\s*●\s+/gm)?.length, 1);
+      assert.equal(frame.match(/^\s*●\s+Example OpenAI Model\b.*251\.0k/gm)?.length, 1);
+      assert.doesNotMatch(frame, /^\s*●\s+example-openai-model\b/m);
+      assert.doesNotMatch(frame, /examp\+Examp/i);
     } finally {
       clearListPriceCache();
     }
@@ -1501,5 +1687,329 @@ describe("column layout is derived, not duplicated", () => {
     const block = header.slice(header.indexOf("uncached"), header.indexOf("cost")).trimEnd();
     // uncached(8) cached(6) write(6) cache%(6) out(6) + 4 gutters = 36.
     assert.equal(block.length, 36, `numeric block width drifted: [${block}]`);
+  });
+});
+
+describe("plain-mode turn corrections", () => {
+  const BASE = "example-model";
+  const ULTRAFAST = "example-model-ultrafast";
+  const ROUTER = `accounts/fireworks/routers/${ULTRAFAST}`;
+  const MILLION = { input_tokens: 1_000_000, output_tokens: 1_000_000 };
+
+  function proSnapshot(pricingEntries) {
+    return {
+      entries: [],
+      pricingById: new Map(pricingEntries),
+      inputModalitiesById: new Map(),
+      routerBaseModelById: new Map([[ROUTER, `accounts/fireworks/models/${BASE}`]]),
+      contextLengthById: new Map(),
+      supportsToolsById: new Map(),
+      planTier: "PRO",
+      planState: "ACTIVE",
+    };
+  }
+
+  function defaultProSnapshot() {
+    return proSnapshot([
+      [`accounts/fireworks/models/${BASE}`, { slug: BASE, label: "Example Model", input: 0.30, cachedInput: 0.03, output: 1.20, tier: "standard", source: "test" }],
+      [ROUTER, { slug: ULTRAFAST, label: "Example Model Ultra-fast", input: 1.20, cachedInput: 0.12, output: 4.80, tier: "ultrafast", source: "test" }],
+    ]);
+  }
+
+  async function withSyntheticPro(snapshot, fn) {
+    const prevSnapshot = getServerlessCatalogSnapshot();
+    const prevFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    setServerlessCatalogSnapshot(snapshot);
+    setListPriceCacheRates({});
+    try {
+      return await fn();
+    } finally {
+      setServerlessCatalogSnapshot(prevSnapshot);
+      clearListPriceCache();
+      if (prevFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevFlag;
+    }
+  }
+
+  it("appends one corrected row when late request metadata reprices a printed turn", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-meter-correction-"));
+    const filePath = path.join(dir, "session.jsonl");
+    const message = { id: "call", model: ULTRAFAST };
+    const line = (entry) => `${JSON.stringify(entry)}\n`;
+    try {
+      await withSyntheticPro(defaultProSnapshot(), async () => {
+        fs.writeFileSync(filePath, line({ type: "user", message: { content: "Example prompt" } })
+          + line({ type: "assistant", message: { ...message, usage: MILLION, stop_reason: "end_turn" } }));
+        let text = "";
+        let polls = 0;
+        const controller = new AbortController();
+        await runUsageMeter({
+          filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
+          stream: { isTTY: false, columns: 130, write(chunk) { text += chunk; return true; } },
+          sleep: async () => {
+            if (++polls === 1) {
+              assert.match(text, /\$6\.0000  Example prompt/);
+              const metadata = line({ type: "assistant", requestedModel: "auto", message });
+              fs.appendFileSync(filePath, metadata + metadata);
+            } else controller.abort();
+          },
+        });
+        const rows = text.split("\n").filter((row) => row.endsWith("Example prompt"));
+        assert.equal(rows.length, 2);
+        assert.match(rows[1], /^\(corrected\).*\$1\.5000  Example prompt$/);
+        assert.match(text, /TOTAL COST[^\n]*\$1\.5000/);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps corrected plain-mode rows within the pane width without clipping the cost", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-meter-correction-width-"));
+    const message = { id: "call", model: ULTRAFAST };
+    const line = (entry) => `${JSON.stringify(entry)}\n`;
+    try {
+      await withSyntheticPro(defaultProSnapshot(), async () => {
+        for (const columns of [72, 80, 30]) {
+          const filePath = path.join(dir, `session-${columns}.jsonl`);
+          fs.writeFileSync(filePath, line({ type: "user", message: { content: "A".repeat(120) } })
+            + line({ type: "assistant", message: { ...message, usage: { input_tokens: 1_000_000, output_tokens: 0 }, stop_reason: "end_turn" } }));
+          let text = "";
+          let polls = 0;
+          const controller = new AbortController();
+          await runUsageMeter({
+            filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
+            stream: { isTTY: false, columns, write(chunk) { text += chunk; return true; } },
+            sleep: async () => {
+              if (++polls === 1) {
+                fs.appendFileSync(filePath, line({ type: "assistant", requestedModel: "auto", message }));
+              } else controller.abort();
+            },
+          });
+          const corrected = plainLines(text).find((row) => row.startsWith("(corrected) "));
+          assert.ok(corrected, `width ${columns}: missing corrected row`);
+          assert.ok(corrected.length <= columns, `width ${columns}: ${corrected.length} > ${columns}: ${corrected}`);
+          assert.match(corrected, /\$0\.3000\b/, `width ${columns}: cost clipped: ${corrected}`);
+          if (columns === 72) {
+            assert.match(corrected, /\$0\.3000  A+…$/, `width 72: missing truncated prompt: ${corrected}`);
+          }
+        }
+      });
+
+      const mixedSnapshot = proSnapshot([
+        [`accounts/fireworks/models/${BASE}`, { slug: BASE, label: "Example Model", input: 3.1234, cachedInput: 0.03, output: 0, tier: "standard", source: "test" }],
+        [ROUTER, { slug: ULTRAFAST, label: "Example Model Ultra-fast", input: 6.2468, cachedInput: 0.12, output: 0, tier: "ultrafast", source: "test" }],
+      ]);
+      await withSyntheticPro(mixedSnapshot, async () => {
+        for (const columns of [72, 30, 24, 22]) {
+          const filePath = path.join(dir, `session-mixed-${columns}.jsonl`);
+          fs.writeFileSync(filePath, line({ type: "user", message: { content: "A".repeat(120) } })
+            + line({ type: "assistant", message: { ...message, usage: { input_tokens: 1_000_000, output_tokens: 0 } } })
+            + line({ type: "assistant", message: { id: "unpriced", model: "example-unpriced", usage: { input_tokens: 1_000, output_tokens: 0 }, stop_reason: "end_turn" } }));
+          let text = "";
+          let polls = 0;
+          const controller = new AbortController();
+          await runUsageMeter({
+            filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
+            stream: { isTTY: false, columns, write(chunk) { text += chunk; return true; } },
+            sleep: async () => {
+              if (++polls === 1) {
+                fs.appendFileSync(filePath, line({ type: "assistant", requestedModel: "auto", message }));
+              } else controller.abort();
+            },
+          });
+          const corrected = plainLines(text).find((row) => /^\((?:corrected|corr|c)\) /.test(row));
+          assert.ok(corrected, `mixed width ${columns}: missing corrected row`);
+          assert.ok(corrected.length <= columns, `mixed width ${columns}: ${corrected.length} > ${columns}: ${corrected}`);
+          assert.ok(corrected.includes("$3.1234*"), `mixed width ${columns}: cost or * clipped: ${corrected}`);
+          if (columns >= 24) {
+            assert.ok(corrected.startsWith("(corrected) "), `mixed width ${columns}: expected full marker: ${corrected}`);
+          }
+          if (columns === 72) {
+            assert.match(corrected, /\$3\.1234\*  A+…$/, `mixed width 72: missing truncated prompt: ${corrected}`);
+          }
+          if (columns === 22) {
+            assert.ok(corrected.startsWith("(corr) "), `mixed width 22: expected abbreviated marker: ${corrected}`);
+            assert.ok(corrected.includes("#1"), `mixed width 22: missing turn identity: ${corrected}`);
+          }
+        }
+
+        const meter = new Dashboard("/example.jsonl", new ModelIndex());
+        meter.feed({ type: "user", message: { content: "A".repeat(120) } });
+        meter.feed({ type: "assistant", requestedModel: "auto", message: { ...message, usage: { input_tokens: 1_000_000, output_tokens: 0 } } });
+        meter.feed({ type: "assistant", message: { id: "unpriced", model: "example-unpriced", usage: { input_tokens: 1_000, output_tokens: 0 }, stop_reason: "end_turn" } });
+        applyMeterStyle(false);
+        for (const width of [16, 12, 8]) {
+          const row = renderCorrectedTurnRow(meter.cur, { width, tick: 0, colorOf: meter.colorOf });
+          assert.ok(row.length <= width, `width ${width}: ${row.length} > ${width}: ${row}`);
+          assert.ok(row.includes("$3.1234*"), `width ${width}: cost or * clipped: ${row}`);
+          if (width === 16) {
+            assert.ok(row.includes("#1"), `width 16: missing turn identity: ${row}`);
+          }
+        }
+        const clipped = renderCorrectedTurnRow(meter.cur, { width: 6, tick: 0, colorOf: meter.colorOf });
+        assert.ok(clipped.length <= 6, `width 6: ${clipped.length} > 6: ${clipped}`);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps revised token counts on a cache-write-only correction at 72 and 78 columns", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-meter-cache-write-width-"));
+    const rates = { input: 0.30, cachedInput: 0.03, output: 1.20 };
+    const snapshot = proSnapshot([
+      [`accounts/fireworks/models/${BASE}`, { ...rates, slug: BASE, tier: "standard", label: "Base", source: "test" }],
+    ]);
+    const line = (record) => `${JSON.stringify(record)}\n`;
+    const message = { id: "call", model: BASE };
+    try {
+      await withSyntheticPro(snapshot, async () => {
+        for (const columns of [72, 78]) {
+          const pricedPath = path.join(dir, `priced-${columns}.jsonl`);
+          fs.writeFileSync(pricedPath, line({ type: "user", message: { content: "Same usage" } })
+            + line({ type: "assistant", message: { ...message, usage: MILLION, stop_reason: "end_turn" } }));
+          let text = "";
+          let polls = 0;
+          const controller = new AbortController();
+          await runUsageMeter({
+            filePath: pricedPath, plain: true, fromStart: true, follow: true, signal: controller.signal,
+            stream: { isTTY: false, columns, write(chunk) { text += chunk; return true; } },
+            sleep: async () => {
+              if (++polls === 1) {
+                fs.appendFileSync(pricedPath, line({
+                  type: "assistant",
+                  message: { ...message, usage: { ...MILLION, cache_creation_input_tokens: 500 } },
+                }));
+              } else controller.abort();
+            },
+          });
+          const corrected = plainLines(text).find((row) => row.startsWith("(corrected) "));
+          assert.ok(corrected, `width ${columns}: missing corrected row`);
+          assert.ok(corrected.length <= columns, `width ${columns}: ${corrected.length} > ${columns}: ${corrected}`);
+          if (columns === 78) {
+            assert.equal(corrected.length, 78, `width 78: expected exact fit, got ${corrected.length}: ${corrected}`);
+            assert.match(corrected, /^\(corrected\)\s+✓\s+1\s+Base\s+1\.0M\s+0\s+500\s+0%\s+1\.0M\s+\$1\.5000$/);
+          } else {
+            assert.match(corrected, /^\(corrected\)\s+✓\s+1\s+Base\s+1\.0M\s+0\s+500\s+0%\s+1\.0M\s+\$1\.5000  Same usage$/, `width 72: unexpected row: ${corrected}`);
+          }
+        }
+
+        for (const columns of [72, 78, 79]) {
+          const mixedPath = path.join(dir, `mixed-${columns}.jsonl`);
+          fs.writeFileSync(mixedPath, line({ type: "user", message: { content: "Same usage" } })
+            + line({ type: "assistant", message: { ...message, usage: MILLION } })
+            + line({ type: "assistant", message: { id: "unpriced", model: "example-unpriced", usage: { input_tokens: 0, output_tokens: 0 }, stop_reason: "end_turn" } }));
+          let mixedText = "";
+          let mixedPolls = 0;
+          const mixedController = new AbortController();
+          await runUsageMeter({
+            filePath: mixedPath, plain: true, fromStart: true, follow: true, signal: mixedController.signal,
+            stream: { isTTY: false, columns, write(chunk) { mixedText += chunk; return true; } },
+            sleep: async () => {
+              if (++mixedPolls === 1) {
+                fs.appendFileSync(mixedPath, line({
+                  type: "assistant",
+                  message: { ...message, usage: { ...MILLION, cache_creation_input_tokens: 500 } },
+                }));
+              } else mixedController.abort();
+            },
+          });
+          const row = plainLines(mixedText).find((r) => r.startsWith("(corrected) "));
+          assert.ok(row, `mixed width ${columns}: missing corrected row`);
+          assert.ok(row.length <= columns, `mixed width ${columns}: ${row.length} > ${columns}: ${row}`);
+          if (columns === 79) {
+            assert.equal(row.length, 79, `mixed width 79: expected exact fit, got ${row.length}: ${row}`);
+            assert.match(row, /^\(corrected\)\s+✓\s+1\s+Base\+examp\s+1\.0M\s+0\s+500\s+0%\s+1\.0M\s+\$1\.5000\*$/);
+          } else {
+            assert.match(row, /^\(corrected\)\s+✓\s+1\s+Base\+examp\s+1\.0M\s+0\s+500\s+0%\s+1\.0M\s+\$1\.5000\*  Same usage$/, `mixed width ${columns}: unexpected row: ${row}`);
+          }
+        }
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("appends corrections for label and token changes even when the price stays the same", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-meter-label-"));
+    const filePath = path.join(dir, "session.jsonl");
+    const rates = { input: 0.30, cachedInput: 0.03, output: 1.20 };
+    const snapshot = proSnapshot([
+      [`accounts/fireworks/models/${BASE}`, { ...rates, slug: BASE, tier: "standard", label: "Base", source: "test" }],
+      [ROUTER, { ...rates, slug: ULTRAFAST, tier: "ultrafast", label: "Pinned", source: "test" }],
+    ]);
+    try {
+      await withSyntheticPro(snapshot, async () => {
+        const line = (record) => `${JSON.stringify(record)}\n`;
+        const message = { id: "call", model: BASE };
+        fs.writeFileSync(filePath, line({ type: "user", message: { content: "Same usage" } })
+          + line({ type: "assistant", message: { ...message, usage: MILLION, stop_reason: "end_turn" } }));
+        let text = "";
+        let polls = 0;
+        const controller = new AbortController();
+        await runUsageMeter({
+          filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
+          stream: { isTTY: false, columns: 130, write(chunk) { text += chunk; return true; } },
+          sleep: async () => {
+            if (++polls === 1) {
+              assert.match(text, /Base[^\n]*\$1\.5000  Same usage/);
+              fs.appendFileSync(filePath, line({ type: "assistant", requestedModel: ROUTER, message }));
+            } else if (polls === 2) {
+              assert.match(text, /\(corrected\).*Pinned.*\$1\.5000  Same usage/);
+              fs.appendFileSync(filePath, line({
+                type: "assistant",
+                message: { ...message, usage: { ...MILLION, cache_creation_input_tokens: 500 } },
+              }));
+            } else controller.abort();
+          },
+        });
+        const rows = text.split("\n").filter((row) => row.endsWith("Same usage"));
+        assert.equal(rows.length, 3);
+        assert.match(rows[1], /^\(corrected\).*Pinned.*\$1\.5000  Same usage$/);
+        assert.equal(rows[1].replace("(corrected) ", "").replace("Pinned", "Base  "), rows[0]);
+        assert.match(rows[2], /^\(corrected\).*Pinned.*\b500\b.*\$1\.5000  Same usage$/);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a changed model badge and full cost on a 42-column correction", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-meter-label-42-"));
+    const filePath = path.join(dir, "session.jsonl");
+    const rates = { input: 0.30, cachedInput: 0.03, output: 1.20 };
+    const snapshot = proSnapshot([
+      [`accounts/fireworks/models/${BASE}`, { ...rates, slug: BASE, tier: "standard", label: "Base", source: "test" }],
+      [ROUTER, { ...rates, slug: ULTRAFAST, tier: "ultrafast", label: "Pinned", source: "test" }],
+    ]);
+    try {
+      await withSyntheticPro(snapshot, async () => {
+        const line = (record) => `${JSON.stringify(record)}\n`;
+        const message = { id: "call", model: BASE };
+        fs.writeFileSync(filePath, line({ type: "user", message: { content: "Same usage" } })
+          + line({ type: "assistant", message: { ...message, usage: MILLION, stop_reason: "end_turn" } }));
+        let text = "";
+        let polls = 0;
+        const controller = new AbortController();
+        await runUsageMeter({
+          filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
+          stream: { isTTY: false, columns: 42, write(chunk) { text += chunk; return true; } },
+          sleep: async () => {
+            if (++polls === 1) {
+              fs.appendFileSync(filePath, line({ type: "assistant", requestedModel: ROUTER, message }));
+            } else controller.abort();
+          },
+        });
+        const corrected = plainLines(text).find((row) => row.startsWith("(corrected) "));
+        assert.ok(corrected, "width 42: missing corrected row");
+        assert.ok(corrected.length <= 42, `width 42: ${corrected.length} > 42: ${corrected}`);
+        assert.match(corrected, /^\(corrected\)\s+✓\s+1\s+Pinned\s+\$1\.5000  Same us…$/, `width 42: unexpected row: ${corrected}`);
+        assert.ok(!corrected.includes("Base"), `width 42: stale badge kept: ${corrected}`);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

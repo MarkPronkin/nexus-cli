@@ -1,11 +1,12 @@
 // On Pro, automatic Ultra-fast drops use standard rates; pins use Ultra-fast rates.
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
 import { fetchNexusPlan } from "../../lib/fireworks/account-plan.mjs";
+import { isUltrafastPinShortId } from "../../lib/fireworks/model-specs.mjs";
 import { standardPricingForUltrafast, ultrafastPricedAtStandard } from "../../lib/fireworks/pricing.mjs";
 import {
   cacheServerlessCatalogSnapshot,
@@ -14,13 +15,15 @@ import {
   readCatalogCache,
   setServerlessCatalogSnapshot,
 } from "../../lib/fireworks/serverless-catalog-cache.mjs";
+import { clearListPriceCache, setListPriceCacheRates } from "../../lib/pricing/list-price-cache.mjs";
 import { computeClaudeUsageCost } from "../../lib/harnesses/claude/usage/pricing.mjs";
-import { Dashboard, ModelIndex, runUsageMeter } from "../../lib/harnesses/claude/usage/meter.mjs";
+import { Dashboard, ModelIndex } from "../../lib/harnesses/claude/usage/meter.mjs";
 import { attributedModel, parseClaudeUsageLog } from "../../lib/harnesses/claude/usage/report.mjs";
 
 // Never read a cache from disk unless a case writes one under its own temp
-// HOME and cache dir: mark this process's snapshot as resolved and empty.
+// HOME and cache dir: mark this process's snapshots as resolved and empty.
 setServerlessCatalogSnapshot(null);
+clearListPriceCache();
 
 const ULTRAFAST = "deepseek-v4p1-flash-1017-ultrafast";
 const ULTRAFAST_ROUTER = `accounts/fireworks/routers/${ULTRAFAST}`;
@@ -150,66 +153,273 @@ describe("Ultra-fast usage pricing by plan", () => {
     });
   });
 
-  it("appends one corrected row when late request metadata reprices a printed turn", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "nexus-meter-correction-"));
-    const filePath = path.join(dir, "session.jsonl");
-    const message = { id: "call", model: ULTRAFAST };
-    const line = (entry) => JSON.stringify(entry) + "\n";
-    setServerlessCatalogSnapshot(emptySnapshot("PRO"));
+  it("matches parseClaudeUsageLog for split records keyed only by requestId", () => {
+    const prevFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    const base = "example-model";
+    const ultrafast = "example-model-ultrafast";
+    const router = `accounts/fireworks/routers/${ultrafast}`;
+    const snapshot = emptySnapshot("PRO");
+    snapshot.pricingById.set(`accounts/fireworks/models/${base}`, {
+      slug: base, label: "Example Model", input: 0.30, cachedInput: 0.03, output: 1.20, tier: "standard", source: "test",
+    });
+    snapshot.pricingById.set(router, {
+      slug: ultrafast, label: "Example Model Ultra-fast", input: 1.20, cachedInput: 0.12, output: 4.80, tier: "ultrafast", source: "test",
+    });
+    snapshot.routerBaseModelById.set(router, `accounts/fireworks/models/${base}`);
+    setServerlessCatalogSnapshot(snapshot);
     try {
-      writeFileSync(filePath, line({ type: "user", message: { content: "Example prompt" } })
-        + line({ type: "assistant", message: { ...message, usage: MILLION, stop_reason: "end_turn" } }));
-      let text = "";
-      let polls = 0;
-      const controller = new AbortController();
-      await runUsageMeter({
-        filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
-        stream: { isTTY: false, columns: 130, write(chunk) { text += chunk; return true; } },
-        sleep: async () => {
-          if (++polls === 1) {
-            assert.match(text, /\$6\.0000  Example prompt/);
-            const metadata = line({ type: "assistant", requestedModel: "auto", message });
-            appendFileSync(filePath, metadata + metadata);
-          } else controller.abort();
-        },
+      const cases = [
+        [
+          { type: "assistant", requestId: "req-drop-1", requestedModel: "auto", message: { model: ultrafast } },
+          { type: "assistant", requestId: "req-drop-1", message: { model: ultrafast, usage: MILLION } },
+        ],
+        [
+          { type: "assistant", requestId: "req-drop-2", message: { model: ultrafast, usage: MILLION } },
+          { type: "assistant", requestId: "req-drop-2", requestedModel: "auto", message: { model: ultrafast } },
+        ],
+        [
+          { type: "assistant", requestId: "req-drop-3", requestedModel: "auto", message: { model: ultrafast, usage: {} } },
+          { type: "assistant", requestId: "req-drop-3", message: { model: ultrafast, usage: MILLION } },
+        ],
+        [
+          { type: "assistant", requestId: "req-pin-1", requestedModel: router, message: { model: base } },
+          { type: "assistant", requestId: "req-pin-1", message: { model: base, usage: MILLION } },
+        ],
+        [
+          { type: "assistant", requestId: "req-top-drop-1", requestedModel: "auto", message: { model: ultrafast } },
+          { type: "assistant", requestId: "req-top-drop-1", usage: MILLION, message: { model: ultrafast } },
+        ],
+        [
+          { type: "assistant", requestId: "req-top-drop-2", usage: MILLION, message: { model: ultrafast } },
+          { type: "assistant", requestId: "req-top-drop-2", requestedModel: "auto", message: { model: ultrafast } },
+        ],
+        [
+          { type: "assistant", requestId: "req-top-pin-1", requestedModel: router, message: { model: base } },
+          { type: "assistant", requestId: "req-top-pin-1", usage: MILLION, message: { model: base } },
+        ],
+      ];
+      const expected = [1.5, 1.5, 1.5, 6, 1.5, 1.5, 6];
+      cases.forEach((records, i) => {
+        const rows = parseClaudeUsageLog(records.map(JSON.stringify).join("\n"));
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].cost, expected[i]);
+        const meter = new Dashboard("/example.jsonl", new ModelIndex());
+        meter.feed({ type: "user", message: { content: "Go" } });
+        for (const record of records) meter.feed(record);
+        assert.equal(meter.cur.calls, 1);
+        assert.equal(meter.cur.tally.cost, rows[0].cost);
       });
-      const rows = text.split("\n").filter((row) => row.endsWith("Example prompt"));
-      assert.equal(rows.length, 2);
-      assert.match(rows[1], /^\(corrected\).*\$1\.5000  Example prompt$/);
-      assert.match(text, /TOTAL COST[^\n]*\$1\.5000/);
     } finally {
       setServerlessCatalogSnapshot(null);
-      rmSync(dir, { recursive: true, force: true });
+      if (prevFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevFlag;
     }
   });
 
-  it("keeps corrected plain-mode rows within the pane width", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "nexus-meter-correction-width-"));
-    const filePath = path.join(dir, "session.jsonl");
-    const message = { id: "call", model: ULTRAFAST };
-    const line = (entry) => JSON.stringify(entry) + "\n";
-    setServerlessCatalogSnapshot(emptySnapshot("PRO"));
+  it("matches parseClaudeUsageLog for uuid-only split and identical-usage calls", () => {
+    const prevFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    const base = "example-model";
+    const ultrafast = "example-model-ultrafast";
+    const router = `accounts/fireworks/routers/${ultrafast}`;
+    const snapshot = emptySnapshot("PRO");
+    snapshot.pricingById.set(`accounts/fireworks/models/${base}`, {
+      slug: base, label: "Example Model", input: 0.30, cachedInput: 0.03, output: 1.20, tier: "standard", source: "test",
+    });
+    snapshot.pricingById.set(router, {
+      slug: ultrafast, label: "Example Model Ultra-fast", input: 1.20, cachedInput: 0.12, output: 4.80, tier: "ultrafast", source: "test",
+    });
+    snapshot.routerBaseModelById.set(router, `accounts/fireworks/models/${base}`);
+    setServerlessCatalogSnapshot(snapshot);
     try {
-      writeFileSync(filePath, line({ type: "user", message: { content: "A".repeat(120) } })
-        + line({ type: "assistant", message: { ...message, usage: MILLION, stop_reason: "end_turn" } }));
-      let text = "";
-      let polls = 0;
-      const controller = new AbortController();
-      await runUsageMeter({
-        filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
-        stream: { isTTY: false, columns: 80, write(chunk) { text += chunk; return true; } },
-        sleep: async () => {
-          if (++polls === 1) {
-            appendFileSync(filePath, line({ type: "assistant", requestedModel: "auto", message }));
-          } else controller.abort();
-        },
-      });
-      const corrected = text.split("\n").find((row) => row.startsWith("(corrected) "));
-      assert.ok(corrected);
-      assert.ok(corrected.replace(/\x1b\[[0-9;]*m/g, "").length <= 80, corrected);
+      const splitRecords = [
+        { type: "assistant", uuid: "uuid-drop-1", requestedModel: "auto", message: { model: ultrafast } },
+        { type: "assistant", uuid: "uuid-drop-1", message: { model: ultrafast, usage: MILLION } },
+      ];
+      const splitRows = parseClaudeUsageLog(splitRecords.map(JSON.stringify).join("\n"));
+      assert.equal(splitRows.length, 1);
+      assert.equal(splitRows[0].cost, 1.5);
+      const splitMeter = new Dashboard("/example.jsonl", new ModelIndex());
+      splitMeter.feed({ type: "user", message: { content: "Go" } });
+      for (const record of splitRecords) splitMeter.feed(record);
+      assert.equal(splitMeter.cur.calls, 1);
+      assert.equal(splitMeter.cur.tally.cost, splitRows[0].cost);
+
+      const identicalUuidRecords = [
+        { type: "assistant", uuid: "uuid-call-1", requestedModel: "auto", message: { model: ultrafast, usage: MILLION } },
+        { type: "assistant", uuid: "uuid-call-2", requestedModel: "auto", message: { model: ultrafast, usage: MILLION } },
+      ];
+      const identicalRows = parseClaudeUsageLog(identicalUuidRecords.map(JSON.stringify).join("\n"));
+      assert.equal(identicalRows.length, 2);
+      const identicalTotal = identicalRows.reduce((sum, row) => sum + row.cost, 0);
+      assert.equal(identicalTotal, 3);
+      const identicalMeter = new Dashboard("/example.jsonl", new ModelIndex());
+      identicalMeter.feed({ type: "user", message: { content: "Go" } });
+      for (const record of identicalUuidRecords) identicalMeter.feed(record);
+      assert.equal(identicalMeter.cur.calls, 2);
+      assert.equal(identicalMeter.cur.tally.cost, identicalTotal);
     } finally {
       setServerlessCatalogSnapshot(null);
-      rmSync(dir, { recursive: true, force: true });
+      if (prevFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevFlag;
+    }
+  });
+
+  it("ignores non-string call IDs without blocking normal requestId/uuid merges", () => {
+    const prevFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    try {
+      withPlan("PRO", () => {
+        const meter = new Dashboard("/example.jsonl", new ModelIndex());
+        meter.feed({ type: "user", message: { content: "Go" } });
+        const objReq = { id: "req" };
+        const objUuid = { id: "uuid" };
+
+        meter.feed({ type: "assistant", requestId: objReq, requestedModel: "auto", message: { model: ULTRAFAST } });
+        meter.feed({ type: "assistant", uuid: objUuid, requestedModel: "auto", message: { model: ULTRAFAST } });
+        assert.equal(meter.cur.calls, 0);
+        assert.equal(meter.cur.tally.cost, 0);
+
+        meter.feed({ type: "assistant", requestId: objReq, message: { model: ULTRAFAST, usage: { input_tokens: 1_000_000, output_tokens: 0 } } });
+        meter.feed({ type: "assistant", requestId: objReq, message: { model: ULTRAFAST, usage: { input_tokens: 0, output_tokens: 1_000_000 } } });
+        meter.feed({ type: "assistant", uuid: objUuid, message: { model: ULTRAFAST, usage: MILLION } });
+        assert.equal(meter.cur.calls, 3);
+        assert.equal(meter.cur.tally.cost, 2 * ULTRAFAST_COST);
+
+        meter.feed({ type: "assistant", requestId: "req-normal", requestedModel: "auto", message: { model: ULTRAFAST } });
+        meter.feed({ type: "assistant", requestId: "req-normal", message: { model: ULTRAFAST, usage: MILLION } });
+        meter.feed({ type: "assistant", uuid: "uuid-normal", requestedModel: "auto", message: { model: ULTRAFAST } });
+        meter.feed({ type: "assistant", uuid: "uuid-normal", message: { model: ULTRAFAST, usage: MILLION } });
+        meter.feed({ type: "assistant", requestId: "req-fallback", requestedModel: "auto", message: { id: { bad: true }, model: ULTRAFAST } });
+        meter.feed({ type: "assistant", requestId: "req-fallback", message: { id: { bad: true }, model: ULTRAFAST, usage: MILLION } });
+        assert.equal(meter.cur.calls, 6);
+        assert.equal(meter.cur.tally.cost, 2 * ULTRAFAST_COST + 3 * STANDARD_COST);
+      });
+    } finally {
+      if (prevFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevFlag;
+    }
+  });
+
+  it("matches parseClaudeUsageLog for split blocks sharing a 257-character call ID", () => {
+    const prevFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    try {
+      withPlan("PRO", () => {
+        const longMessageId = "m".repeat(257);
+        const longReqId = "r".repeat(257);
+        const longUuid = "u".repeat(257);
+        const sharedPrefix = "x".repeat(256);
+
+        const cases = [
+          {
+            records: [
+              { type: "assistant", message: { id: longMessageId, model: ULTRAFAST, usage: { input_tokens: 100, output_tokens: 10 } } },
+              { type: "assistant", message: { id: longMessageId, model: ULTRAFAST, usage: MILLION } },
+            ],
+            calls: 1,
+            cost: ULTRAFAST_COST,
+          },
+          {
+            records: [
+              { type: "assistant", requestedModel: "auto", message: { id: longMessageId, model: ULTRAFAST } },
+              { type: "assistant", message: { id: longMessageId, model: ULTRAFAST, usage: MILLION } },
+            ],
+            calls: 1,
+            cost: STANDARD_COST,
+          },
+          {
+            records: [
+              { type: "assistant", requestId: longReqId, requestedModel: "auto", message: { model: ULTRAFAST } },
+              { type: "assistant", requestId: longReqId, message: { model: ULTRAFAST, usage: MILLION } },
+            ],
+            calls: 1,
+            cost: STANDARD_COST,
+          },
+          {
+            records: [
+              { type: "assistant", uuid: longUuid, requestedModel: "auto", message: { model: ULTRAFAST } },
+              { type: "assistant", uuid: longUuid, message: { model: ULTRAFAST, usage: MILLION } },
+            ],
+            calls: 1,
+            cost: STANDARD_COST,
+          },
+          {
+            records: [
+              { type: "assistant", message: { id: `${sharedPrefix}a`, model: ULTRAFAST, usage: MILLION } },
+              { type: "assistant", message: { id: `${sharedPrefix}b`, model: ULTRAFAST, usage: MILLION } },
+            ],
+            calls: 2,
+            cost: 2 * ULTRAFAST_COST,
+          },
+        ];
+
+        for (const { records, calls, cost } of cases) {
+          const rows = parseClaudeUsageLog(records.map(JSON.stringify).join("\n"));
+          assert.equal(rows.length, calls);
+          const expectedCost = rows.reduce((sum, row) => sum + row.cost, 0);
+          assert.equal(expectedCost, cost);
+
+          const meter = new Dashboard("/example.jsonl", new ModelIndex());
+          meter.feed({ type: "user", message: { content: "Go" } });
+          for (const record of records) meter.feed(record);
+          assert.equal(meter.cur.calls, rows.length);
+          assert.equal(meter.cur.tally.cost, expectedCost);
+        }
+      });
+    } finally {
+      if (prevFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevFlag;
+    }
+  });
+
+  it("recognizes every Ultra-fast router pin suffix via isUltrafastPinShortId", () => {
+    for (const slug of [
+      "example-model-ultrafast",
+      "example-model-ultrafast-us",
+      "example-model-ultrafast-latest",
+      "example-model-ultrafast-us-latest",
+      "EXAMPLE-MODEL-ULTRAFAST-US-LATEST",
+    ]) {
+      assert.equal(isUltrafastPinShortId(slug), true, slug);
+    }
+    for (const slug of [
+      "example-model",
+      "example-model-fast",
+      "example-model-latest",
+      "example-model-ultrafast-v2",
+      "example-model-ultrafast-latest-us",
+      "ultrafast",
+      "",
+      null,
+      undefined,
+    ]) {
+      assert.equal(isUltrafastPinShortId(slug), false, String(slug));
+    }
+    const prevFlag = process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+    const base = "example-model";
+    const ultrafast = "example-model-ultrafast";
+    const router = `accounts/fireworks/routers/${ultrafast}`;
+    const snapshot = emptySnapshot("PRO");
+    snapshot.pricingById.set(`accounts/fireworks/models/${base}`, {
+      slug: base, label: "Example Model", input: 0.30, cachedInput: 0.03, output: 1.20, tier: "standard", source: "test",
+    });
+    snapshot.pricingById.set(router, {
+      slug: ultrafast, label: "Example Model Ultra-fast", input: 1.20, cachedInput: 0.12, output: 4.80, tier: "ultrafast", source: "test",
+    });
+    snapshot.routerBaseModelById.set(router, `accounts/fireworks/models/${base}`);
+    setServerlessCatalogSnapshot(snapshot);
+    try {
+      for (const suffix of ["", "-us", "-latest", "-us-latest"]) {
+        assert.equal(computeClaudeUsageCost(ultrafast, MILLION, `${router}${suffix}`).cost, 6, suffix);
+      }
+      assert.equal(computeClaudeUsageCost(ultrafast, MILLION, "auto").cost, 1.5);
+    } finally {
+      setServerlessCatalogSnapshot(null);
+      if (prevFlag === undefined) delete process.env.NEXUS_ULTRAFAST_STANDARD_PRICING;
+      else process.env.NEXUS_ULTRAFAST_STANDARD_PRICING = prevFlag;
     }
   });
 
@@ -248,50 +458,6 @@ describe("Ultra-fast usage pricing by plan", () => {
       assert.deepEqual([...meter.totals.keys()], ["DeepSeek V4.1 Flash 1017 Ultra-fast"]);
       assert.doesNotThrow(() => meter.footer(132));
     });
-  });
-
-  it("appends corrections for label and token changes even when the price stays the same", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "nexus-meter-label-"));
-    const filePath = path.join(dir, "session.jsonl");
-    const base = "deepseek-v4p1-flash-1017";
-    const snapshot = emptySnapshot("PRO");
-    const rates = { input: 0.30, cachedInput: 0.03, output: 1.20 };
-    snapshot.pricingById.set(`accounts/fireworks/models/${base}`, { ...rates, tier: "standard", label: "Base" });
-    snapshot.pricingById.set(ULTRAFAST_ROUTER, { ...rates, tier: "ultrafast", label: "Pinned" });
-    setServerlessCatalogSnapshot(snapshot);
-    try {
-      const line = (record) => JSON.stringify(record) + "\n";
-      const message = { id: "call", model: base };
-      writeFileSync(filePath, line({ type: "user", message: { content: "Same usage" } })
-        + line({ type: "assistant", message: { ...message, usage: MILLION, stop_reason: "end_turn" } }));
-      let text = "";
-      let polls = 0;
-      const controller = new AbortController();
-      await runUsageMeter({
-        filePath, plain: true, fromStart: true, follow: true, signal: controller.signal,
-        stream: { isTTY: false, columns: 130, write(chunk) { text += chunk; return true; } },
-        sleep: async () => {
-          if (++polls === 1) {
-            assert.match(text, /Base[^\n]*\$1\.5000  Same usage/);
-            appendFileSync(filePath, line({ type: "assistant", requestedModel: ULTRAFAST_ROUTER, message }));
-          } else if (polls === 2) {
-            assert.match(text, /\(corrected\).*Pinned.*\$1\.5000  Same usage/);
-            appendFileSync(filePath, line({
-              type: "assistant",
-              message: { ...message, usage: { ...MILLION, cache_creation_input_tokens: 500 } },
-            }));
-          } else controller.abort();
-        },
-      });
-      const rows = text.split("\n").filter((row) => row.endsWith("Same usage"));
-      assert.equal(rows.length, 3);
-      assert.match(rows[1], /^\(corrected\).*Pinned.*\$1\.5000  Same usage$/);
-      assert.equal(rows[1].replace("(corrected) ", "").replace("Pinned", "Base  "), rows[0]);
-      assert.match(rows[2], /^\(corrected\).*Pinned.*\b500\b.*\$1\.5000  Same usage$/);
-    } finally {
-      setServerlessCatalogSnapshot(null);
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   it("does not promote a split router request containing terminal controls", () => {
@@ -375,6 +541,7 @@ describe("Ultra-fast usage pricing by plan", () => {
       slug: "example-model-ultrafast", label: "Example Model Ultra-fast", input: 3, cachedInput: 0.3, output: 6, tier: "ultrafast", source: "test",
     });
     setServerlessCatalogSnapshot(snapshot);
+    setListPriceCacheRates({});
     try {
       const index = new ModelIndex();
       const meter = new Dashboard("/example.jsonl", index);
@@ -396,6 +563,7 @@ describe("Ultra-fast usage pricing by plan", () => {
       assert.ok(!index.unpriced.has("example-model"));
     } finally {
       setServerlessCatalogSnapshot(null);
+      clearListPriceCache();
     }
   });
   it("prices Ultra-fast drops on a Pro plan at the standard model's rates", () => {

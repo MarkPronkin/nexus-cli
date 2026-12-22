@@ -9,11 +9,21 @@ export type FeedbackSessionRecord = {
   grade: "" | "good" | "bad";
 };
 
+export type RateTipWindowRecord = {
+  day: string;
+  hour: number;
+};
+
 export type FeedbackState = {
   ratedTimestamps: number[];
   consecutiveIgnored: number;
   backoffUntil: number;
   lastRateTipAt: number;
+  lastRateTipDay: string;
+  rateTipShownDays: string[];
+  rateTipWindowDay: string;
+  rateTipWindowHour: number | null;
+  rateTipWindows: RateTipWindowRecord[];
   sessions: Record<string, FeedbackSessionRecord>;
 };
 
@@ -70,6 +80,7 @@ export const FEEDBACK_PROMPT_HINT: string;
 export const FEEDBACK_RATED_FLASH_MS: number;
 export const FEEDBACK_ERROR_FLASH_MS: number;
 export const FEEDBACK_SUBMIT_TIMEOUT_MS: number;
+export const FEEDBACK_RENDER_CLOCK_TIMEOUT_MS: number;
 export const FEEDBACK_WATCH_INTERVAL_MS: number;
 export const FEEDBACK_WATCH_MAX_MS: number;
 
@@ -122,20 +133,78 @@ export function applyFeedbackRated(
   input: { sessionId: string; grade?: "" | "good" | "bad"; now?: number },
 ): FeedbackState;
 
+export const DEFAULT_RATE_TIP_WINDOW_START_HOUR: number;
+export const DEFAULT_RATE_TIP_WINDOW_END_HOUR: number;
+export const DEFAULT_RATE_TIP_MIN_TURNS: number;
+export const FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS: number;
+export function isValidLocalDayKey(value: unknown): boolean;
+export function isValidRateTipWindowHour(hour: unknown): boolean;
+export function localDayKeyFromMs(now?: number): string;
+export function localHourFromMs(now?: number): number;
+export function isWithinRateTipWindow(now: unknown, day: unknown, hour: unknown): boolean;
+export function isRateTipPromptActive(
+  prompt: { status?: unknown; tipWindowDay?: unknown; tipWindowHour?: unknown } | null | undefined,
+  now: unknown,
+): boolean;
+export function readBoundedClockNow(
+  readNow: (() => number | Promise<number>) | undefined,
+  options?: {
+    timeoutMs?: number;
+    after?: (ms: number, fn: () => void) => { cancel?: () => void };
+  },
+): Promise<number | null>;
+export function resolveVisibleFeedbackPrompt<
+  TPrompt extends { status?: unknown; tipWindowDay?: unknown; tipWindowHour?: unknown },
+>(
+  prompt: TPrompt | null | undefined,
+  options?: {
+    hasSurvey?: boolean;
+    isWorking?: boolean;
+    bannerShowing?: boolean;
+    bannerNow?: number;
+    clockNow?: () => number | Promise<number>;
+    after?: (ms: number, fn: () => void) => { cancel?: () => void };
+    timeoutMs?: number;
+  },
+): Promise<TPrompt | null>;
+export function msUntilRateTipWindowEnd(now: unknown, day: unknown, hour: unknown): number;
+export function pickRateTipWindowHour(input?: { random?: () => number }): number;
+export function assignDailyRateTipWindow(
+  state: unknown,
+  input?: {
+    now?: number;
+    localDay?: string;
+    windowHour?: number | null;
+    random?: () => number;
+  },
+): { state: FeedbackState; changed: boolean };
+
 export function evaluateRateTip(input: {
+  settings?: unknown;
   state: unknown;
   isAutoSession: boolean;
   completedTurns: number;
   now?: number;
+  localDay?: string;
+  localHour?: number;
   env?: Record<string, string | undefined>;
   minTurns?: number;
-  intervalMinutes?: number;
 }): { shouldShow: boolean; reason: string; remainingMs: number };
 
 export function applyRateTipShown(
   state: unknown,
-  input?: { now?: number },
+  input?: { now?: number; localDay?: string },
 ): FeedbackState;
+
+export function revertRateTipShown(
+  state: unknown,
+  input?: {
+    dayKey?: string;
+    claimedAt?: number;
+    prevLastRateTipAt?: number;
+    prevRateTipShownDays?: string[];
+  },
+): { state: FeedbackState; changed: boolean };
 
 export function submitFeedbackRating(input: {
   fetch: (url: string, init?: Record<string, unknown>) => Promise<{ ok?: boolean; status?: number; headers?: unknown }>;
@@ -250,9 +319,31 @@ export function claimAndPersistFeedbackPrompt(input?: {
   settingsEnabledAtStart?: boolean;
   allowRateCommand?: boolean;
   readSessionId?: () => Promise<string>;
+  publishTip?: (
+    claim: {
+      kind: "tip";
+      persisted: true;
+      settingsEnabled: boolean;
+      now: number;
+      tipWindowDay: string;
+      tipWindowHour: number;
+    },
+    controls: { isEnabled: () => Promise<boolean> },
+  ) => Promise<{ published: boolean; settingsEnabled?: boolean; now?: number }>;
   now?: () => number | Promise<number>;
   clock?: () => number | Promise<number>;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   lockOptions?: { staleMs?: number; waitMs?: number; retryMs?: number };
-}): Promise<{ kind: "none" | "remind" | "tip"; persisted: boolean; settingsEnabled: boolean; now: number }>;
+}): Promise<{
+  kind: "none" | "remind" | "tip";
+  persisted: boolean;
+  published?: boolean;
+  settingsEnabled: boolean;
+  now: number;
+  tipWindowDay?: string;
+  tipWindowHour?: number;
+  tipReverted?: boolean;
+  windowAssigned?: boolean;
+  windowWriteFailed?: boolean;
+}>;

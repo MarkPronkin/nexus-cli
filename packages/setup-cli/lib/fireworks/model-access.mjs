@@ -155,16 +155,33 @@ export function isModelInCatalog(modelId, catalog) {
 }
 
 /**
+ * Whether `modelId` is enabled on the account: listed by the coding picker
+ * catalog or by the account's full enabled-model list (`accountModelIds`).
+ * @param {string} modelId
+ * @param {Array<{ id?: string, shortId?: string }>} catalog
+ * @param {string[]} [accountModelIds]
+ */
+export function isModelEnabledOnAccount(modelId, catalog, accountModelIds = []) {
+  if (isModelInCatalog(modelId, catalog)) {
+    return true;
+  }
+  const ref = catalogRef(modelId);
+  return Boolean(ref) && Array.isArray(accountModelIds)
+    && accountModelIds.some((id) => catalogRef(id) === ref);
+}
+
+/**
  * The configured models the catalog doesn't serve. Ids served outside the
  * catalog (the `auto` mix, Anthropic models, custom deployments, and any the
- * harness names in `servedOutsideCatalog`) are never reported.
+ * harness names in `servedOutsideCatalog`) are never reported, nor are models
+ * enabled on the account that the coding picker filtered out.
  * @param {Array<{ slot: string, model: string }>} configured
  * @param {Array<{ id?: string, shortId?: string }>} catalog
- * @param {{ servedOutsideCatalog?: (modelId: string) => boolean }} [options]
+ * @param {{ servedOutsideCatalog?: (modelId: string) => boolean, accountModelIds?: string[] }} [options]
  * @returns {Array<{ slot: string, model: string }>}
  */
-export function blockedConfiguredModels(configured, catalog, { servedOutsideCatalog } = {}) {
-  if (!Array.isArray(catalog) || catalog.length === 0) {
+export function blockedConfiguredModels(configured, catalog, { servedOutsideCatalog, accountModelIds = [] } = {}) {
+  if (!Array.isArray(catalog) || (catalog.length === 0 && accountModelIds.length === 0)) {
     return [];
   }
   const seen = new Set();
@@ -175,7 +192,7 @@ export function blockedConfiguredModels(configured, catalog, { servedOutsideCata
     if (!model || !isModelIdValidationApplicable(model)) {
       continue;
     }
-    if (servedOutsideCatalog?.(stored) || isModelInCatalog(model, catalog)) {
+    if (servedOutsideCatalog?.(stored) || isModelEnabledOnAccount(model, catalog, accountModelIds)) {
       continue;
     }
     const key = `${entry.slot}\u0000${model}`;
@@ -219,14 +236,18 @@ export function modelAccessReport(configured, { harnessId, servedOutsideCatalog,
   try {
     const cache = readCatalogCache(home || undefined);
     const entries = cache?.snapshot?.entries ?? [];
-    if (!entries.length) {
+    const accountModelIds = cache?.snapshot?.accountModelIds ?? [];
+    if (!entries.length && !accountModelIds.length) {
       return unchecked("no-catalog");
     }
     const key = typeof apiKey === "string" ? apiKey.trim() : "";
     if (key && cache.keyFingerprint && cache.keyFingerprint !== catalogKeyFingerprint(key)) {
       return unchecked("other-account");
     }
-    const missing = blockedConfiguredModels(configured, entries, { servedOutsideCatalog });
+    const missing = blockedConfiguredModels(configured, entries, {
+      servedOutsideCatalog,
+      accountModelIds,
+    });
     const unverified = harnessId === HARNESS.CODEX
       ? missing.filter(({ model }) => isCodexSignInGptCandidate(model))
       : [];
@@ -342,7 +363,8 @@ export function staleCatalogDate(report) {
  */
 export function hasCachedCatalog() {
   try {
-    return Boolean(readCatalogCache()?.snapshot?.entries?.length);
+    const snapshot = readCatalogCache()?.snapshot;
+    return Boolean(snapshot?.entries?.length || snapshot?.accountModelIds?.length);
   } catch {
     return false;
   }

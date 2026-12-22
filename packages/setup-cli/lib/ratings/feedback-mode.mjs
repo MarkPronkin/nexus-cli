@@ -5,8 +5,10 @@ export const DEFAULT_FEEDBACK_MIN_TURNS = 2;
 export const DEFAULT_FEEDBACK_MAX_TURNS = 5;
 export const DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW = 4;
 export const DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK = 3;
-export const DEFAULT_RATE_TIP_INTERVAL_MINUTES = 60;
+export const DEFAULT_RATE_TIP_WINDOW_START_HOUR = 9;
+export const DEFAULT_RATE_TIP_WINDOW_END_HOUR = 18;
 export const DEFAULT_RATE_TIP_MIN_TURNS = 1;
+const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 export const FEEDBACK_STATE_RELATIVE_PATH = ".nexus/claude/feedback-state.json";
 export const FEEDBACK_STATE_LOCK_RELATIVE_PATH = ".nexus/claude/feedback-state.json.lock";
 export const FEEDBACK_STATE_LOCK_STALE_MS = 10_000;
@@ -14,6 +16,7 @@ export const FEEDBACK_STATE_LOCK_WAIT_MS = 1_500;
 export const FEEDBACK_STATE_LOCK_RETRY_MS = 25;
 export const FEEDBACK_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const FEEDBACK_MAX_RETAINED_SESSIONS = 200;
+export const FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS = 7;
 const MAX_RATING_HISTORY_MS = MAX_FEEDBACK_COOLDOWN_MINUTES * 60_000;
 const CLOCK_SKEW_RESET_MS = 24 * 60 * 60 * 1000;
 
@@ -89,6 +92,64 @@ export function pickFeedbackTurnTarget({
   return low + Math.floor(clamped * (high - low + 1));
 }
 
+export function isValidLocalDayKey(value) {
+  return typeof value === "string" && DAY_KEY_RE.test(value);
+}
+
+function normalizeLocalDayKey(value) {
+  return isValidLocalDayKey(value) ? value : "";
+}
+
+export function isValidRateTipWindowHour(hour) {
+  return (
+    Number.isInteger(hour)
+    && hour >= DEFAULT_RATE_TIP_WINDOW_START_HOUR
+    && hour < DEFAULT_RATE_TIP_WINDOW_END_HOUR
+  );
+}
+
+function normalizeRateTipWindowHour(value) {
+  return isValidRateTipWindowHour(value) ? value : null;
+}
+
+export function localDayKeyFromMs(now = Date.now()) {
+  const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const y = String(d.getFullYear()).padStart(4, "0");
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function localHourFromMs(now = Date.now()) {
+  const ts = typeof now === "number" && Number.isFinite(now) ? now : Date.now();
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? -1 : d.getHours();
+}
+
+export function pickRateTipWindowHour({ random = Math.random } = {}) {
+  const span = DEFAULT_RATE_TIP_WINDOW_END_HOUR - DEFAULT_RATE_TIP_WINDOW_START_HOUR;
+  const raw = typeof random === "function" ? random() : Math.random();
+  const clamped = Number.isFinite(raw) ? Math.min(0.999999999999, Math.max(0, raw)) : 0;
+  return DEFAULT_RATE_TIP_WINDOW_START_HOUR + Math.floor(clamped * span);
+}
+
+export function formatRateTipHour(hour) {
+  const normalized = ((Math.floor(hour) % 24) + 24) % 24;
+  const suffix = normalized >= 12 ? "pm" : "am";
+  const twelveHour = normalized % 12 === 0 ? 12 : normalized % 12;
+  return `${twelveHour}${suffix}`;
+}
+
+export function formatRateTipWindowLabel(
+  startHour = DEFAULT_RATE_TIP_WINDOW_START_HOUR,
+  endHour = DEFAULT_RATE_TIP_WINDOW_END_HOUR,
+  { separator = "-" } = {},
+) {
+  return `${formatRateTipHour(startHour)}${separator}${formatRateTipHour(endHour)}`;
+}
+
 function nonNegInt(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 }
@@ -136,6 +197,53 @@ function recentRatedTimestamps(timestamps, { now, windowMs }) {
   return recent;
 }
 
+function upsertShownDay(days, day) {
+  return [...days.filter((item) => item !== day), day];
+}
+
+function normalizeRateTipShownDays(raw, scalarDay, lastRateTipAt) {
+  let deduped = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (isValidLocalDayKey(item)) {
+        deduped = upsertShownDay(deduped, item);
+      }
+    }
+  }
+  const explicit = normalizeLocalDayKey(scalarDay);
+  const seed = explicit
+    || (deduped.length === 0 && lastRateTipAt > 0 ? normalizeLocalDayKey(localDayKeyFromMs(lastRateTipAt)) : "");
+  const merged = seed && !deduped.includes(seed) ? [...deduped, seed] : deduped;
+  return merged.slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+}
+
+function upsertRateTipWindow(windows, day, hour) {
+  return [...windows.filter((entry) => entry.day !== day), { day, hour }];
+}
+
+function lookupRateTipWindowHour(windows, day) {
+  const found = windows.find((entry) => entry.day === day);
+  return found ? found.hour : null;
+}
+
+function normalizeRateTipWindows(raw, scalarDay, scalarHour) {
+  let deduped = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      if (isValidLocalDayKey(item.day) && isValidRateTipWindowHour(item.hour)) {
+        deduped = upsertRateTipWindow(deduped, item.day, item.hour);
+      }
+    }
+  }
+  const rawDay = normalizeLocalDayKey(scalarDay);
+  const rawHour = normalizeRateTipWindowHour(scalarHour);
+  const merged = rawDay !== "" && rawHour !== null && lookupRateTipWindowHour(deduped, rawDay) === null
+    ? [...deduped, { day: rawDay, hour: rawHour }]
+    : deduped;
+  return merged.slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+}
+
 export function normalizeFeedbackState(raw) {
   const record = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const sessions = {};
@@ -150,11 +258,20 @@ export function normalizeFeedbackState(raw) {
       }
     }
   }
+  const lastRateTipAt = nonNegInt(record.lastRateTipAt);
+  const rateTipShownDays = normalizeRateTipShownDays(record.rateTipShownDays, record.lastRateTipDay, lastRateTipAt);
+  const rateTipWindows = normalizeRateTipWindows(record.rateTipWindows, record.rateTipWindowDay, record.rateTipWindowHour);
+  const latestWindow = rateTipWindows.at(-1) ?? null;
   return {
     ratedTimestamps: normalizeRatedTimestamps(record.ratedTimestamps),
     consecutiveIgnored: nonNegInt(record.consecutiveIgnored),
     backoffUntil: nonNegInt(record.backoffUntil),
-    lastRateTipAt: nonNegInt(record.lastRateTipAt),
+    lastRateTipAt,
+    lastRateTipDay: rateTipShownDays.at(-1) ?? "",
+    rateTipShownDays,
+    rateTipWindowDay: latestWindow ? latestWindow.day : "",
+    rateTipWindowHour: latestWindow ? latestWindow.hour : null,
+    rateTipWindows,
     sessions,
   };
 }
@@ -259,6 +376,11 @@ export function applyActiveFeedbackNudge(
       ? ts + windowMs
       : (backoffExpired ? 0 : norm.backoffUntil),
     lastRateTipAt: norm.lastRateTipAt,
+    lastRateTipDay: norm.lastRateTipDay,
+    rateTipShownDays: norm.rateTipShownDays,
+    rateTipWindowDay: norm.rateTipWindowDay,
+    rateTipWindowHour: norm.rateTipWindowHour,
+    rateTipWindows: norm.rateTipWindows,
     sessions,
   };
 }
@@ -288,48 +410,99 @@ export function applySessionRated(state, { sessionId, grade = "", now = Date.now
     consecutiveIgnored: 0,
     backoffUntil: 0,
     lastRateTipAt: norm.lastRateTipAt,
+    lastRateTipDay: norm.lastRateTipDay,
+    rateTipShownDays: norm.rateTipShownDays,
+    rateTipWindowDay: norm.rateTipWindowDay,
+    rateTipWindowHour: norm.rateTipWindowHour,
+    rateTipWindows: norm.rateTipWindows,
     sessions,
   };
 }
 
+export function assignDailyRateTipWindow(
+  state,
+  { now = Date.now(), localDay = localDayKeyFromMs(now), windowHour = null, random = Math.random } = {},
+) {
+  const norm = normalizeFeedbackState(state);
+  const dayKey = normalizeLocalDayKey(localDay);
+  if (!dayKey) return { state: norm, changed: false };
+  if (lookupRateTipWindowHour(norm.rateTipWindows, dayKey) !== null) {
+    return { state: norm, changed: false };
+  }
+  const chosenHour = windowHour !== null && windowHour !== undefined
+    ? normalizeRateTipWindowHour(windowHour)
+    : pickRateTipWindowHour({ random });
+  if (chosenHour === null) return { state: norm, changed: false };
+  const rateTipWindows = upsertRateTipWindow(norm.rateTipWindows, dayKey, chosenHour)
+    .slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
+  return {
+    state: {
+      ...norm,
+      rateTipWindowDay: dayKey,
+      rateTipWindowHour: chosenHour,
+      rateTipWindows,
+    },
+    changed: true,
+  };
+}
+
 export function evaluateRateTip({
+  settings,
   state,
   isAutoSession,
   completedTurns,
   now = Date.now(),
+  localDay = localDayKeyFromMs(now),
+  localHour = localHourFromMs(now),
   env = {},
   minTurns = DEFAULT_RATE_TIP_MIN_TURNS,
-  intervalMinutes = DEFAULT_RATE_TIP_INTERVAL_MINUTES,
 }) {
+  const cfg = normalizeFeedbackSettings(settings);
+  if (!cfg.enabled) return { shouldShow: false, reason: "disabled", remainingMs: 0 };
   if (isFeedbackSilencedByEnv(env)) return { shouldShow: false, reason: "silenced", remainingMs: 0 };
   if (!isAutoSession) return { shouldShow: false, reason: "not-auto", remainingMs: 0 };
   if (!Number.isFinite(completedTurns) || completedTurns < minTurns) {
     return { shouldShow: false, reason: "below-min-turns", remainingMs: 0 };
   }
 
+  const dayKey = normalizeLocalDayKey(localDay);
+  if (!dayKey) return { shouldShow: false, reason: "outside-window", remainingMs: 0 };
+
   const norm = normalizeFeedbackState(state);
-  const intervalMs = Math.max(1, Math.floor(intervalMinutes)) * 60_000;
-  if (norm.lastRateTipAt > 0) {
-    const elapsed = now - norm.lastRateTipAt;
-    if (elapsed >= 0 && elapsed < intervalMs) {
-      return { shouldShow: false, reason: "interval", remainingMs: intervalMs - elapsed };
-    }
-    if (elapsed < 0 && -elapsed <= CLOCK_SKEW_RESET_MS) {
-      return { shouldShow: false, reason: "interval", remainingMs: intervalMs };
-    }
+  if (norm.rateTipShownDays.includes(dayKey)) {
+    return { shouldShow: false, reason: "shown-today", remainingMs: 0 };
+  }
+
+  if (
+    !isValidRateTipWindowHour(localHour)
+    || lookupRateTipWindowHour(norm.rateTipWindows, dayKey) !== localHour
+  ) {
+    return { shouldShow: false, reason: "outside-window", remainingMs: 0 };
   }
 
   return { shouldShow: true, reason: "eligible", remainingMs: 0 };
 }
 
-export function applyRateTipShown(state, { now = Date.now() } = {}) {
+export function applyRateTipShown(
+  state,
+  { now = Date.now(), localDay = localDayKeyFromMs(now) } = {},
+) {
   const norm = normalizeFeedbackState(state);
   const ts = Math.max(0, Math.floor(now));
+  const dayKey = normalizeLocalDayKey(localDay);
+  const rateTipShownDays = dayKey
+    ? upsertShownDay(norm.rateTipShownDays, dayKey).slice(-FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS)
+    : norm.rateTipShownDays;
   return {
     ratedTimestamps: pruneRatedTimestamps(norm.ratedTimestamps, ts),
     consecutiveIgnored: norm.consecutiveIgnored,
     backoffUntil: norm.backoffUntil,
     lastRateTipAt: ts,
+    lastRateTipDay: dayKey || norm.lastRateTipDay,
+    rateTipShownDays,
+    rateTipWindowDay: norm.rateTipWindowDay,
+    rateTipWindowHour: norm.rateTipWindowHour,
+    rateTipWindows: norm.rateTipWindows,
     sessions: pruneFeedbackSessions(norm.sessions, ts),
   };
 }
@@ -339,10 +512,10 @@ export function summarizeFeedbackActivity(
   {
     settings,
     now = Date.now(),
+    localDay = localDayKeyFromMs(now),
     env = {},
     answersPerWindow = DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW,
     ignoreBackoffStreak = DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK,
-    rateTipIntervalMinutes = DEFAULT_RATE_TIP_INTERVAL_MINUTES,
   },
 ) {
   const cfg = normalizeFeedbackSettings(settings);
@@ -361,16 +534,11 @@ export function summarizeFeedbackActivity(
   const backoffExpired = norm.backoffUntil > 0 && !backoffActive;
   const consecutiveIgnored = backoffExpired ? 0 : norm.consecutiveIgnored;
 
-  const tipIntervalMs = Math.max(1, Math.floor(rateTipIntervalMinutes)) * 60_000;
-  let rateTipRemainingMs = 0;
-  if (norm.lastRateTipAt > 0) {
-    const elapsed = now - norm.lastRateTipAt;
-    if (elapsed >= 0 && elapsed < tipIntervalMs) {
-      rateTipRemainingMs = tipIntervalMs - elapsed;
-    } else if (elapsed < 0 && -elapsed <= CLOCK_SKEW_RESET_MS) {
-      rateTipRemainingMs = tipIntervalMs;
-    }
-  }
+  const dayKey = normalizeLocalDayKey(localDay);
+  const rateTipShownToday = Boolean(dayKey && norm.rateTipShownDays.includes(dayKey));
+  const rateTipWindowHour = dayKey
+    ? lookupRateTipWindowHour(norm.rateTipWindows, dayKey)
+    : null;
 
   return {
     enabled: cfg.enabled,
@@ -382,12 +550,14 @@ export function summarizeFeedbackActivity(
     maxTurns: DEFAULT_FEEDBACK_MAX_TURNS,
     answersPerWindow,
     ignoreBackoffStreak,
-    rateTipIntervalMinutes,
+    rateTipWindowStartHour: DEFAULT_RATE_TIP_WINDOW_START_HOUR,
+    rateTipWindowEndHour: DEFAULT_RATE_TIP_WINDOW_END_HOUR,
     answeredInWindow: recent.length,
     consecutiveIgnored,
     backoffActive,
     backoffRemainingMs,
     cooldownRemainingMs,
-    rateTipRemainingMs,
+    rateTipShownToday,
+    rateTipWindowHour,
   };
 }

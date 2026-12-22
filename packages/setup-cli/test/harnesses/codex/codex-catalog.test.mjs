@@ -42,7 +42,8 @@ import {
 import { setServerlessCatalogSnapshot } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import { NEXUS_AUTO_MODEL_ID } from "../../../lib/fireworks/model-id.mjs";
 import { CURSOR_AUTO_MODEL_ID } from "../../../lib/harnesses/cursor/core.mjs";
-import { mockServerlessModel } from "../../helpers.mjs";
+import { mockServerlessModel, withTempHomeEnv } from "../../helpers.mjs";
+import { loadCodexCatalogBundle } from "../../../lib/harnesses/codex/core.mjs";
 
 /** Run fn with process.platform reporting platform, restoring it afterwards. */
 function withPlatform(platform, fn) {
@@ -549,6 +550,105 @@ describe("codex-catalog buildCodexCatalog", () => {
     assert.equal(entry.supports_parallel_tool_calls, true);
     assert.equal(codexCatalogContainsModel(catalog, "auto"), true);
   });
+
+  it("loadCodexCatalogBundle includes an explicitly selected non-coding model enabled on the account", () => withTempHomeEnv("codex-noncoding-", async () => {
+    const previousFetch = globalThis.fetch;
+    const rows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        use_cases: ["coding"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-general-model",
+        use_cases: ["chat"],
+        context_length: 131_072,
+        supports_tools: true,
+      }),
+    ];
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/serverless/models")) {
+        return { ok: true, json: async () => ({ object: "list", data: rows }) };
+      }
+      return { ok: true, json: async () => ({ tier: "PRO" }) };
+    };
+    setServerlessCatalogSnapshot(null);
+    try {
+      const loaded = await loadCodexCatalogBundle("fw_test_key", { modelId: "example-general-model" });
+      assert.ok(loaded.codexCatalog.models.some((model) => codexModelRef(model.slug) === "example-general-model"));
+      assert.ok(loaded.pickerCatalog.some((entry) => entry.shortId === "example-general-model"));
+    } finally {
+      globalThis.fetch = previousFetch;
+      setServerlessCatalogSnapshot(null);
+    }
+  }));
+
+  it("loadCodexCatalogBundle flags a selected non-coding model without tool calling", () => withTempHomeEnv("codex-noncoding-tools-", async () => {
+    const previousFetch = globalThis.fetch;
+    const rows = [
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-coding-model",
+        use_cases: ["coding"],
+      }),
+      mockServerlessModel({
+        id: "accounts/fireworks/models/example-general-model",
+        use_cases: ["chat"],
+        context_length: 131_072,
+        supports_tools: false,
+      }),
+    ];
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/serverless/models")) {
+        return { ok: true, json: async () => ({ object: "list", data: rows }) };
+      }
+      return { ok: true, json: async () => ({ tier: "PRO" }) };
+    };
+    setServerlessCatalogSnapshot(null);
+    try {
+      const loaded = await loadCodexCatalogBundle("fw_test_key", { modelId: "example-general-model" });
+      assert.equal(loaded.selectedWithoutTools, true);
+      const coding = await loadCodexCatalogBundle("fw_test_key", { modelId: "example-coding-model" });
+      assert.equal(coding.selectedWithoutTools, false);
+    } finally {
+      globalThis.fetch = previousFetch;
+      setServerlessCatalogSnapshot(null);
+    }
+  }));
+
+  it("loadCodexCatalogBundle asks the gateway again before missing a model a fresh cache lacks", () => withTempHomeEnv("codex-noncoding-refetch-", async () => {
+    const previousFetch = globalThis.fetch;
+    const coding = mockServerlessModel({
+      id: "accounts/fireworks/models/example-coding-model",
+      use_cases: ["coding"],
+    });
+    const general = mockServerlessModel({
+      id: "accounts/fireworks/models/gpt-example-general",
+      use_cases: ["chat"],
+      context_length: 131_072,
+      supports_tools: true,
+    });
+    let rows = [coding];
+    let fetches = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/serverless/models")) {
+        fetches += 1;
+        return { ok: true, json: async () => ({ object: "list", data: rows }) };
+      }
+      return { ok: true, json: async () => ({ tier: "PRO" }) };
+    };
+    setServerlessCatalogSnapshot(null);
+    try {
+      await loadCodexCatalogBundle("fw_test_key", { modelId: "example-coding-model" });
+      rows = [coding, general];
+      fetches = 0;
+      const loaded = await loadCodexCatalogBundle("fw_test_key", { modelId: "gpt-example-general" });
+      assert.equal(fetches, 1);
+      assert.ok(loaded.codexCatalog.models.some((model) => codexModelRef(model.slug) === "gpt-example-general"));
+      assert.equal(loaded.selectedWithoutTools, false);
+    } finally {
+      globalThis.fetch = previousFetch;
+      setServerlessCatalogSnapshot(null);
+    }
+  }));
 
   it("leaves the catalog alone for an ordinary off-catalog model", () => {
     const base = buildCodexCatalogFromSnapshot(buildServerlessCatalogSnapshot([]), []);

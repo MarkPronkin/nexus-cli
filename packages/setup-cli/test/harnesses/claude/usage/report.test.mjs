@@ -572,7 +572,7 @@ describe("claude usage", () => {
       assert.equal(router.priced, false);
       assert.equal(router.cost, null);
       // A FireRouter route whose last member has a Google row stays unpriced too.
-      const route = computeClaudeUsageCost("firerouter/glm-5p2/example-google-model", { input_tokens: 1_000 });
+      const route = computeClaudeUsageCost("firerouter/example-model/example-google-model", { input_tokens: 1_000 });
       assert.equal(route.priced, false);
     } finally {
       clearListPriceCache();

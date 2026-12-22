@@ -180,10 +180,12 @@ describe("the banner mod's copies of CLI rules", () => {
     assert.equal(modFeedback.DEFAULT_FEEDBACK_MAX_TURNS, cliFeedback.DEFAULT_FEEDBACK_MAX_TURNS);
     assert.equal(modFeedback.DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW, cliFeedback.DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW);
     assert.equal(modFeedback.DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK, cliFeedback.DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK);
-    assert.equal(modFeedback.DEFAULT_RATE_TIP_INTERVAL_MINUTES, cliFeedback.DEFAULT_RATE_TIP_INTERVAL_MINUTES);
+    assert.equal(modFeedback.DEFAULT_RATE_TIP_WINDOW_START_HOUR, cliFeedback.DEFAULT_RATE_TIP_WINDOW_START_HOUR);
+    assert.equal(modFeedback.DEFAULT_RATE_TIP_WINDOW_END_HOUR, cliFeedback.DEFAULT_RATE_TIP_WINDOW_END_HOUR);
     assert.equal(modFeedback.DEFAULT_RATE_TIP_MIN_TURNS, cliFeedback.DEFAULT_RATE_TIP_MIN_TURNS);
     assert.equal(modFeedback.FEEDBACK_SESSION_TTL_MS, cliFeedback.FEEDBACK_SESSION_TTL_MS);
     assert.equal(modFeedback.FEEDBACK_MAX_RETAINED_SESSIONS, cliFeedback.FEEDBACK_MAX_RETAINED_SESSIONS);
+    assert.equal(modFeedback.FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS, cliFeedback.FEEDBACK_MAX_RETAINED_RATE_TIP_DAYS);
     assert.equal(modFeedback.FEEDBACK_BANNER_HEADLINE, cliFeedback.FEEDBACK_BANNER_HEADLINE);
     assert.equal(modFeedback.FEEDBACK_RATE_TIP_HEADLINE, cliFeedback.FEEDBACK_RATE_TIP_HEADLINE);
     assert.equal(modFeedback.FEEDBACK_RATE_TIP_COMPACT, cliFeedback.FEEDBACK_RATE_TIP_COMPACT);
@@ -220,6 +222,33 @@ describe("the banner mod's copies of CLI rules", () => {
         cliFeedback.pickFeedbackTurnTarget({ random: () => r }),
         `random=${r}`,
       );
+      assert.equal(
+        modFeedback.pickRateTipWindowHour({ random: () => r }),
+        cliFeedback.pickRateTipWindowHour({ random: () => r }),
+        `windowHour random=${r}`,
+      );
+    }
+    for (const dayStr of [
+      "",
+      "2026-06-15",
+      "2026-6-15",
+      "2026/06/15",
+      "abcd-ef-gh",
+      "2026-04-16\n",
+      "2026-04-16\r\n",
+      "2026-04-16\r",
+      "2026-04-16\u2028",
+      null,
+      42,
+    ]) {
+      assert.equal(modFeedback.isValidLocalDayKey(dayStr), cliFeedback.isValidLocalDayKey(dayStr), `day=${String(dayStr)}`);
+    }
+    for (const h of [-1, 0, 8, 9, 13, 17, 18, 23, 9.5, Number.NaN, "10"]) {
+      assert.equal(modFeedback.isValidRateTipWindowHour(h), cliFeedback.isValidRateTipWindowHour(h), `hour=${String(h)}`);
+    }
+    for (const ts of [Date.parse("2026-01-01T00:00:00Z"), Date.parse("2026-06-15T18:00:00Z"), Number.NaN]) {
+      assert.equal(modFeedback.localDayKeyFromMs(ts), cliFeedback.localDayKeyFromMs(ts), `day ts=${String(ts)}`);
+      assert.equal(modFeedback.localHourFromMs(ts), cliFeedback.localHourFromMs(ts), `hour ts=${String(ts)}`);
     }
     assert.equal(
       modFeedback.pickFeedbackTurnTarget({ minTurns: 3, maxTurns: 3, random: () => 0.5 }),
@@ -673,12 +702,34 @@ describe("the banner mod's copies of CLI rules", () => {
       "",
       42,
       [],
-      { ratedTimestamps: "bad", consecutiveIgnored: -3, backoffUntil: Number.NaN, lastRateTipAt: Number.POSITIVE_INFINITY, sessions: [] },
+      {
+        ratedTimestamps: "bad",
+        consecutiveIgnored: -3,
+        backoffUntil: Number.NaN,
+        lastRateTipAt: Number.POSITIVE_INFINITY,
+        lastRateTipDay: "bad-day",
+        rateTipWindowDay: "2026-06-15",
+        rateTipWindowHour: 8,
+        sessions: [],
+      },
+      {
+        ratedTimestamps: [],
+        consecutiveIgnored: 0,
+        backoffUntil: 0,
+        lastRateTipAt: 0,
+        lastRateTipDay: "2026-06-15",
+        rateTipWindowDay: "bad",
+        rateTipWindowHour: 13,
+        sessions: {},
+      },
       {
         ratedTimestamps: [null, -5, 0, Number.NaN, Number.POSITIVE_INFINITY, "100", now - 10.7, now - 50.2],
         consecutiveIgnored: 2.9,
         backoffUntil: 1000.8,
         lastRateTipAt: 2000.4,
+        lastRateTipDay: "2026-06-14",
+        rateTipWindowDay: "2026-06-15",
+        rateTipWindowHour: 14,
         sessions: {
           "": { nudgedAt: now, ratedAt: 0, grade: "" },
           badNull: null,
@@ -689,6 +740,19 @@ describe("the banner mod's copies of CLI rules", () => {
         },
       },
       { ratedTimestamps: [...oversizedTimestamps].reverse(), consecutiveIgnored: 1, backoffUntil: 0, lastRateTipAt: 0, sessions: {} },
+      { ratedTimestamps: [], consecutiveIgnored: 0, backoffUntil: 0, lastRateTipAt: now - 30_000, sessions: {} },
+      {
+        ratedTimestamps: [],
+        consecutiveIgnored: 0,
+        backoffUntil: 0,
+        lastRateTipAt: now,
+        lastRateTipDay: "2026-06-16",
+        rateTipShownDays: ["bad", "2026-06-15", "2026-06-16", "2026-06-15"],
+        rateTipWindowDay: "2026-06-16",
+        rateTipWindowHour: 10,
+        rateTipWindows: [null, { day: "bad", hour: 13 }, { day: "2026-06-15", hour: 13 }, { day: "2026-06-16", hour: 8 }],
+        sessions: {},
+      },
     ];
     for (const raw of malformedStates) {
       assert.deepEqual(
@@ -843,28 +907,74 @@ describe("the banner mod's copies of CLI rules", () => {
       cliFeedback.applyActiveFeedbackNudge("corrupt", { sessionId: "s1", now, cooldownMinutes: 60 }),
     );
 
-    const tipped = cliFeedback.applyRateTipShown(historyState, { now });
-    assert.deepEqual(modFeedback.applyRateTipShown(historyState, { now }), tipped);
-    assert.deepEqual(modFeedback.applyRateTipShown("corrupt", { now }), cliFeedback.applyRateTipShown("corrupt", { now }));
+    const day1 = "2026-06-15";
+    const day2 = "2026-06-16";
+    const onSettings = { enabled: true, cooldownMinutes: 60 };
+    const offSettings = { enabled: false, cooldownMinutes: 60 };
+
+    const tipBaseState = { ...historyState, lastRateTipAt: 0 };
+    const assigned1 = cliFeedback.assignDailyRateTipWindow(tipBaseState, { localDay: day1, random: () => 0.5 });
+    assert.deepEqual(
+      modFeedback.assignDailyRateTipWindow(tipBaseState, { localDay: day1, random: () => 0.5 }),
+      assigned1,
+    );
+    assert.deepEqual(
+      modFeedback.assignDailyRateTipWindow(historyState, { localDay: day1, random: () => 0.5 }),
+      cliFeedback.assignDailyRateTipWindow(historyState, { localDay: day1, random: () => 0.5 }),
+    );
+    assert.deepEqual(
+      modFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day1, random: () => 0 }),
+      cliFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day1, random: () => 0 }),
+    );
+    assert.deepEqual(
+      modFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day2, random: () => 0 }),
+      cliFeedback.assignDailyRateTipWindow(assigned1.state, { localDay: day2, random: () => 0 }),
+    );
+    assert.deepEqual(
+      modFeedback.assignDailyRateTipWindow("corrupt", { localDay: day1, random: () => 0.25 }),
+      cliFeedback.assignDailyRateTipWindow("corrupt", { localDay: day1, random: () => 0.25 }),
+    );
+    assert.deepEqual(
+      modFeedback.assignDailyRateTipWindow(historyState, { localDay: "bad-day", random: () => 0.25 }),
+      cliFeedback.assignDailyRateTipWindow(historyState, { localDay: "bad-day", random: () => 0.25 }),
+    );
+
+    const tipped = cliFeedback.applyRateTipShown(assigned1.state, { now, localDay: day1 });
+    assert.deepEqual(modFeedback.applyRateTipShown(assigned1.state, { now, localDay: day1 }), tipped);
+    assert.deepEqual(modFeedback.applyRateTipShown("corrupt", { now, localDay: day1 }), cliFeedback.applyRateTipShown("corrupt", { now, localDay: day1 }));
+
+    const nextDayAssigned = cliFeedback.assignDailyRateTipWindow(tipped, { localDay: day2, random: () => 0 }).state;
+    const bothDaysTipped = cliFeedback.applyRateTipShown(nextDayAssigned, { now: now + dayMs, localDay: day2 });
+    assert.deepEqual(
+      modFeedback.assignDailyRateTipWindow(bothDaysTipped, { localDay: day1, windowHour: 17 }),
+      cliFeedback.assignDailyRateTipWindow(bothDaysTipped, { localDay: day1, windowHour: 17 }),
+    );
+    const localTodayMs = new Date(2026, 5, 15, 10, 0, 0, 0).getTime();
+    const legacySameDay = { lastRateTipAt: localTodayMs, rateTipWindowDay: day1, rateTipWindowHour: 13 };
 
     const tipCases = [
-      ["silenced reminder", { state: null, isAutoSession: true, completedTurns: 1, env: { NEXUS_RATE_REMINDER: "0" } }, "silenced"],
-      ["silenced ratings", { state: null, isAutoSession: true, completedTurns: 1, env: { NEXUS_RATINGS: "0" } }, "silenced"],
-      ["not auto", { state: null, isAutoSession: false, completedTurns: 1 }, "not-auto"],
-      ["below min turns", { state: null, isAutoSession: true, completedTurns: 0 }, "below-min-turns"],
-      ["NaN turns", { state: null, isAutoSession: true, completedTurns: Number.NaN }, "below-min-turns"],
-      ["eligible empty", { state: null, isAutoSession: true, completedTurns: 1 }, "eligible"],
-      ["malformed state", { state: "corrupt", isAutoSession: true, completedTurns: 1 }, "eligible"],
-      ["just shown", { state: tipped, isAutoSession: true, completedTurns: 1, now }, "interval"],
-      ["mid interval", { state: tipped, isAutoSession: true, completedTurns: 1, now: now + 30 * 60_000 }, "interval"],
-      ["1ms before rollover", { state: tipped, isAutoSession: true, completedTurns: 1, now: now + 60 * 60_000 - 1 }, "interval"],
-      ["exact rollover", { state: tipped, isAutoSession: true, completedTurns: 1, now: now + 60 * 60_000 }, "eligible"],
-      ["day rollover within interval", { state: { lastRateTipAt: Date.parse("2026-06-15T23:45:00Z") }, isAutoSession: true, completedTurns: 1, now: Date.parse("2026-06-16T00:15:00Z") }, "interval"],
-      ["day rollover past interval", { state: { lastRateTipAt: Date.parse("2026-06-15T23:45:00Z") }, isAutoSession: true, completedTurns: 1, now: Date.parse("2026-06-16T00:45:00Z") }, "eligible"],
-      ["small backward clock skew", { state: { lastRateTipAt: now + 60_000 }, isAutoSession: true, completedTurns: 1, now }, "interval"],
-      ["exact 24h clock skew", { state: { lastRateTipAt: now + dayMs }, isAutoSession: true, completedTurns: 1, now }, "interval"],
-      ["huge backward clock skew self-heals", { state: { lastRateTipAt: now + dayMs + 1 }, isAutoSession: true, completedTurns: 1, now }, "eligible"],
-      ["custom sub-minute interval clamps to 1m", { state: { lastRateTipAt: now - 30_000 }, isAutoSession: true, completedTurns: 1, now, intervalMinutes: 0 }, "interval"],
+      ["disabled explicit", { settings: offSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "disabled"],
+      ["disabled omitted settings", { state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "disabled"],
+      ["disabled malformed settings", { settings: "bad", state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "disabled"],
+      ["silenced reminder", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13, env: { NEXUS_RATE_REMINDER: "0" } }, "silenced"],
+      ["silenced ratings", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13, env: { NEXUS_RATINGS: "0" } }, "silenced"],
+      ["not auto", { settings: onSettings, state: assigned1.state, isAutoSession: false, completedTurns: 1, localDay: day1, localHour: 13 }, "not-auto"],
+      ["below min turns", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 0, localDay: day1, localHour: 13 }, "below-min-turns"],
+      ["NaN turns", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: Number.NaN, localDay: day1, localHour: 13 }, "below-min-turns"],
+      ["unassigned empty state", { settings: onSettings, state: null, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "outside-window"],
+      ["malformed state", { settings: onSettings, state: "corrupt", isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "outside-window"],
+      ["before 9am", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 8 }, "outside-window"],
+      ["at 6pm", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 18 }, "outside-window"],
+      ["wrong hour same day", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 14 }, "outside-window"],
+      ["stale window day", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day2, localHour: 13 }, "outside-window"],
+      ["invalid day key", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: "bad", localHour: 13 }, "outside-window"],
+      ["eligible in assigned hour", { settings: onSettings, state: assigned1.state, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "eligible"],
+      ["already shown today", { settings: onSettings, state: tipped, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "shown-today"],
+      ["shown today blocks other hour too", { settings: onSettings, state: tipped, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 9 }, "shown-today"],
+      ["legacy same-day lastRateTipAt", { settings: onSettings, state: legacySameDay, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "shown-today"],
+      ["revisited earlier shown day", { settings: onSettings, state: bothDaysTipped, isAutoSession: true, completedTurns: 1, localDay: day1, localHour: 13 }, "shown-today"],
+      ["next day outside new window", { settings: onSettings, state: nextDayAssigned, isAutoSession: true, completedTurns: 1, localDay: day2, localHour: 13 }, "outside-window"],
+      ["next day eligible in new window", { settings: onSettings, state: nextDayAssigned, isAutoSession: true, completedTurns: 1, localDay: day2, localHour: 9 }, "eligible"],
     ];
     for (const [label, input, expectedReason] of tipCases) {
       const full = { now, ...input };
@@ -1074,7 +1184,12 @@ describe("the banner mod's Claude Code static-scanner contract", () => {
     const feedbackSource = readFileSync(FEEDBACK, "utf8");
     assert.deepEqual(findMissingFeedbackHostCapabilities(registerSource, hooksSource, feedbackSource), []);
     assert.match(registerSource, /on\(\s*['"]ui\.render['"]\s*,\s*\{\s*component:\s*['"]AbovePrompt['"]\s*\}/);
+    assert.match(registerSource, /const\s+visiblePrompt\s*=\s*await\s+resolveVisibleFeedbackPrompt\(\s*prompt\s*,/);
     assert.match(registerSource, /onAbovePromptRender\(\s*feedbackHost\(\$\)/);
+    assert.match(registerSource, /promptStatus:\s*visiblePrompt\?\.status/);
+    assert.match(registerSource, /if\s*\(\s*!visiblePrompt\s*\|\|/);
+    assert.match(registerSource, /visiblePrompt\.status\s*===\s*['"]tip['"]/);
+    assert.doesNotMatch(registerSource, /\bprompt\??\.(status|grade|message|sessionId)\b/);
     assert.match(registerSource, /handleAction\(\s*feedbackHost\(\$\)/);
     assert.match(registerSource, /on\(\s*['"]ui\.render['"]\s*,\s*\{\s*component:\s*['"]PromptHint['"]\s*\}/);
     assert.match(registerSource, /onPromptHintRender\(\s*\{\s*readHint:\s*\(\)\s*=>\s*read\(\$,\s*feedbackHint\)\s*\}/);

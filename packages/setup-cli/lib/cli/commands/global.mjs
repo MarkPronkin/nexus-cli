@@ -63,10 +63,10 @@ import {
   DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK,
   DEFAULT_FEEDBACK_MAX_TURNS,
   DEFAULT_FEEDBACK_MIN_TURNS,
-  DEFAULT_RATE_TIP_INTERVAL_MINUTES,
   FEEDBACK_MODE_SUMMARY,
   MAX_FEEDBACK_COOLDOWN_MINUTES,
   MIN_FEEDBACK_COOLDOWN_MINUTES,
+  formatRateTipWindowLabel,
 } from "../../ratings/feedback-mode.mjs";
 import { runHarnessesCommand } from "./harnesses.mjs";
 import { runGlobalModelListCommand } from "./model.mjs";
@@ -567,8 +567,8 @@ export function printHelp(topic = "") {
       "Off by default. Manual /rate always works even while feedback mode is off.",
       "",
       cmdBlock("Commands", [
-        ["on", "Enable 1-keystroke /rate surveys in Claude Code."],
-        ["off", "Disable active rating surveys immediately."],
+        ["on", "Enable 1-keystroke /rate surveys and daily /rate tips in Claude Code."],
+        ["off", "Disable rating surveys and daily /rate tips immediately."],
         ["status", "Show current feedback mode state and window activity (default)."],
       ]),
       "",
@@ -582,7 +582,7 @@ export function printHelp(topic = "") {
         ["Random turns", `Prompts every ${DEFAULT_FEEDBACK_MIN_TURNS}-${DEFAULT_FEEDBACK_MAX_TURNS} random completed turns on Nexus Auto sessions (1: Good, 2: Bad, 0: Dismiss).`],
         ["Hourly cap", `No cooldown between prompts until you answer ${DEFAULT_FEEDBACK_ANSWERS_PER_WINDOW} within --cooldown minutes (default ${DEFAULT_FEEDBACK_COOLDOWN_MINUTES}); no daily cap.`],
         ["Ignore backoff", `After ${DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK} ignored surveys in a row, pauses surveys for --cooldown minutes (resets immediately on /rate).`],
-        ["Hourly /rate tip", `All Nexus Auto sessions also show a dismiss-only /rate good|bad tip every ${DEFAULT_RATE_TIP_INTERVAL_MINUTES} minutes (silence with NEXUS_RATE_REMINDER=0).`],
+        ["Daily /rate tip", `While feedback mode is on, Nexus Auto sessions also show a dismiss-only /rate good|bad tip at most once per day during a random 1-hour window (${formatRateTipWindowLabel()} local time; silence with NEXUS_RATE_REMINDER=0).`],
       ]),
       "",
       cmdBlock("Environment", [

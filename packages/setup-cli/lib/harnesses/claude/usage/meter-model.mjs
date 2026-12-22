@@ -5,7 +5,7 @@
  * `nexus claude usage`, so the live figures and the snapshot cannot disagree.
  */
 
-import { dropTrailingQualifier, providerListPricing, splitCloudCopy, splitCloudLabel } from "../../../demo/list-pricing.mjs";
+import { canonicalGoogleModelId, dropTrailingQualifier, isOpenAiPricedModelId, providerListLabel, providerListPricing, splitCloudCopy, splitCloudLabel } from "../../../demo/list-pricing.mjs";
 import { fireworksModelSlug } from "../../../fireworks/model-id.mjs";
 import { sanitize } from "../../../ui/sanitize.mjs";
 import { computeClaudeUsageCost, numberValue } from "./pricing.mjs";
@@ -143,13 +143,13 @@ export class ModelIndex {
    * logs) share one footer row and colour.
    */
   bucket(model, priced) {
-    if (!priced.priced) {
-      return this.bucketOf.get(model) ?? model;
-    }
-    if (!this.bucketOf.has(model)) {
-      this.bucketOf.set(model, priced.label);
-    }
-    return this.bucketOf.get(model);
+    if (this.bucketOf.has(model)) return this.bucketOf.get(model);
+    if (priced.priced) { this.bucketOf.set(model, priced.label); return priced.label; }
+    try {
+      const provider = isOpenAiPricedModelId(model) ? "openai" : canonicalGoogleModelId(model) ? "google" : null;
+      const label = provider ? providerListLabel({ provider, modelId: model }) : null;
+      return label != null ? labelFor(model, { rates: { label } }) : model;
+    } catch { return model; }
   }
 }
 

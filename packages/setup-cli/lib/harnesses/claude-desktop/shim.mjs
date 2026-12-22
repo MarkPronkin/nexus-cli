@@ -226,6 +226,9 @@ export function createLineupLoader({ modelsCachePath, catalogDir, fallback }) {
       }
       const entries = Array.isArray(serverless?.entries) ? serverless.entries
         : Array.isArray(serverless?.snapshot?.entries) ? serverless.snapshot.entries : [];
+      const accountModelIds = Array.isArray(serverless?.snapshot?.accountModelIds)
+        ? serverless.snapshot.accountModelIds
+        : Array.isArray(serverless?.accountModelIds) ? serverless.accountModelIds : [];
       // What the catalog actually lists, before `auto` is added below: saved
       // customs are compared with this, so no catalog keeps them all listed.
       const servedEntries = [...entries];
@@ -239,7 +242,15 @@ export function createLineupLoader({ modelsCachePath, catalogDir, fallback }) {
       // Custom models (on --model …) aren't in the lineup: merge their routes
       // into the live map so requests work between poller ticks too. The store
       // is durable (off-safe): manual-models.json.
-      lineup.customs = custom.filter((m) => isCustomModelOffered(m, servedEntries));
+      const cacheKey = typeof serverless?.keyFingerprint === "string" ? serverless.keyFingerprint : "";
+      const catalogLoaded = servedEntries.length > 0 || accountModelIds.length > 0;
+      lineup.customs = custom.filter((m) => isCustomModelOffered(
+        m,
+        servedEntries,
+        // Another account's cache (a `model list --refresh` with another key) never vouches for it.
+        cacheKey && m?.accountKey === cacheKey ? accountModelIds : [],
+        catalogLoaded,
+      ));
       for (const m of custom) {
         if (lineup.customs.includes(m) && !lineup.models.some((e) => e.name === m.name)) {
           lineup.models.push({ name: m.name, labelOverride: m.label, anthropicFamilyTier: m.tier, isFamilyDefault: false });

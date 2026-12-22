@@ -9,16 +9,22 @@ import process from "node:process";
 import { afterEach, describe, it } from "node:test";
 
 import {
+  addCodexSelectedModel,
   buildCodexOpenaiCatalogEntry,
+  CODEX_GPT_FIREWORKS_BILLED_NOTE,
+  hasStaleCodexBundledMetadata,
+  isCodexFireworksPickerRow,
   isCodexOpenaiModelSlug,
   missingCodexSignInRows,
   withCodexConstantFields,
   withCodexSignInRows,
 } from "../../../lib/harnesses/codex/catalog.mjs";
+import { codexPlanCoverageOf, readCodexPlanCoverage } from "../../../lib/harnesses/codex/plan-coverage.mjs";
 import codexProfile from "../../../lib/harnesses/codex/index.mjs";
 import {
   CODEX_PROBE_SKIPPED_NOTE,
   cachedCodexStockModels,
+  cachedCodexStockVersion,
   chatgptAppCodexCommand,
   chatgptAppCodexCommands,
   codexDesktopApps,
@@ -31,6 +37,7 @@ import {
   readStockCatalog,
   refreshCodexStockModels,
   setCodexStockModelsForTests,
+  writeBundledCodexStockCache,
 } from "../../../lib/harnesses/codex/stock-models.mjs";
 import { scopedCacheFilePath } from "../../../lib/fireworks/serverless-catalog-cache.mjs";
 import {
@@ -259,6 +266,211 @@ describe("stock Codex catalog", () => {
         `${row.slug} keeps Codex's Extra high tier without a stock row`,
       );
     }
+  });
+
+  describe("plan coverage", () => {
+    const coverage = (slugs, clientVersion = "9.2.0") => ({ slugs: new Set(slugs), clientVersion });
+
+    it("labels only GPT rows the sign-in doesn't serve, keeping stock text elsewhere", () => {
+      const rows = parseCodexCatalogModels(DEBUG_MODELS);
+      setCodexStockModelsForTests(rows, "9.2.0");
+      try {
+        const stockSol = rows.find((row) => row.slug === "gpt-9-sol");
+        const stockAstra = rows.find((row) => row.slug === "gpt-9-astra");
+        const signedIn = coverage(["gpt-9-sol"]);
+        const built = withCodexSignInRows([], [], signedIn);
+        const sol = built.find((row) => row.slug === "gpt-9-sol");
+        const astra = built.find((row) => row.slug === "gpt-9-astra");
+        assert.equal(sol.description, stockSol.description);
+        assert.equal(astra.description, `${CODEX_GPT_FIREWORKS_BILLED_NOTE} ${stockAstra.description}`);
+        assert.deepEqual(withCodexSignInRows(built, built, signedIn), built, "a re-on doesn't stack the note");
+        assert.equal(hasStaleCodexBundledMetadata(built, signedIn), false, "no upgrade re-on loop");
+        assert.equal(hasStaleCodexBundledMetadata(built, coverage(["gpt-9-sol", "gpt-9-astra"])), true);
+
+        const unknown = withCodexSignInRows([], [], null);
+        assert.ok(unknown.every((row) => !row.description.includes("Fireworks")), "no list, stock text");
+        const olderFetch = withCodexSignInRows([], [], coverage(["gpt-9-sol"], "9.1.0"));
+        assert.equal(olderFetch.find((row) => row.slug === "gpt-9-astra").description, stockAstra.description,
+          "a list fetched by an older Codex may just predate the model");
+      } finally {
+        setCodexStockModelsForTests(null);
+      }
+    });
+
+    it("labels an uncovered fallback row and still knows it as a sign-in row", () => {
+      setCodexStockModelsForTests(null);
+      const [fallback] = withCodexSignInRows([]);
+      assert.match(fallback.description, /paid by your Codex sign-in/);
+      assert.equal(codexPlanCoverageOf(fallback.slug, coverage([]), ""), "unknown", "no bundled version, no claim");
+
+      // A bundled list with no GPT rows still has a version, so fallback rows can be uncovered.
+      setCodexStockModelsForTests([nativeRow("o-example", 1)], "9.2.0");
+      try {
+        const built = withCodexSignInRows([], [], coverage([]));
+        const [labelled] = built;
+        assert.equal(labelled.slug, fallback.slug);
+        assert.equal(labelled.description, CODEX_GPT_FIREWORKS_BILLED_NOTE);
+        assert.deepEqual(withCodexSignInRows(built, built, coverage([])), built, "a re-on keeps the rows");
+        const legacy = { ...labelled };
+        delete legacy.nexus_bundled_default_reasoning_level;
+        assert.equal(isCodexFireworksPickerRow(legacy), false);
+        const [covered] = withCodexSignInRows([], [], coverage([fallback.slug]));
+        assert.match(covered.description, /paid by your Codex sign-in/);
+
+        assert.equal(hasStaleCodexBundledMetadata(built, coverage([])), false, "no upgrade re-on loop");
+        assert.equal(hasStaleCodexBundledMetadata(built, coverage([fallback.slug])), true, "a stale note is cleared");
+        const unlabelled = withCodexSignInRows([], [], null);
+        assert.equal(hasStaleCodexBundledMetadata(unlabelled, coverage([])), true, "a missing note is added");
+        assert.equal(hasStaleCodexBundledMetadata(unlabelled, null), false);
+      } finally {
+        setCodexStockModelsForTests(null);
+      }
+    });
+
+    it("labels a selected fallback GPT row outside the bundled list", () => {
+      setCodexStockModelsForTests(parseCodexCatalogModels(DEBUG_MODELS), "9.2.0");
+      try {
+        const slug = "gpt-6-astra";
+        assert.ok(isCodexOpenaiModelSlug(slug) && !withCodexSignInRows([]).some((row) => row.slug === slug));
+        const [selected] = addCodexSelectedModel([], null, slug, coverage(["gpt-9-sol"]));
+        assert.equal(selected.description, CODEX_GPT_FIREWORKS_BILLED_NOTE);
+        const [plain] = addCodexSelectedModel([], null, slug, coverage([slug]));
+        assert.match(plain.description, /paid by your Codex sign-in/);
+
+        const signedIn = coverage(["gpt-9-sol"]);
+        const before = withCodexSignInRows(addCodexSelectedModel(withCodexSignInRows([], [], signedIn), null, slug, signedIn), [], signedIn);
+        assert.equal(hasStaleCodexBundledMetadata(before, signedIn), false);
+        const gained = coverage(["gpt-9-sol", slug]);
+        assert.equal(hasStaleCodexBundledMetadata(before, gained), true, "the plan gained the selected model");
+        const after = withCodexSignInRows(before, before, gained);
+        assert.match(after.find((row) => row.slug === slug).description, /paid by your Codex sign-in/);
+        assert.equal(hasStaleCodexBundledMetadata(after, gained), false);
+      } finally {
+        setCodexStockModelsForTests(null);
+      }
+    });
+
+    it("drops a stock row's note once the stock cache is lost", () => {
+      const rows = parseCodexCatalogModels(DEBUG_MODELS);
+      const signedIn = coverage(["gpt-9-sol"]);
+      setCodexStockModelsForTests(rows, "9.2.0");
+      let built;
+      try {
+        built = withCodexSignInRows([], [], signedIn);
+      } finally {
+        setCodexStockModelsForTests(null);
+      }
+      const stockAstra = rows.find((row) => row.slug === "gpt-9-astra");
+      assert.equal(built.find((row) => row.slug === "gpt-9-astra").description, `${CODEX_GPT_FIREWORKS_BILLED_NOTE} ${stockAstra.description}`);
+      assert.equal(hasStaleCodexBundledMetadata(built, signedIn), true, "coverage is unknown without the bundled version");
+      const rebuilt = withCodexSignInRows(built, built, signedIn);
+      assert.equal(rebuilt.find((row) => row.slug === "gpt-9-astra").description, stockAstra.description);
+      assert.equal(hasStaleCodexBundledMetadata(rebuilt, signedIn), false);
+    });
+
+    it("keeps the bundled list's Codex version in the cache", async () => {
+      await withTempHome("codex-stock-version-cache-", async (home) => {
+        const saved = { HOME: process.env.HOME, cacheDir: process.env.NEXUS_CACHE_DIR };
+        process.env.HOME = home;
+        process.env.NEXUS_CACHE_DIR = path.join(home, "cache");
+        try {
+          const rows = parseCodexCatalogModels(DEBUG_MODELS);
+          writeBundledCodexStockCache(rows, "9.2.0");
+          setCodexStockModelsForTests(undefined);
+          assert.equal(cachedCodexStockModels().length, rows.length);
+          assert.equal(cachedCodexStockVersion(), "9.2.0");
+          writeBundledCodexStockCache(rows);
+          setCodexStockModelsForTests(undefined);
+          assert.equal(cachedCodexStockVersion(), "", "an unread version stays unknown");
+        } finally {
+          setCodexStockModelsForTests(null);
+          for (const [key, value] of [["HOME", saved.HOME], ["NEXUS_CACHE_DIR", saved.cacheDir]]) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+          }
+        }
+      });
+    });
+
+    it("says why there is no note when Codex's account list is unusable, with NEXUS_DEBUG=1", async () => {
+      await withTempHome("nexus-plan-coverage-debug-", async (home) => {
+        const dir = path.join(home, ".codex");
+        await mkdir(dir, { recursive: true });
+        const lines = [];
+        const write = process.stderr.write;
+        const savedDebug = process.env.NEXUS_DEBUG;
+        process.env.NEXUS_DEBUG = "1";
+        process.stderr.write = (chunk) => {
+          lines.push(String(chunk));
+          return true;
+        };
+        try {
+          assert.equal(readCodexPlanCoverage(dir), null);
+          assert.deepEqual(lines, [], "a missing file is the normal no-sign-in case");
+          await writeFile(path.join(dir, "models_cache.json"), "{not json");
+          assert.equal(readCodexPlanCoverage(dir), null);
+          await writeFile(path.join(dir, "models_cache.json"), JSON.stringify({ models: [] }));
+          assert.equal(readCodexPlanCoverage(dir), null);
+        } finally {
+          process.stderr.write = write;
+          if (savedDebug === undefined) delete process.env.NEXUS_DEBUG;
+          else process.env.NEXUS_DEBUG = savedDebug;
+        }
+        assert.equal(lines.length, 2);
+        assert.match(lines[0], /models_cache\.json is not valid JSON/);
+        assert.match(lines[1], /models_cache\.json lists no models/);
+      });
+    });
+
+    it("caps the version text it scans", () => {
+      assert.equal(codexVersionCore(`${"1".repeat(100_000)} 9.2.0`), "");
+      assert.equal(codexVersionCore("codex-cli 9.2.0"), "9.2.0");
+    });
+
+    it("reads Codex's account list and degrades to unknown on anything unusable", async () => {
+      await withTempHome("nexus-plan-coverage-", async (home) => {
+        const dir = path.join(home, ".codex");
+        await mkdir(dir, { recursive: true });
+        assert.equal(readCodexPlanCoverage(dir), null, "no file");
+        await writeFile(path.join(dir, "models_cache.json"), "{not json");
+        assert.equal(readCodexPlanCoverage(dir), null, "bad JSON");
+        await writeFile(path.join(dir, "models_cache.json"), JSON.stringify({ client_version: "9.2.0", models: [] }));
+        assert.equal(readCodexPlanCoverage(dir), null, "empty list");
+        await writeFile(path.join(dir, "models_cache.json"), JSON.stringify({
+          client_version: "9.2.0-alpha.1", models: [{ slug: "gpt-9-sol" }, { slug: "gpt-hidden", visibility: "hide" }, {}],
+        }));
+        const read = readCodexPlanCoverage(dir);
+        assert.deepEqual([...read.slugs], ["gpt-9-sol", "gpt-hidden"]);
+        assert.equal(read.clientVersion, "9.2.0-alpha.1");
+        assert.equal(codexPlanCoverageOf("gpt-9-astra", read, "9.2.0-alpha.1"), "uncovered");
+        assert.equal(codexPlanCoverageOf("gpt-9-astra", read, "9.1.0"), "uncovered");
+        assert.equal(codexPlanCoverageOf("gpt-9-astra", read, "codex-cli 9.2.0"), "unknown", "another build of 9.2.0");
+        assert.equal(codexPlanCoverageOf("gpt-9-astra", { ...read, clientVersion: "9.2.0" }, "9.2.0-alpha.2"), "unknown");
+        assert.equal(codexPlanCoverageOf("gpt-9-sol", read, "9.3.0"), "covered");
+        assert.equal(codexPlanCoverageOf("gpt-9-astra", read, "9.3.0"), "unknown");
+      });
+    });
+
+    it("reads Codex's account list only as a small regular file", { skip: process.platform === "win32" }, async () => {
+      await withTempHome("nexus-plan-coverage-file-", async (home) => {
+        const dir = path.join(home, ".codex");
+        const file = path.join(dir, "models_cache.json");
+        await mkdir(dir, { recursive: true });
+        const list = JSON.stringify({ client_version: "9.2.0", models: [{ slug: "gpt-9-sol" }] });
+        const elsewhere = path.join(home, "elsewhere.json");
+        await writeFile(elsewhere, list);
+        await symlink(elsewhere, file);
+        assert.equal(readCodexPlanCoverage(dir), null, "a symlink isn't followed");
+        await rm(file);
+        execFileSync("mkfifo", [file]);
+        assert.equal(readCodexPlanCoverage(dir), null, "a FIFO doesn't block");
+        await rm(file);
+        await writeFile(file, " ".repeat(8 * 1024 * 1024 + 1));
+        assert.equal(readCodexPlanCoverage(dir), null, "an oversized file isn't read");
+        await writeFile(file, list);
+        assert.deepEqual([...readCodexPlanCoverage(dir).slugs], ["gpt-9-sol"]);
+      });
+    });
   });
 
   it("adopts the first bundled default without losing a customized fallback effort", () => {
@@ -1206,7 +1418,8 @@ exec /bin/sleep 15
       assert.deepEqual(await readStockCatalog({ resolverOptions, version, run }), models);
       assert.equal(await installedCodexVersion({ env: {}, command: launcher, resolverOptions, version }), "0.171.0");
       assert.deepEqual(run.mock.calls.map(({ arguments: args }) => args[2]), [installed]);
-      assert.deepEqual(version.mock.calls.map(({ arguments: args }) => args[0]), [installed]);
+      assert.deepEqual(version.mock.calls.map(({ arguments: args }) => args[0]), [installed, installed],
+        "the probe records its version, then the version check asks again");
     });
   });
 });

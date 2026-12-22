@@ -21,6 +21,7 @@ import {
   canonicalOpenAiModelId,
   dropTrailingQualifier,
   isOpenAiPricedModelId,
+  providerListLabel,
   providerListPricing,
 } from "../../lib/demo/list-pricing.mjs";
 
@@ -838,6 +839,67 @@ describe("label bounds", () => {
       const copy = providerListPricing({ provider: "anthropic", modelId: "claude-opus-5-5-bedrock" });
       assert.equal(copy.label, "claude-opus-5-5 (Bedrock)");
       assert.equal(providerListPricing({ provider: "anthropic", modelId: "claude-opus-5-5" }).label, "");
+    } finally {
+      clearListPriceCache();
+    }
+  });
+});
+
+describe("providerListLabel", () => {
+  it("matches providerListPricing labels across OpenAI aliases, cloud copies, and long-tier fallback", () => {
+    setListPriceCacheRates({
+      openai: {
+        "example-long-override": {
+          label: "Example Short",
+          input: { valueOf: 1, toString: 1 },
+          output: 10,
+          source: "https://models.dev",
+          long: { label: "Example Long", input: 4, output: 20, threshold: "200000" },
+        },
+        "example-short-only": {
+          label: "Example Short Only",
+          input: 2,
+          output: 10,
+          source: "https://models.dev",
+          long: { unpriced: true, threshold: 200_000 },
+        },
+        "example-all-damaged": {
+          label: "Example Damaged",
+          input: Number.NaN,
+          output: 10,
+          long: { unpriced: true, threshold: 200_000 },
+        },
+        "example-non-object": "corrupt",
+      },
+    });
+    try {
+      assert.equal(
+        providerListLabel({ provider: "openai", modelId: "openai/gpt-6-bedrock" }),
+        providerListPricing({ provider: "openai", modelId: "openai/gpt-6-bedrock" }).label,
+      );
+      assert.equal(
+        providerListLabel({ provider: "openai", modelId: "example-long-override" }),
+        "Example Long",
+      );
+      assert.equal(
+        providerListLabel({ provider: "openai", modelId: "example-long-override-bedrock" }),
+        providerListPricing({
+          provider: "openai",
+          modelId: "example-long-override-bedrock",
+          inputTokens: 250_000,
+        }).label,
+      );
+      assert.equal(
+        providerListLabel({ provider: "openai", modelId: "example-short-only" }),
+        providerListPricing({
+          provider: "openai",
+          modelId: "example-short-only",
+          inputTokens: 1_000,
+        }).label,
+      );
+      assert.equal(providerListLabel({ provider: "openai", modelId: "example-all-damaged" }), null);
+      assert.equal(providerListLabel({ provider: "openai", modelId: "example-non-object" }), null);
+      assert.equal(providerListLabel({ provider: "openai", modelId: "unknown-openai-model" }), null);
     } finally {
       clearListPriceCache();
     }

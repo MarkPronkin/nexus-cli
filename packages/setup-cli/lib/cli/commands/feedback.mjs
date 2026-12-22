@@ -5,8 +5,8 @@ import {
   DEFAULT_FEEDBACK_IGNORE_BACKOFF_STREAK,
   DEFAULT_FEEDBACK_MAX_TURNS,
   DEFAULT_FEEDBACK_MIN_TURNS,
-  DEFAULT_RATE_TIP_INTERVAL_MINUTES,
   FEEDBACK_MODE_SUMMARY,
+  formatRateTipWindowLabel,
   summarizeFeedbackActivity,
 } from "../../ratings/feedback-mode.mjs";
 import { readFeedbackState } from "../../ratings/feedback-store.mjs";
@@ -35,7 +35,8 @@ function buildFeedbackPayload(activity) {
       maxTurns: activity.maxTurns,
       answersPerWindow: activity.answersPerWindow,
       ignoreBackoffStreak: activity.ignoreBackoffStreak,
-      rateTipIntervalMinutes: activity.rateTipIntervalMinutes,
+      rateTipWindowStartHour: activity.rateTipWindowStartHour,
+      rateTipWindowEndHour: activity.rateTipWindowEndHour,
     },
     window: {
       answered: activity.answeredInWindow,
@@ -43,12 +44,13 @@ function buildFeedbackPayload(activity) {
       backoffActive: activity.backoffActive,
       backoffRemainingMs: activity.backoffRemainingMs,
       cooldownRemainingMs: activity.cooldownRemainingMs,
-      rateTipRemainingMs: activity.rateTipRemainingMs,
+      rateTipShownToday: activity.rateTipShownToday,
+      ...(activity.rateTipWindowHour !== null ? { rateTipWindowHour: activity.rateTipWindowHour } : {}),
     },
   };
 }
 
-function printFeedbackStatus(activity) {
+function printFeedbackStatus(activity, { ratingsDisabledByEnv = false } = {}) {
   console.log("Nexus Feedback Mode");
   console.log(`  ${FEEDBACK_MODE_SUMMARY}`);
   console.log("");
@@ -64,7 +66,7 @@ function printFeedbackStatus(activity) {
     `  Cadence:          every ${activity.minTurns}-${activity.maxTurns} random Auto turns, no gap until ${activity.answersPerWindow} answered per ${formatCooldownLabel(activity.effectiveCooldownMinutes)}, pauses after ${activity.ignoreBackoffStreak} ignored`,
   );
   console.log(
-    `  Hourly /rate tip: dismiss-only /rate good|bad tip every ${formatCooldownLabel(activity.rateTipIntervalMinutes)} on all Nexus Auto sessions`,
+    `  Daily /rate tip:  dismiss-only /rate good|bad tip at most once/day during a random 1h window (${formatRateTipWindowLabel(activity.rateTipWindowStartHour, activity.rateTipWindowEndHour)} local) while feedback mode is on`,
   );
   if (activity.enabled) {
     const windowParts = [`${activity.answeredInWindow}/${activity.answersPerWindow} answered in current window`];
@@ -72,6 +74,14 @@ function printFeedbackStatus(activity) {
       windowParts.push(`paused ${formatRemainingMinutes(activity.backoffRemainingMs)} after ${activity.ignoreBackoffStreak} ignored (resets on next /rate)`);
     } else if (activity.cooldownRemainingMs > 0) {
       windowParts.push(`cooldown ${formatRemainingMinutes(activity.cooldownRemainingMs)} remaining`);
+    }
+    if (activity.rateTipWindowHour !== null) {
+      const tipWindow = formatRateTipWindowLabel(activity.rateTipWindowHour, activity.rateTipWindowHour + 1);
+      windowParts.push(activity.rateTipShownToday ? `rate tip window ${tipWindow} (shown today)` : `rate tip window ${tipWindow}`);
+    } else if (activity.rateTipShownToday) {
+      windowParts.push("rate tip shown today");
+    } else {
+      windowParts.push("rate tip window not yet assigned");
     }
     console.log(`  Activity:         ${windowParts.join(", ")}`);
   }
@@ -82,7 +92,11 @@ function printFeedbackStatus(activity) {
   } else {
     console.log(`  Turn on:          ${accent("nexus feedback on")}`);
     console.log(`  Custom cooldown:  ${accent("nexus feedback on --cooldown <minutes>")}`);
-    console.log("  Manual /rate always works even while feedback mode is off.");
+    console.log(
+      ratingsDisabledByEnv
+        ? "  Manual /rate is disabled while NEXUS_RATINGS=0."
+        : "  Manual /rate always works even while feedback mode is off.",
+    );
   }
 }
 
@@ -91,6 +105,7 @@ export async function runFeedbackCommand(ctx, subcommand = "", { env = process.e
   if (!home) {
     throw new Error("HOME is not set; pass --home or set HOME");
   }
+  const ratingsDisabledByEnv = env?.NEXUS_RATINGS === "0";
 
   const wantsCooldown = Boolean(ctx.cooldownFromFlag);
   if (wantsCooldown && (subcommand === "off" || subcommand === "status")) {
@@ -149,7 +164,11 @@ export async function runFeedbackCommand(ctx, subcommand = "", { env = process.e
       return;
     }
     printSuccess(wasOn ? "Feedback mode disabled." : "Feedback mode is already off.");
-    console.log(`  Active rating surveys are off. All Nexus Auto sessions still show a dismiss-only /rate tip every ${formatCooldownLabel(DEFAULT_RATE_TIP_INTERVAL_MINUTES)} unless NEXUS_RATE_REMINDER=0.`);
+    console.log(
+      ratingsDisabledByEnv
+        ? "  Rating surveys and daily /rate tips are off. Manual /rate is disabled while NEXUS_RATINGS=0."
+        : "  Rating surveys and daily /rate tips are off. Manual /rate still works anytime.",
+    );
     printNote("Saved to ~/.nexus/config.json");
     return;
   }
@@ -191,5 +210,5 @@ export async function runFeedbackCommand(ctx, subcommand = "", { env = process.e
     console.log(JSON.stringify(buildFeedbackPayload(activity), null, 2));
     return;
   }
-  printFeedbackStatus(activity);
+  printFeedbackStatus(activity, { ratingsDisabledByEnv });
 }

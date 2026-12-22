@@ -14,6 +14,7 @@
  * COST IS NOT COMPUTED HERE — see `meter-model.mjs`.
  */
 
+import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -41,6 +42,7 @@ import {
   agentPaneWorthShowing,
   renderAgentPane,
   renderBadges,
+  renderCorrectedTurnRow,
   renderCreditNotice,
   renderFooter,
   renderTurnRow,
@@ -71,6 +73,10 @@ import { attributedModel, isSyntheticModel, proUltrafastPinModel, transcriptRequ
 
 /** Default footer keys; callers that offer more nav pass their own. */
 const DEFAULT_KEY_HINT = "← agents · q quit";
+const MAX_CALL_ID_LEN = 256;
+// Hash oversized IDs so long shared IDs deduplicate without retaining unbounded keys.
+const safeCallId = (v) => (typeof v !== "string" || !v ? ""
+  : v.length <= MAX_CALL_ID_LEN ? `id:${v}` : `sha256:${createHash("sha256").update(v).digest("hex")}`);
 
 // ── dashboard ────────────────────────────────────────────────────────────────
 
@@ -179,14 +185,16 @@ class Dashboard {
     // tracking it as a model only buys a phantom footer row, a palette colour
     // and a spurious "unpriced (excluded)" entry.
     if (isSyntheticModel(served)) return;
-    const hasUsage = Boolean(msg.usage);
-    const request = this.cur.requestFor(msg.id, transcriptRequestedModel(rec.requestedModel), hasUsage || this.seen.has(msg.id));
-    if (!hasUsage && !(request && this.seen.has(msg.id))) return;
-    const u = msg.usage ?? {};
+    const callId = safeCallId(msg.id) || safeCallId(rec.requestId) || safeCallId(rec.uuid);
+    const rawUsage = rec.usage || msg.usage;
+    const hasUsage = Boolean(rawUsage);
+    const request = this.cur.requestFor(callId, transcriptRequestedModel(rec.requestedModel), hasUsage || this.seen.has(callId));
+    if (!hasUsage && !(request && this.seen.has(callId))) return;
+    const u = rawUsage ?? {};
 
     // Split blocks share a message ID; without one, scope the usage signature
     // to the turn so identical calls in different turns don't collide.
-    const key = msg.id
+    const key = callId
       || `t${this.cur.no}:${[
         u.input_tokens,
         u.cache_read_input_tokens,
@@ -644,9 +652,8 @@ export async function runUsageMeter({
         }
       }
       if (usePlain) {
-        const correctedPrefix = "(corrected) ";
         for (const t of corrections) {
-          stream.write(`${correctedPrefix}${db.turnRow(t, Math.max(1, Dashboard.plainWidth(stream) - correctedPrefix.length))}\n`);
+          stream.write(`${renderCorrectedTurnRow(t, { width: Dashboard.plainWidth(stream), tick: db.tick, colorOf: db.colorOf })}\n`);
         }
         for (const t of db.turns.slice(shown)) {
           // `finished`, not `done`: the newest turn is settled but not yet
