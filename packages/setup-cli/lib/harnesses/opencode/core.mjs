@@ -32,7 +32,7 @@ import {
   shortFireworksModelRef,
   FIREWORKS_OPENAI_BASE_URL,
 } from "../../fireworks/model-id.mjs";
-import { hasModelReasoningLevels } from "../../fireworks/reasoning.mjs";
+import { hasModelReasoningLevels, reasoningConfigFor } from "../../fireworks/reasoning.mjs";
 import { resolveManagedDisplayName } from "../../fireworks/model-display.mjs";
 import { planModelList } from "../../harness/catalog-refresh.mjs";
 import { resolveFireworksCatalog } from "../../fireworks/model-specs.mjs";
@@ -632,15 +632,48 @@ function opencodeRowSlug(modelId) {
     : "";
 }
 
+/** Reasoning-table ladder for a picker key or model ref, if the table lists it. */
+function opencodeReasoningLadder(modelId) {
+  if (typeof modelId !== "string") return undefined;
+  const ref = withoutOpencodeFireworksPrefix(modelId);
+  if (!ref) return undefined;
+  const candidates = [ref];
+  if (!ref.includes("/")) candidates.push(`accounts/fireworks/models/${ref}`);
+  candidates.push(fullFireworksResourceId(ref));
+  for (const candidate of new Set(candidates)) {
+    if (hasModelReasoningLevels(candidate)) {
+      return reasoningConfigFor(candidate).levels;
+    }
+  }
+  return undefined;
+}
+
+/** OpenCode's built-in openai-compatible effort ladder. */
+const GENERIC_OPENCODE_EFFORTS = Object.freeze(["low", "medium", "high"]);
+
+/**
+ * Explicit `variants` map for a model whose reasoning-table ladder differs
+ * from OpenCode's built-in low/medium/high (e.g. `max`, or Auto's `xhigh`).
+ * Rows with the generic ladder stay flag-only, so OpenCode keeps building
+ * the same three variants it does today.
+ */
+function opencodeReasoningVariants(modelId) {
+  const levels = opencodeReasoningLadder(modelId);
+  if (!Array.isArray(levels) || levels.length === 0) return undefined;
+  const efforts = levels.map(({ effort }) => effort);
+  if (efforts.length === GENERIC_OPENCODE_EFFORTS.length
+      && efforts.every((effort, index) => effort === GENERIC_OPENCODE_EFFORTS[index])) {
+    return undefined;
+  }
+  return Object.fromEntries(efforts.map((effort) => [effort, { reasoningEffort: effort }]));
+}
+
 /** Whether a picker key names canonical Auto or a reasoning-table model. */
 function isReasoningRowKey(modelId) {
   if (opencodeAutoModelKey(modelId) === AUTO_MODEL_ID) return true;
   const slug = opencodeRowSlug(modelId);
   if (!slug || canonicalAutoModelId(slug) || isFirerouterModelPattern(modelId)) return false;
-  const ref = typeof modelId === "string" ? withoutOpencodeFireworksPrefix(modelId) : "";
-  // A table key can name a model even when the slug's suffix suggests a router.
-  const modelRef = ref.includes("/") ? ref : `accounts/fireworks/models/${ref}`;
-  return hasModelReasoningLevels(modelRef) || hasModelReasoningLevels(fullFireworksResourceId(ref));
+  return opencodeReasoningLadder(modelId) !== undefined;
 }
 
 /**
@@ -692,7 +725,9 @@ export function preservedOpencodeEffort(prior) {
 
 function markReasoning(modelId, entry, providerNpm, eligible) {
   if (!isModelObject(entry) || !eligible(modelId, entry)) return entry;
-  if (["reasoning", "reasoning_options", "variants"].some((key) => entry[key] !== undefined)) return entry;
+  if (entry.reasoning_options !== undefined || entry.variants !== undefined) return entry;
+  // A non-true reasoning flag is the user's choice (off, or malformed); keep it.
+  if (entry.reasoning !== undefined && entry.reasoning !== true) return entry;
   if (entry.provider !== undefined && !isRowProviderOverride(entry.provider)) return entry;
   // OpenCode takes the row's SDK from its own provider.npm, then the provider's
   // npm, then models.dev (openai-compatible for fireworks-ai). Other SDKs build
@@ -701,7 +736,15 @@ function markReasoning(modelId, entry, providerNpm, eligible) {
   // suffix) before comparing, or a compatible row silently never flags.
   const npm = opencodeRowSdk(entry, providerNpm);
   if (npm !== "@ai-sdk/openai-compatible") return entry;
-  return { ...entry, reasoning: true };
+  const variants = opencodeReasoningVariants(modelId);
+  // OpenCode's generic ladder for openai-compatible rows is low/medium/high;
+  // write the model's full Nexus ladder (max, Auto's xhigh) when the table
+  // lists it. An existing bare `reasoning: true` row (written by older Nexus
+  // releases) is upgraded in place to the same ladder.
+  if (entry.reasoning === true) {
+    return variants ? { ...entry, variants } : entry;
+  }
+  return { ...entry, reasoning: true, ...(variants ? { variants } : {}) };
 }
 
 /**
@@ -710,9 +753,12 @@ function markReasoning(modelId, entry, providerNpm, eligible) {
  * does), with no default effort. This covers canonical Auto and any model
  * Nexus adds that OpenCode's catalog does not list — those rows exist only
  * because Nexus wrote them, and without the flag 1.x silently drops the
- * selected effort. A row with effort controls the user set (`reasoning`,
- * `reasoning_options`, `variants`, loadable or not) stays as written: the
- * flag would change the choices OpenCode builds from them.
+ * selected effort. Models in the shared reasoning table also get their full
+ * effort ladder as `variants` (including `max` and Auto's `xhigh`) because
+ * OpenCode's generic openai-compatible ladder stops at `high`. A row with
+ * effort controls the user set (`reasoning: false`, `reasoning_options`,
+ * `variants`, loadable or not) stays as written: the flag would change the
+ * choices OpenCode builds from them.
  * @param {string} modelId
  * @param {unknown} entry
  * @param {unknown} [providerNpm] `npm` of the provider entry holding the row

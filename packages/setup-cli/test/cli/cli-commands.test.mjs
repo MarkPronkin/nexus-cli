@@ -436,6 +436,10 @@ describe("fireconnect opencode on", () => {
           limit: { context: 1_048_575, output: 131_072 },
           modalities: { input: ["text", "image"] },
           reasoning: true,
+          variants: Object.fromEntries(["low", "medium", "high", "xhigh", "max"].map((effort) => [
+            effort,
+            { reasoningEffort: effort },
+          ])),
         },
       );
     });

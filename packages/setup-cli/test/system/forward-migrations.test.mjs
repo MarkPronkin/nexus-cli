@@ -542,6 +542,10 @@ describe("runHarnessForwardMigrations", () => {
           tools: true, input: ["text", "image"], output: ["text"],
           reasoning: { supported: true, effort: ["low", "medium", "high"] },
         },
+        variants: ["low", "medium", "high", "xhigh", "max"].map((effort) => ({
+          id: effort,
+          settings: { reasoningEffort: effort },
+        })),
       });
 
       const again = await runHarnessForwardMigrations(home);
@@ -708,7 +712,14 @@ describe("runHarnessForwardMigrations", () => {
       );
       const after = await readFile(configPath, "utf8");
       const config = JSON.parse(after);
-      assert.deepEqual(config.provider["nexus-fireworks"].models.auto, { name: "Auto", reasoning: true });
+      assert.deepEqual(config.provider["nexus-fireworks"].models.auto, {
+        name: "Auto",
+        reasoning: true,
+        variants: Object.fromEntries(["low", "medium", "high", "xhigh", "max"].map((effort) => [
+          effort,
+          { reasoningEffort: effort },
+        ])),
+      });
       assert.equal(config.providers, undefined);
       const again = await runHarnessForwardMigrations(home);
       assert.equal(again.filter((n) => /OpenCode's Fireworks models/.test(n)).length, 0, again.join("\n"));
@@ -735,6 +746,11 @@ describe("runHarnessForwardMigrations", () => {
     { id: "fast", settings: { disabled: true } },
     { id: "deep", settings: { reasoningEffort: "high" } },
   ];
+  const autoVariants = Object.fromEntries(["low", "medium", "high", "xhigh", "max"].map((effort) => [
+    effort,
+    { reasoningEffort: effort },
+  ]));
+  const mirroredAutoVariants = Object.entries(autoVariants).map(([id, settings]) => ({ id, settings }));
   for (const { name, globalProvider, config } of [
     {
       name: "Fireworks",
@@ -744,7 +760,10 @@ describe("runHarnessForwardMigrations", () => {
         provider: {
           "nexus-fireworks": {
             options: { apiKey: "fw_test_key_12345" },
-            models: { auto: { name: "Auto", reasoning: true }, "example-model": { name: "Example", variants: userVariants } },
+            models: {
+              auto: { name: "Auto", reasoning: true, variants: autoVariants },
+              "example-model": { name: "Example", variants: userVariants },
+            },
           },
         },
         providers: {
@@ -756,6 +775,7 @@ describe("runHarnessForwardMigrations", () => {
                 capabilities: {
                   reasoning: { supported: true, effort: ["low", "medium", "high"] },
                 },
+                variants: mirroredAutoVariants,
               },
               "example-model": { name: "Example", variants: mirroredVariants },
             },

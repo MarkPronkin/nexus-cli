@@ -39,6 +39,13 @@ const USER_CONTROLS = {
   "empty reasoning_options": { reasoning_options: [] },
 };
 
+const effortVariants = (efforts) => Object.fromEntries(
+  efforts.map((effort) => [effort, { reasoningEffort: effort }]),
+);
+const AUTO_VARIANTS = effortVariants(["low", "medium", "high", "xhigh", "max"]);
+const MAX_VARIANTS = effortVariants(["low", "medium", "high", "max"]);
+const AUTO_ENTRY = { ...buildOpencodeModelEntry("auto"), reasoning: true, variants: AUTO_VARIANTS };
+
 async function configAt(home, initial) {
   const configPath = opencodeConfigPath(home);
   await mkdir(path.dirname(configPath), { recursive: true });
@@ -63,9 +70,9 @@ function refresh(paths, catalogModelIds = ["auto"]) {
 }
 
 describe("OpenCode Auto effort", () => {
-  it("marks Auto as a reasoning model without a default effort or variants", () => {
+  it("marks Auto as a reasoning model with its full effort ladder and no default effort", () => {
     const auto = withOpencodeReasoningEffort("auto", buildOpencodeModelEntry("auto"));
-    assert.deepEqual(auto, { ...buildOpencodeModelEntry("auto"), reasoning: true });
+    assert.deepEqual(auto, AUTO_ENTRY);
     assert.equal(auto.options?.reasoningEffort, undefined);
     assert.equal(buildOpencodeModelEntry("example-model").reasoning, undefined);
   });
@@ -78,10 +85,13 @@ describe("OpenCode Auto effort", () => {
         const paths = await configAt(home, native ? { providers: {} } : {});
         await enableOpencodeFireworks({ ...paths, apiKey: "fw_example_test_key", modelId: "auto", catalogModelIds: ["auto"] });
         const config = await readConfig(paths.configPath);
-        assert.deepEqual(autoRow(config), { ...buildOpencodeModelEntry("auto"), reasoning: true });
+        assert.deepEqual(autoRow(config), AUTO_ENTRY);
         if (native) {
           const mirror = config.providers["nexus-fireworks"].models.auto;
-          assert.equal(mirror.variants, undefined);
+          assert.deepEqual(
+            mirror.variants,
+            Object.entries(AUTO_VARIANTS).map(([id, settings]) => ({ id, settings })),
+          );
           // The v2 row carries the flag as the object OpenCode 2.x builds
           // variants from; a bare boolean there makes the model unavailable.
           assert.deepEqual(mirror.capabilities?.reasoning, { supported: true, effort: ["low", "medium", "high"] });
@@ -147,7 +157,7 @@ describe("OpenCode Auto effort", () => {
         assert.equal(await ensureAutoCatalogEntry("opencode", home), false);
         assert.equal(await migrateOpencodeReasoningEffortOnUpgrade(home), true);
         const config = await readConfig(paths.configPath);
-        assert.deepEqual(autoRow(config), { name: "Keep this name", reasoning: true });
+        assert.deepEqual(autoRow(config), { name: "Keep this name", reasoning: true, variants: AUTO_VARIANTS });
         assert.equal(config.model, "fireworks-ai/auto");
         const after = await readFile(paths.configPath, "utf8");
         assert.equal(await migrateOpencodeReasoningEffortOnUpgrade(home), false);
@@ -228,7 +238,7 @@ describe("OpenCode Auto effort", () => {
           provider: { "nexus-fireworks": { models: { auto: { name: "Auto", ...malformed } } } },
         });
         await refresh(paths);
-        assert.deepEqual(autoRow(await readConfig(paths.configPath)), { ...buildOpencodeModelEntry("auto"), reasoning: true });
+        assert.deepEqual(autoRow(await readConfig(paths.configPath)), AUTO_ENTRY);
       });
     });
   }
@@ -261,7 +271,7 @@ describe("OpenCode Auto effort", () => {
       });
       await refresh(paths, ["auto", "auto-example"]);
       const models = (await readConfig(paths.configPath)).provider["nexus-fireworks"].models;
-      assert.deepEqual(models.auto, { ...buildOpencodeModelEntry("auto"), reasoning: true });
+      assert.deepEqual(models.auto, AUTO_ENTRY);
       assert.deepEqual(models["auto-example"], {
         ...buildOpencodeModelEntry("auto-example"),
         reasoning: true,
@@ -282,7 +292,7 @@ describe("OpenCode Auto effort", () => {
       });
       assert.equal(await migrateOpencodeReasoningEffortOnUpgrade(home), true);
       const models = (await readConfig(paths.configPath)).provider["fireworks-ai"].models;
-      assert.deepEqual(models.auto, { name: "Auto", reasoning: true });
+      assert.deepEqual(models.auto, { name: "Auto", reasoning: true, variants: AUTO_VARIANTS });
       assert.deepEqual(models["auto-example"], mix);
       assert.deepEqual(models["auto-alias"], remapped);
     });
@@ -320,7 +330,7 @@ describe("OpenCode Auto effort", () => {
       assert.equal(await migrateOpencodeReasoningEffortOnUpgrade(home), false);
       assert.equal(await ensureAutoCatalogEntry("opencode", home), true);
       const config = await readConfig(paths.configPath);
-      assert.deepEqual(autoRow(config), { ...buildOpencodeModelEntry("auto"), reasoning: true });
+      assert.deepEqual(autoRow(config), AUTO_ENTRY);
       assert.deepEqual(config.provider["nexus-fireworks"].models["accounts/fireworks/models/auto"], resource);
       assert.equal(config.model, "nexus-fireworks/auto");
     });
@@ -360,8 +370,14 @@ describe("OpenCode Auto effort", () => {
       assert.deepEqual(original, snapshot);
     }
     const repaired = withOpencodeReasoningEffort("auto", { name: "Auto" });
-    assert.deepEqual(repaired, { name: "Auto", reasoning: true });
+    assert.deepEqual(repaired, { name: "Auto", reasoning: true, variants: AUTO_VARIANTS });
     assert.equal(withOpencodeReasoningEffort("auto", repaired), repaired);
+  });
+
+  it("upgrades an older bare reasoning: true Auto row to the full ladder, then leaves it alone", () => {
+    const upgraded = withOpencodeReasoningEffort("auto", { name: "Auto", reasoning: true });
+    assert.deepEqual(upgraded, { name: "Auto", reasoning: true, variants: AUTO_VARIANTS });
+    assert.equal(withOpencodeReasoningEffort("auto", upgraded), upgraded);
   });
 
   it("leaves remapped, unrelated, user-set and malformed rows untouched", () => {
@@ -378,7 +394,6 @@ describe("OpenCode Auto effort", () => {
       ["auto-instant", {}],
       ["example-model", {}],
       ["auto", { reasoning: false }],
-      ["auto", { reasoning: true }],
       ["auto", { reasoning: "false" }],
       ["auto", { reasoning: null }],
       ["auto", { variants: "bad" }],
@@ -393,7 +408,10 @@ describe("OpenCode Auto effort", () => {
     ]) {
       assert.equal(withOpencodeReasoningEffort(id, entry), entry);
     }
-    assert.deepEqual(withOpencodeReasoningEffort("fireworks-ai/auto", {}), { reasoning: true });
+    assert.deepEqual(withOpencodeReasoningEffort("fireworks-ai/auto", {}), {
+      reasoning: true,
+      variants: AUTO_VARIANTS,
+    });
   });
 
   it("resolves the SDK as OpenCode does: the row's provider.npm, then the provider's npm", () => {
@@ -402,13 +420,21 @@ describe("OpenCode Auto effort", () => {
     const compatible = { ...entry, provider: { npm: "@ai-sdk/openai-compatible" } };
     assert.equal(withOpencodeReasoningEffort("auto", entry, "example-adapter"), entry);
     assert.equal(withOpencodeReasoningEffort("auto", alternate, "@ai-sdk/openai-compatible"), alternate);
-    assert.deepEqual(withOpencodeReasoningEffort("auto", entry, "@ai-sdk/openai-compatible"), { ...entry, reasoning: true });
-    assert.deepEqual(withOpencodeReasoningEffort("auto", compatible, "example-adapter"), { ...compatible, reasoning: true });
+    assert.deepEqual(withOpencodeReasoningEffort("auto", entry, "@ai-sdk/openai-compatible"), {
+      ...entry,
+      reasoning: true,
+      variants: AUTO_VARIANTS,
+    });
+    assert.deepEqual(withOpencodeReasoningEffort("auto", compatible, "example-adapter"), {
+      ...compatible,
+      reasoning: true,
+      variants: AUTO_VARIANTS,
+    });
     // `aisdk:`-prefixed and version-suffixed spellings name the same SDK.
     for (const npm of ["aisdk:@ai-sdk/openai-compatible", "@ai-sdk/openai-compatible@1.2.3"]) {
       assert.deepEqual(
         withOpencodeReasoningEffort("auto", { name: "Auto", provider: { npm } }),
-        { name: "Auto", provider: { npm }, reasoning: true },
+        { name: "Auto", provider: { npm }, reasoning: true, variants: AUTO_VARIANTS },
         npm,
       );
     }
@@ -480,7 +506,11 @@ describe("OpenCode Auto effort", () => {
             catalogAvailable: false,
           });
         }
-        assert.deepEqual(autoRow(await readConfig(paths.configPath)), { ...auto, reasoning: true });
+        assert.deepEqual(autoRow(await readConfig(paths.configPath)), {
+          ...auto,
+          reasoning: true,
+          variants: AUTO_VARIANTS,
+        });
       });
     });
   }
@@ -534,7 +564,11 @@ describe("OpenCode Auto effort", () => {
 
   it("flags reasoning-table model rows, not just Auto, on repair", () => {
     for (const id of ["glm-5p3", "accounts/fireworks/models/glm-5p3", "fireworks-ai/glm-5p3"]) {
-      assert.deepEqual(withOpencodeReasoningEffort(id, { name: "Model" }), { name: "Model", reasoning: true }, id);
+      assert.deepEqual(withOpencodeReasoningEffort(id, { name: "Model" }), {
+        name: "Model",
+        reasoning: true,
+        variants: MAX_VARIANTS,
+      }, id);
     }
     for (const [id, entry] of [
       // Not in the reasoning table and not authored/selected on this path.
@@ -547,6 +581,46 @@ describe("OpenCode Auto effort", () => {
       assert.equal(withOpencodeReasoningEffort(id, entry), entry, id);
     }
   });
+
+  for (const native of [false, true]) {
+    it(`writes max reasoning variants for DeepSeek V4.1 Flash 1214 Ultra-fast in a ${native ? "native v2 mirror" : "v1"} config`, async () => {
+      const ref = "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+      setServerlessCatalogSnapshot({
+        entries: [],
+        pricingById: new Map(),
+        inputModalitiesById: new Map(),
+        routerBaseModelById: new Map([
+          [ref, "accounts/fireworks/models/deepseek-v4p1-flash-1214"],
+        ]),
+        contextLengthById: new Map(),
+        supportsToolsById: new Map(),
+      });
+      try {
+        await withTempHome("opencode-effort-deepseek-max-", async (home) => {
+          const paths = await configAt(home, native ? { providers: {} } : {});
+          await enableOpencodeFireworks({
+            ...paths,
+            apiKey: "fw_example_test_key",
+            modelId: ref,
+            catalogModelIds: [ref],
+            catalogAvailable: true,
+          });
+          const config = await readConfig(paths.configPath);
+          const row = config.provider["nexus-fireworks"].models[ref];
+          assert.equal(row.reasoning, true);
+          assert.deepEqual(row.variants, MAX_VARIANTS);
+          if (native) {
+            assert.deepEqual(
+              config.providers["nexus-fireworks"].models[ref].variants,
+              Object.entries(MAX_VARIANTS).map(([id, settings]) => ({ id, settings })),
+            );
+          }
+        });
+      } finally {
+        setServerlessCatalogSnapshot(null);
+      }
+    });
+  }
 
   for (const mode of ["update", "offline re-enable"]) {
     it(`repairs an unselected fast model without a live router mapping during ${mode}`, async () => {
